@@ -370,7 +370,7 @@ def index_exists(common_dir, repo):
     cache = os.path.join(os.environ.get("TMPDIR") or "/tmp",
                          "orch-delegate-%08x-%s.json" % (zlib.crc32(common_dir.encode("utf-8", "replace")), name))
     try:
-        with open(cache, "r") as f:
+        with open(cache, "r", encoding="utf-8") as f:
             data = json.load(f)
         if data.get("key") == key and data.get("common") == common_dir and isinstance(data.get("index"), bool):
             return data["index"]
@@ -381,7 +381,7 @@ def index_exists(common_dir, repo):
         return False
     try:
         res = subprocess.run([binary, "stats", "--repo", repo], stdin=subprocess.DEVNULL, capture_output=True,
-                             text=True, timeout=STATS_TIMEOUT)
+                             encoding="utf-8", errors="replace", timeout=STATS_TIMEOUT)
     except Exception:
         return False
     if res.returncode != 0:
@@ -389,7 +389,7 @@ def index_exists(common_dir, repo):
     answer = _parse_stats(res.stdout)
     try:
         tmp = "%s.%d" % (cache, os.getpid())
-        with open(tmp, "w") as f:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
             json.dump({"key": key, "common": common_dir, "index": answer}, f)
         os.replace(tmp, cache)
     except Exception:
@@ -402,8 +402,8 @@ def index_exists(common_dir, repo):
 def _repo_of(cwd):
     try:
         res = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel", "--path-format=absolute",
-                              "--git-common-dir"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                             timeout=GIT_TIMEOUT)
+                              "--git-common-dir"], stdin=subprocess.DEVNULL, capture_output=True,
+                             encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT)
     except Exception:
         return None
     lines = res.stdout.splitlines()
@@ -421,7 +421,7 @@ def _log(decision, payload, tool, form, repo):
         rec = {"ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                "decision": decision, "agent_type": payload.get("agent_type"), "tool": tool, "form": form,
                "repo": repo, "session_id": payload.get("session_id")}
-        with open(os.path.join(root, "delegate-hook.jsonl"), "a") as f:
+        with open(os.path.join(root, "delegate-hook.jsonl"), "a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(rec, sort_keys=True) + "\n")
     except Exception:
         pass

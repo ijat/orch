@@ -20,6 +20,11 @@ TEMPLATES_DIR = os.path.normpath(os.path.join(BIN_DIR, "..", "skills", "orchestr
 NOW_RE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\dZ$")
 
 
+def decode_text(data):
+    """Bytes of a task file or stdin as text: UTF-8 (undecodable bytes kept), a CRLF (written by another tool) read as LF."""
+    return data.decode("utf-8", "surrogateescape").replace("\r\n", "\n")
+
+
 class OrchError(Exception):
     """An error with an exit code: 1 usage/validation, 2 refused, 3 internal."""
 
@@ -186,7 +191,8 @@ def root_commits(repo_root):
     no commits or isn't a git repo."""
     try:
         res = subprocess.run(["git", "-C", repo_root, "log", "--max-parents=0", "--format=%ct %H", "HEAD"],
-                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15, universal_newlines=True)
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15,
+                             encoding="utf-8", errors="replace")
     except (OSError, subprocess.SubprocessError):
         return []
     if res.returncode != 0:

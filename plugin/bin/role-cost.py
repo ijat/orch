@@ -43,6 +43,11 @@ Runs are dated by their first request. Exits 1 when no run matches: silence is n
 """
 import argparse, glob, json, os, re, statistics, sys
 from collections import Counter, defaultdict
+for _s in (sys.stdout, sys.stderr):    # UTF-8 and "\n" on the output streams (Windows defaults to the ANSI code page and CRLF)
+    try:
+        _s.reconfigure(encoding="utf-8", errors=_s.errors if _s is sys.stdout else "replace", newline="\n")
+    except (AttributeError, ValueError):
+        pass
 
 # List prices, $/MTok: (input, output, cache-read multiplier). Cache writes: 1.25x (5 min), 2x (1 h).
 # Source: Claude API model pages (checked 2026-11-04). Update when prices change — audit step 5a.
@@ -107,7 +112,7 @@ def read_run(path, stats):
     """-> (first date, [(prompt, $)], tier, index in the list where the phase-2 message came, or None)"""
     seen, reqs, first, split = set(), [], None, None
     models, efforts = Counter(), Counter()
-    with open(path, errors='replace') as fh:
+    with open(path, encoding='utf-8', errors='replace') as fh:
         for line in fh:
             if not line.strip():
                 continue
@@ -154,7 +159,7 @@ def main():
     by_session = defaultdict(lambda: defaultdict(float))
     for path in glob.glob(os.path.join(a.root, '**', 'subagents', 'agent-*.jsonl'), recursive=True):
         try:
-            with open(path[:-len('.jsonl')] + '.meta.json') as fh:
+            with open(path[:-len('.jsonl')] + '.meta.json', encoding='utf-8') as fh:
                 typ = agent_key(json.load(fh).get('agentType') or 'unknown')
         except (OSError, ValueError):
             typ = 'unknown(no meta)'

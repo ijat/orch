@@ -17,7 +17,7 @@ import sys
 import tempfile
 
 from . import cli
-from .paths import OrchError, backups_dir, now, orch_root, require_write_allowed, write_atomic
+from .paths import OrchError, backups_dir, decode_text, now, orch_root, require_write_allowed, write_atomic
 from .plan import fence_mask
 
 ENTRY_RE = re.compile(r"^##[ \t]+(\d{4}-\d\d-\d\d)\b.*$")
@@ -33,7 +33,7 @@ class Entry(object):
 def read_text(path):
     try:
         with open(path, "rb") as fh:
-            return fh.read().decode("utf-8", "surrogateescape")
+            return decode_text(fh.read())
     except OSError:
         return None
 

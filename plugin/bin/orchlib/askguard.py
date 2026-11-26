@@ -57,7 +57,7 @@ def _log(code, payload, decision, extra=None):
                "decision": decision, "code": code, "session_id": payload.get("session_id") if isinstance(payload, dict) else None}
         if extra:
             rec.update(extra)
-        with open(os.path.join(root, "ask-guard.jsonl"), "a") as f:
+        with open(os.path.join(root, "ask-guard.jsonl"), "a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(rec, sort_keys=True) + "\n")
     except Exception:
         pass

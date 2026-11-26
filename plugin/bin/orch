@@ -21,6 +21,14 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
+# UTF-8 and "\n" on every std stream (a Windows console or pipe defaults to the ANSI code page and CRLF).
+for _s, _kw in ((sys.stdin, {}), (sys.stdout, {"newline": "\n"}), (sys.stderr, {"errors": "replace", "newline": "\n"})):
+    try:
+        _kw.setdefault("errors", _s.errors)
+        _s.reconfigure(encoding="utf-8", **_kw)
+    except (AttributeError, ValueError):    # no such stream, or one the caller replaced
+        pass
+
 if sys.argv[1:2] == ["session-start"]:  # SessionStart hook (orch-session-start.sh ROOT): ACTIVE.md and the pointer
     from orchlib.paths import refresh_index, update_pointer, warn_stderr, writes_allowed  # noqa: E402
     if len(sys.argv) != 3:

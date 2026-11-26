@@ -86,7 +86,7 @@ def exclude_local(cwd, path):
     text = read_text(f) or ""
     if line in text.split("\n"):
         return
-    with open(f, "a", encoding="utf-8") as fh:
+    with open(f, "a", encoding="utf-8", newline="\n") as fh:
         if text and not text.endswith("\n"):
             fh.write("\n")
         fh.write(line + "\n")
@@ -103,7 +103,7 @@ def store_init(store):
     os.makedirs(store, exist_ok=True)
     if not os.path.isdir(os.path.join(store, ".git")):
         git(store, "init", "-q", "-b", "main", check=True)
-        with open(os.path.join(store, "README.md"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(store, "README.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write(STORE_README)
         git(store, "config", "agentdocs.allow", "true", check=True)
         git(store, "add", "README.md", check=True)
@@ -163,7 +163,7 @@ def add_link_entry(entry, p):
     text = read_text(path) or ""
     if p in text.split("\n"):
         return
-    with open(path, "a", encoding="utf-8") as fh:
+    with open(path, "a", encoding="utf-8", newline="\n") as fh:
         if text and not text.endswith("\n"):
             fh.write("\n")
         fh.write(p + "\n")
@@ -195,7 +195,7 @@ def ensure_entry(ctx, root):
     """The entry dir of this checkout, running a silent init when .agent is not there yet."""
     entry = entry_of_root(root)
     if entry is None:
-        with open(os.devnull, "w") as null, contextlib.redirect_stdout(null):
+        with open(os.devnull, "w", encoding="utf-8", newline="\n") as null, contextlib.redirect_stdout(null):
             cmd_init(ctx)
         entry = entry_of_root(root)
     return entry
@@ -217,9 +217,9 @@ def cmd_init(ctx):
     if os.path.lexists(os.path.join(root, ".agent")) and not os.path.islink(os.path.join(root, ".agent")):
         raise OrchError("%s exists and is not a symlink" % os.path.join(root, ".agent"), 1)
     os.makedirs(entry, exist_ok=True)
-    open(os.path.join(entry, ".links"), "a").close()
+    open(os.path.join(entry, ".links"), "a", encoding="utf-8", newline="\n").close()
     if origin:
-        with open(os.path.join(entry, ".origin"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(entry, ".origin"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write(origin + "\n")
     point_agent_link(root, entry)
     exclude_local(ctx.cwd, ".agent")
@@ -616,7 +616,7 @@ def describe_hook(path):
 
 def write_exec(path, text):
     tmp = path + ".orch-tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(text)
     os.chmod(tmp, 0o755)
     os.replace(tmp, path)
@@ -759,7 +759,7 @@ def process_info(pid):
 def ancestors():
     """The pids above this process, nearest first (at most MAX_ANCESTORS); [] when ps cannot be read."""
     try:
-        res = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True, timeout=10)
+        res = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, encoding="utf-8", errors="replace", timeout=10)
     except (OSError, subprocess.SubprocessError):
         return []
     parent = {}
@@ -912,7 +912,7 @@ def cmd_hook(ctx):
     if len(args) >= 3 and args[2] == "1":    # a branch checkout: a fresh clone or a new worktree gets its links
         try:
             sub = types.SimpleNamespace(dir=None, paths=[], name=None, message=None, hooks_dir=None, chain_existing=False)
-            with open(os.devnull, "w") as null, contextlib.redirect_stdout(null), contextlib.redirect_stderr(null):
+            with open(os.devnull, "w", encoding="utf-8", newline="\n") as null, contextlib.redirect_stdout(null), contextlib.redirect_stderr(null):
                 cmd_link(Ctx(sub))
         except (Exception, SystemExit):
             pass

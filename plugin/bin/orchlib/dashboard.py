@@ -25,7 +25,7 @@ import webbrowser
 from . import plan as pl
 from . import questions as qs
 from . import status as st
-from .paths import OrchError, orch_root, private_dir, tilde
+from .paths import OrchError, decode_text, orch_root, private_dir, tilde
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HTML_PATH = os.path.join(HERE, "dashboard.html")
@@ -91,7 +91,7 @@ def read_file(path, cap=None):
 
 def read_text(path, cap=None):
     data = read_file(path, cap)
-    return None if data is None else data.decode("utf-8", "replace")
+    return None if data is None else data.decode("utf-8", "replace").replace("\r\n", "\n")
 
 
 def real_dirs(path):
@@ -376,7 +376,7 @@ def questions_of(task_dir):
         text = read_file(os.path.join(task_dir, "questions.md"))
         if text is None:
             return 0, []
-        lines = st.split_lines(text.decode("utf-8", "surrogateescape"))
+        lines = st.split_lines(decode_text(text))
         opened = [q for q in qs.parse(lines) if q.status == "open"]
     except Exception:
         return 0, []

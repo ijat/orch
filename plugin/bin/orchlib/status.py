@@ -134,7 +134,7 @@ def classify(text, task_dir):
 
 
 def read_text_like_index(path):
-    with open(path, errors="replace") as fh:
+    with open(path, encoding="utf-8", errors="replace") as fh:
         return fh.read()
 
 
@@ -146,7 +146,7 @@ class Layout(object):
 class Status(object):
     def __init__(self, data=b"", path=None):
         self.path = path
-        self.lines = split_lines(data.decode("utf-8", "surrogateescape"))
+        self.lines = split_lines(data.decode("utf-8", "surrogateescape"))   # a CRLF stays: orch edits the file in place
         self.dirty = False
 
     @classmethod

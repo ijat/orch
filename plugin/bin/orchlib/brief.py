@@ -20,7 +20,7 @@ from . import policy as pol
 from . import questions as qs
 from . import status as st
 from . import tiers
-from .paths import BIN_DIR, OrchError, TaskLock, orch_root, require_write_allowed, task_names, write_atomic
+from .paths import BIN_DIR, OrchError, TaskLock, decode_text, orch_root, require_write_allowed, task_names, write_atomic
 
 SUPERSEDE_RE = re.compile(r"restat|replaces|replaced|supersed|\bnew block\b", re.I)
 NO_WORKTREE = ("not yet created", "unknown", "removed after merge")
@@ -165,7 +165,7 @@ def read_extra(path):
         raise OrchError("cannot read --extra %s: %s" % (path, exc), 1)
     if len(data) > EXTRA_LIMIT:
         raise OrchError("--extra %s is larger than %d bytes" % (path, EXTRA_LIMIT), 1)
-    return data.decode("utf-8", "surrogateescape").rstrip("\n")
+    return decode_text(data).rstrip("\n")
 
 
 def section(title, body):

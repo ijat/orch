@@ -663,7 +663,7 @@ def proc_starts(pids):
         return None   # no `ps` with -o (Git Bash's lists its own pids)
     try:
         out = subprocess.run(['ps', '-o', 'pid=,etime=', '-p', ','.join(map(str, live))], stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, universal_newlines=True, timeout=5,
+                             stderr=subprocess.DEVNULL, encoding='utf-8', errors='replace', timeout=5,
                              env=dict(os.environ, LC_ALL='C')).stdout
     except (OSError, subprocess.SubprocessError):
         return None
@@ -879,7 +879,7 @@ def save_k(state, k_hist, persist, acct=None):
     try:
         os.makedirs(state, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix='.k.json.tmp-', dir=state)
-        with os.fdopen(fd, 'w') as fh:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as fh:
             json.dump(data, fh)
         os.replace(tmp, os.path.join(state, 'k.json'))
     except OSError:
@@ -967,7 +967,7 @@ def is_wait_proc(pid, launch='-'):
         return True   # no usable `ps`: pid liveness only
     try:
         cmd = subprocess.run(['ps', '-o', 'command=', '-p', str(int(pid))], stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, universal_newlines=True, timeout=5,
+                             stderr=subprocess.DEVNULL, encoding='utf-8', errors='replace', timeout=5,
                              env=dict(os.environ, LC_ALL='C')).stdout
     except (OSError, subprocess.SubprocessError):
         return True   # `ps` unusable: pid liveness only
@@ -998,7 +998,7 @@ def _write_atomic(path, text):
     os.makedirs(d, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix='.' + os.path.basename(path) + '.tmp-', dir=d)
     try:
-        with os.fdopen(fd, 'w') as fh:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as fh:
             fh.write(text)
         os.replace(tmp, path)
     except BaseException:
@@ -1021,7 +1021,7 @@ def _load_json(path):
 def _append_jsonl(path, rec):
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, 'a', encoding='utf-8') as fh:
+        with open(path, 'a', encoding='utf-8', newline='\n') as fh:
             fh.write(json.dumps(rec, sort_keys=True) + '\n')
     except OSError:
         pass
@@ -1325,7 +1325,7 @@ def _wt_head(task_dir):
         if wt is None:
             return None
         r = subprocess.run(['git', '-C', wt, 'rev-parse', 'HEAD'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                           universal_newlines=True, timeout=10)
+                           encoding='utf-8', errors='replace', timeout=10)
         sha = r.stdout.strip()
         return sha if r.returncode == 0 and sha else None
     except Exception:

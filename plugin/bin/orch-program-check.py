@@ -22,6 +22,11 @@ Prints one line per finding (FAIL / WARN) and a final verdict line. Exit 0 = no 
 2 = unreadable or no milestone table. Rules and their reasons: ${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/PROGRAM.md.
 """
 import re, sys
+for _s in (sys.stdout, sys.stderr):    # UTF-8 and "\n" on the output streams (Windows defaults to the ANSI code page and CRLF)
+    try:
+        _s.reconfigure(encoding="utf-8", errors=_s.errors if _s is sys.stdout else "replace", newline="\n")
+    except (AttributeError, ValueError):
+        pass
 
 COLS = ["m", "depends", "mode", "tiers", "sensitive", "review", "merge", "you", "size", "confidence"]
 HEADER = ["M", "goal", "depends on", "mode", "tiers", "sensitive", "review", "merge", "you", "size", "confidence"]

@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 
-from .paths import BIN_DIR, OrchError, resolve_task
+from .paths import BIN_DIR, OrchError, decode_text, resolve_task
 
 FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 HEAD_RE = re.compile(r"^(#{1,6})[ \t]+(.*?)[ \t]*$")
@@ -280,7 +280,7 @@ def parse_file(path):
             raw = fh.read()
     except OSError as exc:
         raise OrchError("cannot read %s: %s" % (path, exc), 1)
-    return Plan(raw.decode("utf-8", "surrogateescape"))
+    return Plan(decode_text(raw))
 
 
 # -- step references ----------------------------------------------------------------------------
@@ -569,7 +569,7 @@ def _repo_files(root):
         return None
     try:
         out = subprocess.run(["git", "-C", root, "ls-files", "--cached", "--others", "--exclude-standard"],
-                             capture_output=True, text=True, timeout=60)
+                             capture_output=True, encoding="utf-8", errors="replace", timeout=60)
         if out.returncode == 0:
             return set(l for l in out.stdout.splitlines() if l)
     except (OSError, subprocess.SubprocessError):

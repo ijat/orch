@@ -12,7 +12,7 @@ from . import dashboard as db
 from . import plan as pl
 from . import questions as qs
 from . import status as st
-from .paths import OrchError, now, orch_root, tilde
+from .paths import OrchError, decode_text, now, orch_root, tilde
 
 SCHEMA = 1
 SUMMARY_MAX = 600
@@ -461,7 +461,7 @@ def questions_block(task_dir, group=None, skip=0):
     data = db.read_file(os.path.join(task_dir, "questions.md"))
     if data is None:
         return out
-    every = qs.parse(st.split_lines(data.decode("utf-8", "surrogateescape")))
+    every = qs.parse(st.split_lines(decode_text(data)))
     label = lambda q: q.fields.get("group") or qs.UNGROUPED   # noqa: E731
     opens = sorted((q for q in every if q.status == "open"), key=qs.sort_key)
     by_group = {}

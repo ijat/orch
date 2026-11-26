@@ -10,7 +10,7 @@ import traceback
 from . import __version__
 from . import journal as jr
 from . import status as st
-from .paths import (OrchError, TaskLock, TEMPLATES_DIR, append_bytes, ends_with_newline, now, orch_root,
+from .paths import (OrchError, TaskLock, TEMPLATES_DIR, append_bytes, decode_text, ends_with_newline, now, orch_root,
                     refresh_index, repo_folder, require_write_allowed, resolve_task, task_names, tilde, warn_stderr,
                     write_atomic, writes_allowed)
 
@@ -290,7 +290,7 @@ def cmd_append(ns, extra):
     if len(raw) > NOTES_LIMIT:
         raise OrchError("the body is over %d bytes: write the material to %s and link it from the entry"
                         % (NOTES_LIMIT, os.path.join(task_dir, "artifacts")), 1)
-    body = raw.decode("utf-8", "surrogateescape").rstrip("\r\n")
+    body = decode_text(raw).rstrip("\r\n")
     if not body.strip():
         raise OrchError("nothing to append (the body is empty)", 1)
     if ns.topic is not None and one_line(ns.topic):
@@ -439,7 +439,7 @@ def active_tasks(root):
         log = os.path.join(d, "log.md")
         last = ""
         if os.path.exists(log):
-            ls = [l.strip() for l in open(log, errors="replace") if l.strip().startswith("-")]
+            ls = [l.strip() for l in open(log, encoding="utf-8", errors="replace") if l.strip().startswith("-")]
             last = ls[-1].lstrip("- ").replace("|", "/")[:100] if ls else ""
         mt = max(os.path.getmtime(p) for p in (sf, log) if os.path.exists(p))
         m = re.search(r"^- worktree:\s*(.*)$", text, re.M)

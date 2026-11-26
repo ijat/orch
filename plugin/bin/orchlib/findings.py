@@ -11,7 +11,7 @@ import sys
 from . import cli
 from . import flow
 from . import plan as pl
-from .paths import OrchError, TaskLock, append_bytes, now, require_write_allowed, write_atomic
+from .paths import OrchError, TaskLock, append_bytes, decode_text, now, require_write_allowed, write_atomic
 
 CODE_SEVERITIES = ("blocker", "should-fix", "nit")
 SEC_SEVERITIES = ("critical", "high", "medium", "low")
@@ -239,7 +239,7 @@ def parse(path, security=False, lenient_heads=False):
             raw = fh.read()
     except OSError as exc:
         raise OrchError("cannot read %s: %s" % (path, exc), 1)
-    return parse_text(raw.decode("utf-8", "surrogateescape"), security, lenient_heads)
+    return parse_text(decode_text(raw), security, lenient_heads)
 
 
 def mark_parked(parsed, records, milestone):
@@ -473,7 +473,7 @@ def read_stdin(limit=WRITE_LIMIT):
     raw = sys.stdin.buffer.read(limit + 1)
     if len(raw) > limit:
         raise OrchError("the text is over %d bytes" % limit, 1)
-    return raw.decode("utf-8", "surrogateescape")
+    return decode_text(raw)
 
 
 def refuse(problems, next_id):

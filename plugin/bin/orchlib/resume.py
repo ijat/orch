@@ -50,7 +50,7 @@ def find_task(arg):
 def git(repo, *args):
     try:
         res = subprocess.run(["git", "-C", repo] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             timeout=15, universal_newlines=True)
+                             timeout=15, encoding="utf-8", errors="replace")
     except (OSError, subprocess.SubprocessError):
         return None
     return res.stdout.strip() if res.returncode == 0 else None
