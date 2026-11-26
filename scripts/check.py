@@ -70,7 +70,7 @@ def env_clean(**extra):
 def run(argv, cwd=ROOT, env=None, timeout=900):
     try:
         res = subprocess.run(argv, cwd=cwd, env=env or env_clean(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, universal_newlines=True, errors="replace", timeout=timeout)
+                             stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", timeout=timeout)
     except OSError as exc:
         return 127, "cannot run %s: %s" % (argv[0], exc.__class__.__name__)
     except subprocess.TimeoutExpired:
@@ -303,6 +303,11 @@ def timed(name, fn):
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):      # a Windows pipe defaults to the ANSI code page: test output is UTF-8
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
     ap = argparse.ArgumentParser(description="Run the repo's checks.")
     ap.add_argument("--only", help="comma-separated check names")
     ap.add_argument("--windows", action="store_true", help="also run the opt-in windows check (needs ORCH_WIN_SSH)")
