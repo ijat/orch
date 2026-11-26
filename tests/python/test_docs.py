@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 from unittest import mock
+import shexec
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "plugin", "bin"))
@@ -46,7 +47,7 @@ class Base(unittest.TestCase):
         e = dict(os.environ)
         e.update(self.env)
         e.update(env or {})
-        return subprocess.run(list(argv), cwd=cwd, capture_output=True, text=True, env=e, input=stdin, timeout=timeout)
+        return subprocess.run(shexec.argv(argv), cwd=cwd, capture_output=True, text=True, env=e, input=stdin, timeout=timeout)
 
     def git(self, cwd, *args):
         env = dict(os.environ)
@@ -300,7 +301,7 @@ class TestStore(Base):
             fh.write("old\n")
         env = dict(os.environ, **self.env)
         for argv in (["init"], ["adopt", "CLAUDE.md"]):
-            res = subprocess.run([tool] + argv, cwd=r, capture_output=True, text=True, env=env)
+            res = subprocess.run(shexec.argv([tool] + argv), cwd=r, capture_output=True, text=True, env=env)
             self.assertEqual(res.returncode, 0, res.stderr)
         entry = os.path.join(self.store, "legacy")
         # a fresh clone is linked by orch, and orch's own adopt extends the same entry
@@ -313,7 +314,7 @@ class TestStore(Base):
         with open(os.path.join(entry, ".links")) as fh:
             self.assertEqual(fh.read(), "CLAUDE.md\nextra.md\n")
         # the shell tool reads what orch wrote
-        res = subprocess.run([tool, "status"], cwd=fresh, capture_output=True, text=True, env=env)
+        res = subprocess.run(shexec.argv([tool, "status"]), cwd=fresh, capture_output=True, text=True, env=env)
         self.assertIn("ok      extra.md", res.stdout)
 
 

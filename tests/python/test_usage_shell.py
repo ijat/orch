@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+import shexec
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.join(os.path.dirname(os.path.dirname(HERE)), "plugin", "bin")
@@ -31,7 +32,7 @@ HAVE_JQ = shutil.which('jq') is not None
 
 
 def sh(cmd, env, inp=None, timeout=20):
-    return subprocess.run(cmd, input=inp, env=env, capture_output=True, text=True, timeout=timeout)
+    return subprocess.run(shexec.argv(cmd) if isinstance(cmd, list) else cmd, input=inp, env=env, capture_output=True, text=True, timeout=timeout)
 
 
 def clean_env(home, **extra):

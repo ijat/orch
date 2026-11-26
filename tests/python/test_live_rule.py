@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import shexec
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORKTREE = os.path.dirname(os.path.dirname(HERE))
@@ -68,7 +69,7 @@ class LiveRule(unittest.TestCase):
         return e
 
     def run_bin(self, plugin_root, script, *argv, **env):
-        return subprocess.run([os.path.join(plugin_root, "bin", script)] + list(argv), env=self.env(**env),
+        return subprocess.run(shexec.argv([os.path.join(plugin_root, "bin", script)] + list(argv)), env=self.env(**env),
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
 
     def role(self, plugin_root, **env):

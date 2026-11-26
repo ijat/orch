@@ -44,6 +44,19 @@ done
 
 fail() { echo "failed: $*"; exit 1; }
 
+# The interpreter for the archive checks: POSIX python3 with no probe; Git Bash on Windows the first of python3, python,
+# py -3 that runs (the Microsoft Store python3 stub does not). Prints the command (may be "py -3"); fails when none works.
+find_python() {
+  case $(uname -s 2>/dev/null) in
+  MINGW*|MSYS*|CYGWIN*)
+    for c in python3 python "py -3"; do
+      if $c -c 'import sys; sys.exit(sys.version_info < (3, 9))' >/dev/null 2>&1; then echo "$c"; return 0; fi
+    done
+    return 1 ;;
+  *) command -v python3 ;;
+  esac
+}
+
 if [ "${ORCH_INDEX_AUTOINSTALL-}" = 0 ]; then echo "disabled by ORCH_INDEX_AUTOINSTALL"; exit 3; fi
 
 [ "$(id -u)" != 0 ] || fail "refusing to run as root"
@@ -106,7 +119,7 @@ use_bundled=0
 if [ -n "$bundled_pin" ] && [ -f "$cand" ] && [ ! -L "$cand" ]; then use_bundled=1; fi
 
 if [ "$use_bundled" = 0 ]; then command -v curl >/dev/null 2>&1 || fail "curl not found"; fi
-py=$(command -v python3 || true); unzip_bin=$(command -v unzip || true)
+py=$(find_python || true); unzip_bin=$(command -v unzip || true)
 if [ "$use_bundled" = 0 ]; then
   if [ "$ext" = zip ]; then
     [ -n "$unzip_bin" ] || [ -n "$py" ] || fail "neither unzip nor python3 found (install by hand: $MANUAL_URL)"
@@ -169,7 +182,7 @@ if [ -n "$unzip_bin" ]; then
   [ "$zsize" -gt 0 ] || fail "short binary member"
   [ "$zsize" -le "$zip_limit" ] || fail "binary larger than $zip_limit bytes"
 else
-"$py" -I - "$archive" "$tmp" "$zip_member" "$zip_limit" <<'PY' || exit 1
+$py -I - "$archive" "$tmp" "$zip_member" "$zip_limit" <<'PY' || exit 1
 import os, sys, zipfile
 archive, out, member, limit = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
 
@@ -209,7 +222,7 @@ echo "archive ok"
 else
 # List every member before extracting; accept only the binary (plus its directory and a licence or
 # readme beside it); write the binary's bytes to a new file ourselves, so no archive mode or link is used.
-"$py" -I - "$archive" "$tmp" "$ORCH_INDEX_VERSION" "$target" <<'PY' || exit 1
+$py -I - "$archive" "$tmp" "$ORCH_INDEX_VERSION" "$target" <<'PY' || exit 1
 import os, re, sys, tarfile
 archive, out, version, target = sys.argv[1:5]
 top = "orch-index-%s-%s" % (version, target)

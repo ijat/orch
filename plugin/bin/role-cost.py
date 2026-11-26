@@ -1,5 +1,21 @@
-#!/usr/bin/env python3
-"""role-cost.py — transcript-based cost per orchestration role.
+#!/bin/sh
+''':'
+# sh/Python launcher: sh picks the interpreter and runs this same file with it; Python reads the block as a string.
+# POSIX: python3, no probe. Git Bash on Windows: the first of python3, python, py -3 that runs (the Microsoft Store
+# python3 stub does not). No backslash and no three quotes in a row in this block (Python reads it as a string).
+case $(uname -s 2>/dev/null) in
+MINGW*|MSYS*|CYGWIN*)
+    f=$0
+    command -v cygpath >/dev/null 2>&1 && f=$(cygpath -w "$0")
+    for py in python3 python "py -3"; do
+        if $py -c 'import sys; sys.exit(sys.version_info < (3, 9))' >/dev/null 2>&1; then exec $py "$f" "$@"; fi
+    done
+    echo "${0##*/}: no working Python 3.9+ found (tried python3, python, py -3)" >&2
+    exit 127 ;;
+esac
+exec python3 "$0" "$@"
+'''
+__doc__ = """role-cost.py — transcript-based cost per orchestration role.
 
 Reads Claude Code transcripts (default ~/.claude/projects). Each subagent run is
 <session>/subagents/agent-<id>.jsonl beside agent-<id>.meta.json, which names its agentType.

@@ -8,10 +8,22 @@ root="${ORCH_DIR:-${ORCH_DATA:-$HOME/.claude/orch-data}/tasks}"
 out="$root/ACTIVE.md"
 [ "${1:-}" = "--stdout" ] && out=/dev/stdout
 [ "${1:-}" = "-h" ] && { sed -n 2,3p "$0"; exit 0; }
-py=$(command -v python3 || command -v python || echo python3)  # Windows installs often name it python
+# The interpreter: POSIX python3 with no probe; Git Bash on Windows the first of python3, python, py -3 that runs
+# (the Microsoft Store python3 stub does not). Prints the command (may be "py -3"); fails when none works.
+find_python() {
+  case $(uname -s 2>/dev/null) in
+  MINGW*|MSYS*|CYGWIN*)
+    for c in python3 python "py -3"; do
+      if $c -c 'import sys; sys.exit(sys.version_info < (3, 9))' >/dev/null 2>&1; then echo "$c"; return 0; fi
+    done
+    return 1 ;;
+  *) command -v python3 ;;
+  esac
+}
+py=$(find_python) || { echo "orch-index.sh: no working Python 3.9+ found (tried python3, python, py -3)" >&2; exit 127; }
 
 generate() {
-  body=$("$py" -I - "$root" <<'PY'
+  body=$($py -I - "$root" <<'PY'
 import sys, os, re, glob, time, datetime
 root = sys.argv[1]
 ENUM = {"planning","awaiting_approval","implementing","reviewing","awaiting_merge","paused_usage_limit","paused_user","done","abandoned"}

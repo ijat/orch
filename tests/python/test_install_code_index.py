@@ -19,6 +19,7 @@ import tempfile
 import unittest
 import warnings
 import zipfile
+import shexec
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.join(os.path.dirname(os.path.dirname(HERE)), "plugin", "bin")
@@ -169,7 +170,7 @@ class InstallerTest(unittest.TestCase):
             env.update(ORCH_INSTALL_TEST='1', ORCH_INSTALL_TEST_BASE='file://' + os.path.join(self.tmp, 'release'))
         env.update(env_extra)
         argv = list(args) if args else ['--dest', self.dest]
-        r = subprocess.run([script] + argv, env=env, capture_output=True, text=True, timeout=60)
+        r = subprocess.run(shexec.argv([script] + argv), env=env, capture_output=True, text=True, timeout=60)
         r.last = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ''
         return r
 
@@ -574,7 +575,7 @@ class InstallerTest(unittest.TestCase):
         self.assert_clean()
 
     def test_windows_zip_without_unzip_or_python_fails_with_manual_url(self):
-        s = self.serve_zip(self.win_members(), mutate=self.NO_UNZIP + [('py=$(command -v python3 || true)', 'py=')])
+        s = self.serve_zip(self.win_members(), mutate=self.NO_UNZIP + [('py=$(find_python || true)', 'py=')])
         r = self.run_win(s, FAKE_CURL_BLOCK='1')
         self.assertEqual(r.returncode, 1)
         self.assertIn('neither unzip nor python3 found', r.last)
@@ -762,7 +763,7 @@ class LauncherTest(unittest.TestCase):
              'HOME': os.path.join(self.tmp, 'home'), 'ORCH_DATA': os.path.join(self.tmp, 'data'),
              'FAKE_OS': os_, 'FAKE_ARCH': arch}
         e.update(env)
-        return subprocess.run([os.path.join(self.tmp, 'bin', 'orch-index')] + list(args), env=e,
+        return subprocess.run(shexec.argv([os.path.join(self.tmp, 'bin', 'orch-index')] + list(args)), env=e,
                               capture_output=True, text=True, timeout=30)
 
     def test_each_platform_runs_its_own_bundled_binary(self):
@@ -809,7 +810,7 @@ class LauncherTest(unittest.TestCase):
     def test_the_shipped_launcher_runs_the_bundled_binary_here(self):
         if (os.uname().sysname, os.uname().machine) != ('Darwin', 'arm64'):
             self.skipTest('this host cannot run the bundled arm64 binary')
-        r = subprocess.run([self.LAUNCHER, '--version'], capture_output=True, text=True, timeout=30,
+        r = subprocess.run(shexec.argv([self.LAUNCHER, '--version']), capture_output=True, text=True, timeout=30,
                            env={'PATH': SYS_PATH, 'HOME': os.path.join(self.tmp, 'home')})
         self.assertEqual((r.returncode, r.stdout.strip()), (0, 'orch-index 0.2.0'))
 

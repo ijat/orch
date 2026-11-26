@@ -206,6 +206,7 @@ export USERPROFILE=$(cygpath -w "$HOME")
 export TMP=$(cygpath -w "$base/scratch/tmp") TEMP=$(cygpath -w "$base/scratch/tmp")
 export GIT_CONFIG_GLOBAL="$base/scratch/gitconfig"
 : > "$GIT_CONFIG_GLOBAL"
+git -C src init -q || exit 95      # a git tree, as a checkout is (some tests look for .git); no commit, no identity
 unset PYTHONUTF8 PYTHONIOENCODING CLAUDECODE ORCH_DIR ORCH_DATA
 PY=
 for cand in python "py -3" python3; do
