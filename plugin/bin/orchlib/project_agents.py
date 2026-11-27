@@ -23,6 +23,7 @@ Neither `list` nor `status`'s records call a terminal.
 `send` queues a message inside a pair only: a main session and an agent it owns or is the root of, or two agents of
 which one owns the other. `poll` hands the receiver one message at a time, until `--ack` of it, and only between
 sessions of the same permission class (prompting or bypassing); anything else stays queued and is listed under `held`.
+A held message waits aside: the next one that may be handed out is, in seq order (the user's ruling Q26).
 
 `adopt SID` asks for a session the user opened: it stays `adopting` until that session runs `adopt --confirm` in its
 own tab (`adopt --self` does both). `release --all` gives it back: nothing of it is closed.
@@ -728,8 +729,8 @@ def cmd_release(ns):
         pa_store.remove_file(pa_store.record_path(rec["id"]))
         name = rec.get("name")
         name = pa_store.clean_text(name) if isinstance(name, str) else rec["id"]
-        # A notice, not a message: a message would carry the released session's class, and one the sender's class
-        # holds would hold every later message to the sender behind it. The notice is fixed text, so nothing is bridged.
+        # A notice, not a message: a message would carry the released session's class, which the sender's class
+        # may hold for good. The notice is fixed text, so nothing is bridged.
         for receiver, seq in sorted(undelivered.items()):
             pa_store.append_notice(receiver, "held", rec["id"], name,
                                    "%s was released; your message %d was not delivered" % (name, seq))
@@ -937,20 +938,42 @@ def cmd_send(ns):
     return 0
 
 
-def _ack(session_id, seq):
-    """Delete message `seq` when it is the next one; a seq that is not queued is a no-op, a later one exits 2."""
+def _sorted(session_id, rec, facts, pending):
+    """(the messages poll may hand out now, in seq order; [(message, reason)] for the ones it holds)."""
+    if facts.state == sessionfacts.OK and session_id in facts.twins:
+        return [], [(m, "twin") for m in pending]
+    if rec and rec["state"] == "closed":    # a closed agent's messages wait for its reopen
+        return [], []
+    mine = pa_store.session_class(session_id)
+    deliverable, held = [], []
+    for msg in pending:
+        reason = _hold_reason(mine, msg)
+        if reason is None:
+            deliverable.append(msg)
+        else:    # it waits aside; a later one may still be handed out
+            held.append((msg, reason))
+    return deliverable, held
+
+
+def _ack(session_id, seq, facts):
+    """Delete message `seq` when it is the one poll hands out now; a seq that is not queued is a no-op, and so is
+    one poll holds now (its receiver's class changed after it was handed out: it comes again); a later one exits 2."""
     with pa_store.lock():
+        rec = _by_session(pa_store.load_records()[0], session_id)
         pending = pa_store.pending_messages(session_id)
         msg = next((m for m in pending if m["seq"] == seq), None)
         if msg is None:
             return
-        if msg is not pending[0]:
-            raise OrchError("message %d is not the next one (%d); ack in order" % (seq, pending[0]["seq"]), 2)
-        if msg["kind"] in ("message", "task"):
-            rec = _by_session(pa_store.load_records()[0], session_id)
-            if rec:
-                rec["served_at"] = pa_store.timestamp()
-                pa_store.write_record(rec)
+        deliverable = _sorted(session_id, rec, facts, pending)[0]
+        if not any(m["seq"] == seq for m in deliverable):
+            sys.stderr.write("orch: message %d is held now, so it was not acked; it stays queued and comes again\n"
+                             % seq)
+            return
+        if deliverable[0]["seq"] != seq:
+            raise OrchError("message %d is not the next one (%d); ack in order" % (seq, deliverable[0]["seq"]), 2)
+        if msg["kind"] in ("message", "task") and rec:
+            rec["served_at"] = pa_store.timestamp()
+            pa_store.write_record(rec)
         pa_store.remove_message(session_id, seq)
 
 
@@ -978,37 +1001,35 @@ def _notify(roots, kind, rec, text):
         pa_store.notice_roots(roots, kind, rec["id"] if rec else None, _name(rec) if rec else "", text, dedupe=True)
 
 
-def _notify_held(records, session_id, rec, msg, reason):
-    why = "permission classes differ" if reason == "class" else "a permission class is unknown"
-    text = "message %d held, %s: from %s to %s" % (msg["seq"], why, msg["from"]["name"],
-                                                    _name(rec) if rec else "session %s" % session_id)
-    _notify(_roots_of(records, session_id) + _roots_of(records, msg["from"]["session_id"]), "held", rec, text)
+def _notify_held(records, session_id, rec, held):
+    """One `held` notice per held message, to the roots of the receiver and of that message's sender, once (D9)."""
+    receiver = _name(rec) if rec else "session %s" % session_id
+    with pa_store.lock():
+        for msg, reason in held:
+            why = "permission classes differ" if reason == "class" else "a permission class is unknown"
+            text = "message %d held, %s: from %s to %s" % (msg["seq"], why, msg["from"]["name"], receiver)
+            pa_store.notice_roots(_roots_of(records, session_id) + _roots_of(records, msg["from"]["session_id"]),
+                                  "held", rec["id"] if rec else None, receiver if rec else "", text, dedupe=True)
 
 
 def cmd_poll(ns):
     session_id = ns.session
     if not pa_store.is_uuid(session_id):
         raise OrchError("not a session id (a UUID): %.80r" % (session_id,), 2)
-    if ns.ack is not None:
-        _ack(session_id, ns.ack)
     facts = sessionfacts.read()    # outside the lock: it runs `ps`
+    if ns.ack is not None:
+        _ack(session_id, ns.ack, facts)
     records = pa_store.load_records()[0]
     rec = _by_session(records, session_id)
     pending = pa_store.pending_messages(session_id)
-    inbox, held = [], []
-    if facts.state == sessionfacts.OK and session_id in facts.twins:
-        held = [_held(m, "twin") for m in pending]
+    deliverable, held = _sorted(session_id, rec, facts, pending)
+    if facts.state == sessionfacts.OK and session_id in facts.twins:    # said even with nothing queued, as before
         _notify(_roots_of(records, session_id), "twin", rec,
                 "two live processes use session %s; orch delivers nothing to it" % session_id)
-    elif pending and not (rec and rec["state"] == "closed"):    # a closed agent's messages wait for its reopen
-        mine = pa_store.session_class(session_id)
-        reason = _hold_reason(mine, pending[0])
-        if reason is None:
-            inbox = [pending[0]]
-        else:    # in order: nothing passes a held message
-            held = [_held(m, _hold_reason(mine, m) or reason) for m in pending]
-            _notify_held(records, session_id, rec, pending[0], reason)
-    out = {"inbox": inbox, "notices": pa_store.read_notices(session_id), "held": held}
+    elif held:
+        _notify_held(records, session_id, rec, held)
+    out = {"inbox": deliverable[:1], "notices": pa_store.read_notices(session_id),
+           "held": [_held(m, reason) for m, reason in held]}
     if facts.state != sessionfacts.OK:
         out["sessions"] = facts.state    # no twin check was possible
     print(json.dumps(out, separators=(",", ":")))

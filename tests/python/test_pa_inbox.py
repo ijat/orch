@@ -164,6 +164,7 @@ class TestPoll(Hand):
 
     def test_served_at_follows_message_and_task_only(self):
         self.tree()
+        self.modes(MAIN, A)    # one class at both ends: an ack takes only what poll hands out
         sender = {"session_id": MAIN, "agent_id": None, "name": "m"}
         with store.lock():
             for kind in ("adopted", "task"):
@@ -179,18 +180,70 @@ class TestPoll(Hand):
         self.mode(A, "auto")
         self.send(aid(1), MAIN, "one")
         self.mode(MAIN, "plan")
-        self.send(aid(1), MAIN, "two")    # same class as A, but behind a held one
+        self.send(aid(1), MAIN, "two")    # same class as A, behind a held one: it gets through (Q26)
         for _ in range(2):
             got = self.poll(A)
-            self.assertEqual(got["inbox"], [])
-            self.assertEqual(got["held"], [{"seq": 1, "from": {"name": "main session"}, "reason": "class"},
-                                           {"seq": 2, "from": {"name": "main session"}, "reason": "class"}])
+            self.assertEqual([m["text"] for m in got["inbox"]], ["two"])
+            self.assertEqual(got["held"], [{"seq": 1, "from": {"name": "main session"}, "reason": "class"}])
         self.assertEqual(self.kinds(MAIN), ["held"])    # main is the root of both ends: once
         notice = store.read_notices(MAIN)[0]
         self.assertEqual((notice["agent"], notice["name"]), (aid(1), "repo1: general"))
-        self.assertIn("permission classes differ", notice["text"])
+        self.assertIn("message 1 held, permission classes differ", notice["text"])
+        got = self.poll(A, "--ack", "2")
+        self.assertEqual((got["inbox"], [h["seq"] for h in got["held"]]), ([], [1]))
         self.mode(A, "bypassPermissions")    # the receiver's class now matches the held message's
         self.assertEqual([m["text"] for m in self.poll(A)["inbox"]], ["one"])
+
+    def test_a_held_message_never_blocks_a_later_one(self):
+        self.tree()
+        self.mode(A)
+        self.mode(MAIN, "bypassPermissions")
+        self.send(aid(1), MAIN, "held one")
+        self.send(aid(1), MAIN, "held two")
+        self.mode(MAIN)
+        for text in ("three", "four"):
+            self.send(aid(1), MAIN, text)
+        self.mode(MAIN, "bypassPermissions")
+        self.send(aid(1), MAIN, "held five")
+        got = self.poll(A)
+        self.assertEqual(([m["seq"] for m in got["inbox"]], [h["seq"] for h in got["held"]]), ([3], [1, 2, 5]))
+        self.assertIn("ack in order", self.refuse(2, "project-agents", "poll", "--session", A, "--ack", "4", "--json"))
+        self.assertEqual([m["text"] for m in self.poll(A)["inbox"]], ["three"])    # unacked: the same again
+        self.assertEqual([m["text"] for m in self.poll(A, "--ack", "3")["inbox"]], ["four"])
+        got = self.poll(A, "--ack", "4")
+        self.assertEqual((got["inbox"], [h["seq"] for h in got["held"]]), ([], [1, 2, 5]))
+        self.assertEqual([m["seq"] for m in store.pending_messages(A)], [1, 2, 5])
+        held = [n["text"] for n in store.read_notices(MAIN)]    # one per held message, once over four polls
+        self.assertEqual([t.split(",")[0] for t in held], ["message 1 held", "message 2 held", "message 5 held"])
+
+    def test_an_ack_never_deletes_a_held_message(self):
+        self.tree()
+        self.mode(A)
+        self.mode(MAIN, "bypassPermissions")
+        self.send(aid(1), MAIN)
+        rc, out, err = self.run_orch("project-agents", "poll", "--session", A, "--ack", "1", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("message 1 is held now", err)
+        self.assertEqual(([h["seq"] for h in json.loads(out)["held"]], len(store.pending_messages(A))), ([1], 1))
+        self.assertIsNone(store.load_record(aid(1))["served_at"])
+
+    def test_a_mode_change_between_poll_and_ack(self):
+        self.tree()
+        self.mode(A)
+        self.mode(MAIN)
+        self.send(aid(1), MAIN, "prompting")
+        self.mode(MAIN, "bypassPermissions")
+        self.send(aid(1), MAIN, "bypassing")
+        self.assertEqual([m["seq"] for m in self.poll(A)["inbox"]], [1])    # handed out
+        self.mode(A, "bypassPermissions")    # before its ack
+        got = self.poll(A, "--ack", "1")    # 1 is held now: not deleted, it comes again
+        self.assertEqual(([m["seq"] for m in got["inbox"]], [h["seq"] for h in got["held"]]), ([2], [1]))
+        self.assertEqual([m["seq"] for m in store.pending_messages(A)], [1, 2])
+        self.assertEqual(self.poll(A, "--ack", "2")["inbox"], [])
+        self.mode(A)
+        self.assertEqual([m["text"] for m in self.poll(A)["inbox"]], ["prompting"])    # at least once
+        self.assertEqual(self.poll(A, "--ack", "1"), {"inbox": [], "notices": [], "held": []})
+        self.assertEqual(store.pending_messages(A), [])
 
     def test_unknown_receiver_class_holds_until_its_mode_is_written(self):
         self.tree()
@@ -211,7 +264,9 @@ class TestPoll(Hand):
         self.modes(MAIN, A)
         got = self.poll(A)
         self.assertEqual((got["inbox"], got["held"][0]["reason"]), ([], "class-unknown"))
-        self.assertEqual(self.poll(A, "--ack", "1")["held"], [])    # the receiver can still drop it
+        self.assertEqual(self.poll(A, "--ack", "1")["held"][0]["seq"], 1)    # never handed out, so never acked
+        self.send(aid(1), MAIN)    # the sender's mode is known now: this one gets past it
+        self.assertEqual([m["seq"] for m in self.poll(A)["inbox"]], [2])
 
     def test_two_unknown_classes_are_not_equal(self):
         self.tree()
@@ -246,6 +301,7 @@ class TestPoll(Hand):
         self.assertEqual(self.send(aid(1), MAIN), {"queued": True, "seq": 1, "state": "closed"})
         got = self.poll(A)
         self.assertEqual((got["inbox"], got["held"]), ([], []))
+        self.poll(A, "--ack", "1")
         self.assertEqual(len(store.pending_messages(A)), 1)
 
     def test_a_twin_gets_nothing(self):
@@ -263,6 +319,8 @@ class TestPoll(Hand):
         self.assertEqual(self.kinds(MAIN), ["twin"])
         self.assertEqual(store.read_notices(MAIN)[0]["agent"], aid(1))
         self.assertEqual(self.kinds(A), [])
+        self.poll(A, "--ack", "1")    # nothing was handed out, so nothing is acked
+        self.assertEqual(len(store.pending_messages(A)), 1)
 
     def test_unknown_session_files_are_said_and_do_not_hold(self):
         self.tree()
