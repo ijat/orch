@@ -117,9 +117,13 @@ def pinned_version():
 
 
 def pid_alive(pid):
-    """True when a process with this pid runs. Windows has no safe probe here (os.kill would terminate it): True."""
+    """True when a process with this pid runs. Windows asks the kernel (os.kill would terminate it); a probe that
+    cannot run there answers True, so a marker is never removed on a guess."""
     if os.name == "nt":
-        return True
+        try:
+            return int(pid) > 0 and usage._pid_alive_nt(pid)
+        except (OSError, ValueError, OverflowError, TypeError, AttributeError):
+            return True
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

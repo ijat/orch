@@ -232,7 +232,6 @@ class TestReport(DoctorBase):
         self.assertEqual(snap(), before)
 
 
-@unittest.skipUnless(POSIX, "open on Windows (notes.md, step 7): the index marker's dead-pid check, index_target mocks and X_OK modes")
 class TestIndex(DoctorBase):
     def test_binary_found_through_orch_index_real(self):
         path = self.fake_index()
@@ -274,6 +273,7 @@ class TestIndex(DoctorBase):
                 mock.patch.object(doctor, "index_target", return_value=""):
             self.assertIsNone(doctor.find_index())
 
+    @unittest.skipUnless(POSIX, "Windows keeps no execute bit: os.access(X_OK) is true for every file")
     def test_a_non_executable_file_is_not_a_binary(self):
         path = os.path.join(self.tmp, "real", "orch-index")
         make_exec(path)
@@ -304,7 +304,8 @@ class TestIndex(DoctorBase):
                  ("Linux", "x86_64"): "x86_64-unknown-linux-musl", ("Linux", "aarch64"): "aarch64-unknown-linux-musl",
                  ("FreeBSD", "amd64"): ""}
         for (system, machine), want in cases.items():
-            with mock.patch("platform.system", return_value=system), mock.patch("platform.machine", return_value=machine):
+            with mock.patch("platform.system", return_value=system), mock.patch("platform.machine", return_value=machine), \
+                    mock.patch.object(os, "name", "posix"):      # the Unix mapping, on any host
                 self.assertEqual(doctor.index_target(), want, (system, machine))
 
     def test_version_ok_when_it_matches_the_pin(self):
