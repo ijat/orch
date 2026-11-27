@@ -84,7 +84,7 @@ class WindowsExecLookup(unittest.TestCase):
         self.repo, self.bin = os.path.join(self.tmp, "repo"), os.path.join(self.tmp, "bin")
         for d in (self.repo, self.bin):
             os.makedirs(d)
-            with open(os.path.join(d, "sh.BAT"), "w", encoding="utf-8") as fh:
+            with open(os.path.join(d, "sh.BAT"), "w", encoding="utf-8", newline="\n") as fh:
                 fh.write("x\n")
         here = os.getcwd()
         os.chdir(self.repo)
