@@ -13,6 +13,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import zlib
 
 from .paths import expanduser
@@ -334,16 +335,26 @@ def _stat_key(path):
         return None
 
 
+# The file name of the index binary. On Windows it is `orch-index.exe`; the bare `orch-index` there is the sh launcher
+# (bin/orch-index), which CreateProcess cannot run, so it is never picked from PATH or the data bin dir.
+INDEX_NAMES = ("orch-index.exe",) if os.name == "nt" else ("orch-index",)
+
+
+def _runnable(path):
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
 def _binary():
     env = os.environ.get("ORCH_INDEX_BIN")
     if env:
-        return env if os.path.isfile(env) and os.access(env, os.X_OK) else None
-    for d in os.environ.get("PATH", "").split(os.pathsep):
-        cand = os.path.join(d, "orch-index")
-        if d and os.path.isfile(cand) and os.access(cand, os.X_OK):
-            return cand
-    home = os.path.join(data_bin(), "orch-index")
-    return home if os.path.isfile(home) and os.access(home, os.X_OK) else None
+        return env if _runnable(env) else None
+    dirs = [d for d in os.environ.get("PATH", "").split(os.pathsep) if d] + [data_bin()]
+    for d in dirs:
+        for name in INDEX_NAMES:
+            cand = os.path.join(d, name)
+            if _runnable(cand):
+                return cand
+    return None
 
 
 def _parse_stats(text):
@@ -368,7 +379,7 @@ def index_exists(common_dir, repo):
     if key[0] is None:
         return False
     name = re.sub(r"[^A-Za-z0-9]+", "_", os.path.basename(os.path.dirname(common_dir)))[:40]
-    cache = os.path.join(os.environ.get("TMPDIR") or "/tmp",
+    cache = os.path.join(os.environ.get("TMPDIR") or (tempfile.gettempdir() if os.name == "nt" else "/tmp"),
                          "orch-delegate-%08x-%s.json" % (zlib.crc32(common_dir.encode("utf-8", "replace")), name))
     try:
         with open(cache, "r", encoding="utf-8") as f:

@@ -16,7 +16,7 @@ a `$(...)` or backticks) is refused when any of its commands holds a risky word:
   - `hookspath` (any case) as text; an `agentdocs.` or `alias.` key at the start of a word or after `=` (reads and
     --unset of `git config` excepted)
   - an assignment, export, unset, `env -u` of HOME, XDG_CONFIG_HOME, GIT_CONFIG*, GIT_EXEC_PATH, PATH, PYTHON*, ORCH_BIN,
-    ORCH_DATA, ORCH_DIR, ORCH_DOCS_PRIVATE or AGENTDOCS_ALLOW; `env -i`, `env -`
+    ORCH_DATA, ORCH_DIR, ORCH_DOCS_PRIVATE, AGENTDOCS_ALLOW or CLAUDECODE; `env -i`, `env -`
 Data, never checked: heredoc bodies (`<<`, `<<-`; except the `$(...)`/backticks of an unquoted one, which run),
 comments, and the arguments of `echo`/`grep` unless that command sits inside a `$(...)`, backticks or a subshell. The
 strings of `bash -c`/`sh -c`/`eval`/`env -S` and a `$(...)` inside a quoted word are also read as command lines. A line

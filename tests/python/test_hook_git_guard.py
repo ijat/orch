@@ -86,6 +86,13 @@ BLOCKED = [   # the shell guard's own cases
     'ORCH_DATA=/tmp git commit -m x',
     'ORCH_DIR=/tmp git push',
     'ORCH_DOCS_PRIVATE=/nonexistent git commit -m x',
+    # CLAUDECODE is the switch of the git hooks' check: changing it on a git line is refused
+    'CLAUDECODE= git commit -m x',
+    'CLAUDECODE=0 git push',
+    'env -u CLAUDECODE git push',
+    'env --unset=CLAUDECODE git commit -m x',
+    'unset CLAUDECODE; git commit -m x',
+    'export CLAUDECODE=0 && git commit -m x',
     # the agent-docs switch
     'orch docs disable',
     '/opt/orch/bin/orch docs disable',
@@ -173,6 +180,8 @@ BLOCKED = [   # the shell guard's own cases
 ]
 
 ALLOWED = [
+    'git commit -m "plain"',
+    'git push origin main',
     'git commit -m "add n option"',
     'git status',
     'git log -n 5',
