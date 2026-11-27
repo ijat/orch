@@ -1056,7 +1056,7 @@ class TestHooks(Base):
     def test_process_info_reads_the_kernel_executable_and_exact_argv(self):
         me = docs.process_info(os.getpid())
         if me is None:
-            self.skipTest("no process reader on this platform")
+            self.skipTest("orch reads no process table here (Windows: the hook depth limit ends a loop instead; plan step 6, Revision 1)")
         self.assertEqual(os.path.realpath(me[2]), os.path.realpath(os.getcwd()))
         child = subprocess.Popen(["bash", "-c", 'exec -a "%s docs hook pre-commit" sleep 30' % LAUNCHER])
         self.addCleanup(lambda: (child.kill(), child.wait()))
