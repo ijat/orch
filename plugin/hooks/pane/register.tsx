@@ -1677,8 +1677,9 @@ export const registerPane: Register = on => {
       const rowW = inner - (grouped ? 2 : 0)
       const questionTitle = (q: StatusQuestion) => `Question ${q.n}${q.topic ? `: ${q.topic}` : ''}`
       const box = (multi: boolean, chosen: boolean) => (multi ? (chosen ? '☑ ' : '☐ ') : (chosen ? '● ' : '○ '))
+      // The replaced answers, newest first; in a change view (an answer in force) not one equal to that answer.
       const earlier = (q: StatusQuestion, shown: number) => {
-        const old = [...(q.old_answers ?? [])].reverse()
+        const old = [...(q.old_answers ?? [])].reverse().filter(o => !isSent(q) || differs(q, o.answer))
         return [
           ...old.slice(0, shown).map(o => <Text dimColor>{`Earlier answer: "${answerText(q, o.answer)}"`}</Text>),
           ...(shown > 1 && old.length > shown ? [<Text dimColor>{`· ${old.length - shown} more earlier`}</Text>] : []),

@@ -2544,6 +2544,17 @@ test('a sent question shows the change view: options fetched by id, the preview,
   await ui.unmount()
 })
 
+test('the change view leaves out an earlier answer equal to the one in force, and keeps the others', async ($, on) => {
+  const old = (answer: string) => ({ answer, at: '2026-10-29T10:00Z', until: '2026-10-29T10:10Z', via: 'pane', void: null })
+  const sent = q7Sent('Add a limit', { detail: 'full', options: Q7_OPTIONS, old_answers: [old('No limit'), old('Add a limit')] })
+  const { ui } = await pane($, on, [withQs(PROGRAM, [mkq(9)], [sent], 1)])
+  await ui.press({ key: 'nav-prev:app/build' })
+  const text = await allText(ui)
+  expect(text).toContain('Earlier answer: "No limit"')
+  expect(text).not.toContain('Earlier answer: "Add a limit"')
+  await ui.unmount()
+})
+
 test('Change answer runs `orch answer --change`, refetches and wakes once with the fixed text', async ($, on) => {
   const { ui, w } = await changePane($, on)
   const after = withQs(PROGRAM, [follow(8, 7, ['Add a limit'], { visibility: 'not_needed' }), mkq(9)], [q7Sent('No limit', { answered: '2026-10-29T10:30Z', changed: '2026-10-29T10:30Z' })], 1)
