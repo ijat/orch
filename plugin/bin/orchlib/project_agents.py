@@ -23,7 +23,9 @@ Neither `list` nor `status`'s records call a terminal.
 `send` queues a message inside a pair only: a main session and an agent it owns or is the root of, or two agents of
 which one owns the other. `poll` hands the receiver one message at a time, until `--ack` of it, and only between
 sessions of the same permission class (prompting or bypassing); anything else stays queued and is listed under `held`.
-A held message waits aside: the next one that may be handed out is, in seq order (the user's ruling Q26).
+A held message waits aside: the next one that may be handed out is, in seq order (the user's ruling Q26). `take-task`
+keeps the same rule for an agent's first task: it is stamped with its opener's class when written, and handed out only
+to a session of that class; otherwise it stays and is held.
 
 `adopt SID` asks for a session the user opened: it stays `adopting` until that session runs `adopt --confirm` in its
 own tab (`adopt --self` does both). `release --all` gives it back: nothing of it is closed.
@@ -400,7 +402,7 @@ def _phase_a(ns, caller, repo, key, text, drv, um_before, moves):
         how = "new"
     pa_store.write_record(rec)
     if text:
-        pa_store.write_task(rec["id"], text)
+        pa_store.write_task(rec["id"], text, caller)    # stamped with the caller's class (S2)
     return None, (rec, how, fresh)
 
 
@@ -891,15 +893,36 @@ def cmd_report(ns):
     return 0
 
 
+TASK_HELD = {"class": "permission classes differ", "class-unknown": "a permission class is unknown",
+             "unreadable": "its file has no permission class stamp or cannot be read"}
+
+
 def cmd_take_task(ns):
+    """Print the agent's first task once and delete it, only when the session's class is known and equals the class
+    the opener had when it was written (S2: the class rule the inbox keeps). Otherwise the file stays for a later
+    take-task, nothing is printed, stderr says why and each root gets one `held` notice (D9)."""
+    if not pa_store.is_uuid(ns.session):
+        raise OrchError("not a session id (a UUID): %.80r" % (ns.session,), 2)
     with pa_store.lock():
         records = pa_store.load_records()[0]
-        if not pa_store.is_uuid(ns.session):
-            raise OrchError("not a session id (a UUID): %.80r" % (ns.session,), 2)
         rec = _by_session(records, ns.session)
-        text = pa_store.take_task(rec["id"]) if rec else None
-    if text:
-        sys.stdout.write(text)
+        there, task = pa_store.read_task(rec["id"]) if rec else (False, None)
+        if not there:
+            return 0
+        mine = pa_store.session_class(rec["session_id"])
+        reason = "unreadable" if task is None else _classes_hold(mine, task["class"])
+        if reason is None:
+            pa_store.remove_file(pa_store.task_path(rec["id"]))
+        else:
+            written = " (written %s)" % pa_store.clean_text(task["at"], 40) if task else ""
+            pa_store.notice_roots(pa_store.roots(records, rec), "held", rec["id"], _name(rec),
+                                  "the first task for %s%s is held: %s" % (_name(rec), written, TASK_HELD[reason]),
+                                  dedupe=True)
+    if reason is not None:
+        sys.stderr.write("orch: %s's first task is held (%s); it stays for a later take-task\n"
+                         % (rec["id"], TASK_HELD[reason]))
+        return 0
+    sys.stdout.write(task["text"])
     return 0
 
 
@@ -980,12 +1003,17 @@ def _ack(session_id, seq, facts):
         pa_store.remove_message(session_id, seq)
 
 
-def _hold_reason(receiver_class, msg):
-    """None when `msg` may be handed to a receiver of that class, else "class" or "class-unknown"."""
-    sender_class = msg["from"]["class"]
+def _classes_hold(receiver_class, sender_class):
+    """None when text from a sender of `sender_class` may reach a receiver of `receiver_class`: both known and equal.
+    Else "class-unknown" or "class"."""
     if receiver_class is None or sender_class not in pa_store.CLASS_NAMES:
         return "class-unknown"
     return None if sender_class == receiver_class else "class"
+
+
+def _hold_reason(receiver_class, msg):
+    """None when `msg` may be handed to a receiver of that class, else "class" or "class-unknown"."""
+    return _classes_hold(receiver_class, msg["from"]["class"])
 
 
 def _held(msg, reason):
@@ -1102,8 +1130,8 @@ def register(add):
     p.add_argument("--user-input", dest="user_input", action="store_true")
     p.add_argument("--compacted", action="store_true")
 
-    verb("take-task", cmd_take_task, "print an agent's first task once").add_argument(
-        "--session", required=True, metavar="SESSION_ID")
+    p = verb("take-task", cmd_take_task, "print an agent's first task once, to a session of its opener's class")
+    p.add_argument("--session", required=True, metavar="SESSION_ID")
 
     p = verb("send", cmd_send, "queue a message for an agent or its main session")
     p.add_argument("to", metavar="TO")

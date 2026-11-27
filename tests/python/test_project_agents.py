@@ -9,7 +9,7 @@ from unittest import mock
 import pa_testbase as base
 from pa_testbase import INSTANCE, PABase, aid, owner, record, uid
 
-from orchlib import paths, sessionfacts, terminal
+from orchlib import pa_gate, paths, sessionfacts, terminal
 from orchlib import pa_store as store
 from orchlib import project_agents as pa
 
@@ -262,11 +262,8 @@ class TestOpen(Env):
                                    "--env", "ORCH_DIR=%s" % os.environ["ORCH_DIR"], "--", self.claude,
                                    "--session-id", rec["session_id"], "-n", "proj: general"])
         self.assertNotIn("SECRET TASK TEXT", " ".join(words))
-        with open(store.task_path(rec["id"]), encoding="utf-8") as fh:
-            self.assertEqual(fh.read(), "SECRET TASK TEXT")
-        out, _ = self.ok("project-agents", "take-task", "--session", rec["session_id"])
-        self.assertEqual(out, "SECRET TASK TEXT")
-        self.assertEqual(self.ok("project-agents", "take-task", "--session", rec["session_id"])[0], "")
+        with open(store.task_path(rec["id"]), encoding="utf-8") as fh:    # the task travels in its file (TestFirstTask)
+            self.assertEqual(json.load(fh)["text"], "SECRET TASK TEXT")
 
     def test_launch_argv_passes_only_the_variables_set(self):
         self.assertEqual(pa.launch_argv("/py", "/claude", aid(1), ["-x"], env={"ORCH_DATA": "/d"}),
@@ -571,7 +568,7 @@ class TestClose(Env):
         rec["terminal"]["tab_id"] = None
         with store.lock():
             store.write_record(rec)
-            store.write_task(aid(1), "t")
+            store.write_task(aid(1), "t", MAIN)
         self.ok("project-agents", "close", aid(1))
         self.assertEqual(self.rec(aid(1))["state"], "closed")
         self.assertFalse(os.path.exists(store.task_path(aid(1))))
@@ -659,6 +656,98 @@ class TestForgetReportTask(Env):
     def test_status_has_a_driver_line(self):
         lines = self.ok("project-agents", "status")[0].splitlines()
         self.assertEqual(lines[-1], "terminal: luneterm %s, protocol 1, control on, version 0.0-fake" % INSTANCE)
+
+
+class TestFirstTask(Env):
+    """S2: the first task keeps the inbox's class rule. It is stamped with the opener's class when written and handed
+    out only to a session of that class; otherwise it stays, nothing is printed, and each root hears of it once."""
+
+    def mode(self, session_id, mode):
+        pa_gate.note_mode({"session_id": session_id, "permission_mode": mode})    # the hooks' own writer
+        self.assertTrue(os.path.isfile(store.mode_path(session_id)))
+
+    def take(self, session_id):
+        rc, out, err = self.pa("take-task", "--session", session_id)
+        self.assertEqual(rc, 0, err)
+        return out, err
+
+    def held(self):
+        return [n["text"] for n in store.read_notices(MAIN) if n["kind"] == "held"]
+
+    def test_the_task_reaches_only_a_session_of_the_openers_class(self):
+        self.mode(MAIN, "bypassPermissions")
+        a = self.open(self.proj, "--for", "do the thing")["id"]
+        sid = self.rec(a)["session_id"]
+        with open(store.task_path(a), encoding="utf-8") as fh:
+            task = json.load(fh)
+        self.assertEqual((task["v"], task["class"], task["text"]), (1, "bypassing", "do the thing"))
+        for agent_mode, why in ((None, "a permission class is unknown"), ("auto", "permission classes differ")):
+            with self.subTest(agent_mode=agent_mode):
+                if agent_mode:
+                    self.mode(sid, agent_mode)
+                for _ in range(2):
+                    out, err = self.take(sid)
+                    self.assertEqual(out, "")
+                    self.assertIn("%s's first task is held (%s)" % (a, why), err)
+                self.assertTrue(os.path.isfile(store.task_path(a)))
+                self.assertEqual(sum(why in t for t in self.held()), 1)    # once per root, however often it is asked
+        self.mode(sid, "bypassPermissions")
+        self.assertEqual(self.take(sid), ("do the thing", ""))
+        self.assertFalse(os.path.lexists(store.task_path(a)))
+        self.assertEqual(self.take(sid), ("", ""))
+
+    def test_an_opener_whose_class_is_unknown_stamps_unknown_and_it_is_never_handed_out(self):
+        a = self.open(self.proj, "--for", "t")["id"]    # MAIN has run no hooked tool: no mode file
+        sid = self.rec(a)["session_id"]
+        self.mode(sid, "default")
+        with open(store.task_path(a), encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["class"], "unknown")
+        out, err = self.take(sid)
+        self.assertEqual(out, "")
+        self.assertIn("a permission class is unknown", err)
+        self.assertTrue(os.path.isfile(store.task_path(a)))
+
+    def test_a_file_without_the_stamped_shape_is_held_never_printed(self):
+        self.mode(MAIN, "default")
+        a = self.open(self.proj)["id"]
+        sid = self.rec(a)["session_id"]
+        self.mode(sid, "default")
+        path = store.task_path(a)
+        for data in (b"plain text, as tasks were written before", b'{"v":1,"at":"x","text":"no class"}',
+                     b'{"v":1,"at":"x","class":"prompting","class":"prompting","text":"twice"}',
+                     b'{"v":true,"at":"x","class":"prompting","text":"a bool v"}',
+                     b'{"v":1,"at":"x","class":"prompting","text":"\\ud800"}', b"\xff"):
+            with self.subTest(data=data):
+                with open(path, "wb") as fh:
+                    fh.write(data)
+                out, err = self.take(sid)
+                self.assertEqual(out, "")
+                self.assertIn("no permission class stamp or cannot be read", err)
+                with open(path, "rb") as fh:
+                    self.assertEqual(fh.read(), data)
+        if os.name != "nt":    # a link is never followed, even to a well-stamped task
+            real = os.path.join(self.tmp, "real.task")
+            os.unlink(path)
+            with store.lock():
+                store.write_task(a, "through a link", MAIN)
+            os.rename(path, real)
+            os.symlink(real, path)
+            out, err = self.take(sid)
+            self.assertEqual(out, "")
+            self.assertIn("cannot be read", err)
+            self.assertTrue(os.path.islink(path))
+        self.assertEqual(len(self.held()), 1)
+        os.unlink(path)
+        with store.lock():
+            store.write_task(a, "well stamped", MAIN)
+        self.assertEqual(self.take(sid)[0], "well stamped")
+
+    def test_close_takes_a_held_task_away(self):
+        a = self.open(self.proj, "--for", "t")["id"]
+        self.take(self.rec(a)["session_id"])
+        self.assertTrue(os.path.isfile(store.task_path(a)))
+        self.ok("project-agents", "close", a)
+        self.assertFalse(os.path.lexists(store.task_path(a)))
 
 
 if __name__ == "__main__":

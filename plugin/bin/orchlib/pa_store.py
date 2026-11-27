@@ -433,11 +433,14 @@ def check_text(text):
     return text
 
 
-def write_task(agent_id, text):
-    """Write the agent's first-task file. Call it under lock()."""
-    data = check_text(text).encode("utf-8")
+def write_task(agent_id, text, opener_session_id):
+    """Write the agent's first-task file, stamped with the opener's permission class as it is now (`unknown` when its
+    mode is not known): `{"v":1,"at","class","text"}`. The class rule of the inbox holds for it too: take-task hands it
+    only to a session of that class (S2). Call it under lock()."""
+    task = {"v": 1, "at": timestamp(), "class": session_class(_session(opener_session_id)) or UNKNOWN_CLASS,
+            "text": check_text(text)}
     make_dir(root())
-    write_atomic(task_path(agent_id), data)
+    write_atomic(task_path(agent_id), (json.dumps(task, sort_keys=True) + "\n").encode("utf-8"))
 
 
 def remove_file(path):
@@ -449,21 +452,32 @@ def remove_file(path):
         pass
 
 
-def take_task(agent_id):
-    """The first-task text, read once and deleted; None when there is none. Call it under lock()."""
+def read_task(agent_id):
+    """(there, task) for the agent's first-task file: (False, None) when there is none; (True, None) when it is there
+    but is no regular file or does not hold write_task's stamped shape (such a file is held, never handed out); else
+    (True, {"at", "class", "text"}), an odd class made `unknown`. It only reads: the taker deletes it."""
     path = task_path(agent_id)
     try:
-        if not stat.S_ISREG(os.lstat(path).st_mode):
-            return None
+        if not stat.S_ISREG(os.lstat(path).st_mode):    # a link, FIFO or folder: never followed or opened
+            return True, None
         with open(path, "rb") as fh:
-            data = fh.read(TASK_LIMIT + 1)
+            data = fh.read(MESSAGE_FILE_LIMIT + 1)
     except FileNotFoundError:
-        return None
-    remove_file(path)
+        return False, None
+    except OSError:
+        return True, None
+    if len(data) > MESSAGE_FILE_LIMIT:
+        return True, None
     try:
-        return data[:TASK_LIMIT].decode("utf-8")
-    except UnicodeDecodeError:
-        return None
+        task = strict_json(data)
+        if not (isinstance(task, dict) and type(task.get("v")) is int and task["v"] == 1
+                and isinstance(task.get("at"), str) and isinstance(task.get("class"), str)):
+            return True, None
+        text = check_text(task["text"])
+    except (ValueError, KeyError, TypeError, RecursionError, OrchError):
+        return True, None
+    return True, {"at": task["at"], "class": task["class"] if task["class"] in CLASS_NAMES else UNKNOWN_CLASS,
+                  "text": text}
 
 
 def remove_inbox(session_id):
