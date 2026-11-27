@@ -1,10 +1,12 @@
-"""`orch hook git-guard`: a PreToolUse hook on the Bash tool that refuses git commands which bypass or loosen the
-agent-docs hooks, and the commands that would turn the agent-docs switch off. Agents never skip hooks; a human who
-must can run the command themselves.
+"""`orch hook git-guard`: the PreToolUse hook on the Bash tool. It refuses git commands which bypass or loosen the
+agent-docs hooks, and the commands that would turn the agent-docs switch off (agents never skip hooks; a human who
+must can run the command themselves), and it asks the user before a `git push` of a project agent (pa_gate.py).
 
-Reads the PreToolUse JSON on stdin. Exit 2 and one stderr message when blocked, exit 0 otherwise. It acts only when the
-`agent_docs` setting is `on`: with the switch off it exits 0 before reading stdin (the cost is one settings read).
-Fails open: unreadable JSON, or any surprise, allows the call (the git hooks still check content at commit and push).
+Reads the PreToolUse JSON on stdin. Exit 2 and one stderr message when blocked, else exit 0, with the `ask` answer on
+stdout for such a push. The refusals act only when the `agent_docs` setting is `on`, and fail open: unreadable JSON, or
+any surprise, allows the call (the git hooks still check content at commit and push). The push answer reads no setting;
+in a session that has ORCH_PROJECT_AGENT it is also the answer to unreadable input and to any error on its way. It also
+notes the session's permission mode while `project_agents` is not `off`.
 
 The decision is per command line (gitrules.py): a line that runs no git is allowed, except an `AGENTDOCS_ALLOW=`
 assignment and the switch-off commands `orch docs disable` / `orch setting set agent_docs off`, refused anywhere. A line
@@ -39,31 +41,59 @@ def settings_file():
     return os.path.join(home, ".claude", "orch-data", "settings.json")
 
 
-def switch_on():
-    """True only when settings.json holds agent_docs = "on"; a missing or malformed file is off."""
+# Here and not in pa_gate, so that it can still be given when that module is what fails.
+PUSH_ASK = {"hookSpecificOutput": {
+    "hookEventName": "PreToolUse", "permissionDecision": "ask",
+    "permissionDecisionReason": "orch: this session is a project agent; a git push needs your OK here"}}
+
+
+def load_settings():
+    """settings.json's object when it names a switch a hook reads, else {} (as for a missing or malformed file)."""
     try:
         with open(settings_file(), encoding="utf-8") as fh:
             text = fh.read()
-        if '"agent_docs"' not in text:
-            return False
+        if '"agent_docs"' not in text and '"project_agents"' not in text:
+            return {}
         import json
         data = json.loads(text)
-        return isinstance(data, dict) and data.get("agent_docs") == "on"
+        return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
-        return False
+        return {}
+
+
+def switch_on(settings=None):
+    """True only when settings.json holds agent_docs = "on"; a missing or malformed file is off."""
+    return (load_settings() if settings is None else settings).get("agent_docs") == "on"
 
 
 def run():
+    payload, settings = None, {}
     try:
-        if not switch_on():
-            return 0
         import json
-        from . import gitrules
-        cmd = json.load(sys.stdin).get("tool_input", {}).get("command", "")
-        bad = gitrules.reasons(cmd) if isinstance(cmd, str) else []
+        payload = json.load(sys.stdin)
+    except BaseException:
+        pass
+    try:
+        settings = load_settings()
+        from . import pa_gate
+        pa_gate.note_mode(payload, settings)
+    except BaseException:   # never changes the answer
+        pass
+    try:
+        if switch_on(settings):
+            from . import gitrules
+            cmd = payload.get("tool_input", {}).get("command", "")
+            bad = gitrules.reasons(cmd) if isinstance(cmd, str) else []
+            if bad:
+                sys.stderr.write(gitrules.message(bad) + "\n")
+                return 2    # a refusal wins: no push answer
     except BaseException:   # fail open
-        return 0
-    if bad:
-        sys.stderr.write(gitrules.message(bad) + "\n")
-        return 2
+        pass
+    try:
+        from . import pa_gate
+        answer = pa_gate.push_answer(payload, os.environ)
+    except BaseException:
+        answer = PUSH_ASK if "ORCH_PROJECT_AGENT" in os.environ else None
+    if answer is not None:
+        sys.stdout.write(json.dumps(answer) + "\n")
     return 0

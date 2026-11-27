@@ -307,6 +307,7 @@ class Base(unittest.TestCase):
     def hook(self, payload, raw=False):
         env = dict(os.environ, ORCH_DIR=self.orch)
         env.pop("ORCH_DATA", None)
+        env.pop("ORCH_PROJECT_AGENT", None)    # a project agent running the tests would be asked before a push
         data = payload if raw else json.dumps({"tool_name": "Bash", "tool_input": {"command": payload}})
         return subprocess.run([sys.executable, LAUNCHER, "hook", "git-guard"], input=data, capture_output=True,
                               encoding="utf-8", errors="replace", env=env)
@@ -382,9 +383,13 @@ class TestHook(Base):
                 res = self.hook(cmd)
                 self.assertEqual((res.returncode, res.stderr), (0, ""), cmd)
 
-    def test_off_exits_before_reading_stdin(self):
+    def test_off_passes_unreadable_input_without_an_answer(self):
         res = self.hook("{ not json", raw=True)
-        self.assertEqual((res.returncode, res.stderr), (0, ""))
+        self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "", ""))
+
+    def test_off_gives_no_push_answer_outside_a_project_agent(self):
+        res = self.hook("git push --no-verify")
+        self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "", ""))
 
     def test_malformed_input_fails_open_when_on(self):
         self.switch("on")

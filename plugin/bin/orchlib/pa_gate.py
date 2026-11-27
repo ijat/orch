@@ -1,0 +1,164 @@
+"""The hook side of project agents: the push `ask` of `orch hook git-guard`, and the note of each session's permission
+mode that the class rule of `send` and `poll` reads.
+
+It runs on every Bash call, so it loads only json, os, re and gitguard, and repeats what it needs of pa_store (a test
+keeps the directory and the record rules equal). A session is managed when ORCH_PROJECT_AGENT is defined, with any
+value, or when a record that parses names the payload's session id. Both signals are advisory against the agent they
+gate: a settings file can empty the variable, and a record is a file the agent can delete.
+"""
+import json
+import os
+import re
+
+from . import gitguard
+
+MARKER = "ORCH_PROJECT_AGENT"
+AGENT_ID_RE = re.compile(r"pa-[0-9a-f]{12}")
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+KEY_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
+MODE_RE = re.compile(r"[A-Za-z]{1,32}")
+STATES = ("starting", "adopting", "working", "idle", "question", "closed")
+SETTING_ON = ("auto", "offer")
+# The push predicate reads the command without its quoting characters, so g''it, "git", \git and pu""sh are seen.
+QUOTING_RE = re.compile(r"[\"'\\]")
+GIT_RE = re.compile("git", re.I | re.A)
+PUSH_RE = re.compile(r"(?<![A-Za-z0-9_])push(?![A-Za-z0-9_])", re.I | re.A)
+
+
+def is_push(command):
+    """Coarse and fail safe: `git` anywhere and `push` as a word of its own (`git log --grep=push` counts too)."""
+    text = QUOTING_RE.sub("", command)
+    return bool(GIT_RE.search(text) and PUSH_RE.search(text))
+
+
+def root(env):
+    """pa_store.root() for the environment `env`."""
+    if env.get("ORCH_DATA"):
+        return os.path.join(env["ORCH_DATA"], "project-agents")
+    if env.get("ORCH_DIR"):
+        return os.path.join(env["ORCH_DIR"], ".orch-project-agents")
+    home = (env.get("HOME") if os.name == "nt" else None) or os.path.expanduser("~")    # as paths.user_home()
+    return os.path.join(home, ".claude", "orch-data", "project-agents")
+
+
+# -- the record signal -------------------------------------------------------------------------------------------
+
+def _full(pattern, value):
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def _unique_keys(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError("duplicate key")
+        out[key] = value
+    return out
+
+
+def _finite(text):
+    value = float(text)
+    if value - value != 0:    # nan or an infinity
+        raise ValueError("not a finite number")
+    return value
+
+
+def _absolute(value):
+    return isinstance(value, str) and "\0" not in value and os.path.isabs(value)
+
+
+def _is_owner(value):
+    return (isinstance(value, dict) and _full(UUID_RE, value.get("session_id")) and "agent_id" in value
+            and (value["agent_id"] is None or _full(AGENT_ID_RE, value["agent_id"])))
+
+
+def _is_record(rec, agent_id):
+    """pa_store.is_record."""
+    if not isinstance(rec, dict) or "root" not in rec or "worktree" not in rec:
+        return False
+    owners, top, terminal, worktree = rec.get("owners"), rec["root"], rec.get("terminal"), rec["worktree"]
+    return (type(rec.get("v")) is int and rec["v"] == 1
+            and _full(AGENT_ID_RE, agent_id) and rec.get("id") == agent_id
+            and _full(UUID_RE, rec.get("session_id"))
+            and _full(KEY_RE, rec.get("task"))
+            and rec.get("state") in STATES
+            and isinstance(owners, list) and all(_is_owner(o) for o in owners)
+            and (top is None or (isinstance(top, dict) and _full(UUID_RE, top.get("session_id"))
+                                 and isinstance(top.get("repo_root"), str)))
+            and _absolute(rec.get("repo_root")) and _absolute(rec.get("cwd"))
+            and isinstance(terminal, dict) and type(terminal.get("by_orch")) is bool and "tab_id" in terminal
+            and (terminal["tab_id"] is None or type(terminal["tab_id"]) is int)
+            and (worktree is None or (isinstance(worktree, dict)
+                                      and all(isinstance(worktree.get(k), str) for k in ("path", "branch", "base")))))
+
+
+def _record_session(path, agent_id):
+    """The session id of the record in `path`, None when it holds none that parses."""
+    try:
+        if not os.path.isfile(path):    # a FIFO or a device would block or never end
+            return None
+        with open(path, "rb") as fh:
+            rec = json.loads(fh.read().decode("utf-8"), object_pairs_hook=_unique_keys, parse_float=_finite,
+                             parse_constant=_finite)
+    except (OSError, ValueError, RecursionError):
+        return None
+    return rec["session_id"] if _is_record(rec, agent_id) else None
+
+
+def _recorded(session_id, base):
+    """Whether a record in `base`, in any state, is of `session_id`. A store that exists but cannot be listed counts
+    as one: fail closed, the cost is a dialog."""
+    try:
+        names = os.listdir(base)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if not _full(UUID_RE, session_id):
+        return False
+    return any(_record_session(os.path.join(base, name), name[:-len(".json")]) == session_id
+               for name in names if name.endswith(".json") and not name.startswith("."))
+
+
+def push_answer(payload, env):
+    """gitguard.PUSH_ASK for a git push in a managed session, else None. `payload` is the hook's parsed stdin, None
+    when it could not be read; then, and on any error, only the variable can be read."""
+    try:
+        if payload is not None:
+            tool_input = payload.get("tool_input")
+            command = tool_input.get("command") if isinstance(tool_input, dict) else None
+            if not isinstance(command, str) or not is_push(command):
+                return None
+            managed = MARKER in env or _recorded(payload.get("session_id"), root(env))
+            return gitguard.PUSH_ASK if managed else None
+    except BaseException:
+        pass
+    return gitguard.PUSH_ASK if MARKER in env else None
+
+
+# -- mode notes --------------------------------------------------------------------------------------------------
+
+def note_mode(payload, settings=None):
+    """Write the session's permission mode to `modes/<session id>` when it differs from what is there. Only with
+    project_agents not off, and only from a payload of the session itself (a subagent's mode is not the session's).
+    `settings` is gitguard.load_settings() when the caller has read it. Never raises: no hook answer depends on it."""
+    try:
+        session_id, mode = payload.get("session_id"), payload.get("permission_mode")
+        if "agent_id" in payload or not _full(UUID_RE, session_id) or not _full(MODE_RE, mode):
+            return
+        if settings is None:
+            settings = gitguard.load_settings()
+        if settings.get("project_agents") not in SETTING_ON:
+            return
+        path = os.path.join(root(os.environ), "modes", session_id)
+        data = (mode + "\n").encode("ascii")
+        if os.path.isfile(path):
+            with open(path, "rb") as fh:
+                if fh.read(len(data) + 1) == data:
+                    return
+        from .paths import write_atomic, writes_allowed    # a heavier import: only when there is a mode to write
+        if writes_allowed():
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            write_atomic(path, data)
+    except BaseException:
+        pass
