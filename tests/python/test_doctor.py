@@ -17,8 +17,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "plugin", "bin"))
 
+import shexec  # noqa: E402
 import test_core as core  # noqa: E402
-from orchlib import doctor  # noqa: E402
+from orchlib import doctor, paths  # noqa: E402
 
 POSIX = os.name != "nt"
 NO_WRITE = {"ORCH_DIR": "", "ORCH_DATA": ""}      # a development copy not told where to write
@@ -448,16 +449,14 @@ class TestInstall(DoctorBase):
         with open(os.path.join(d, "installed_plugins.json"), "w", encoding="utf-8", newline="\n") as fh:
             json.dump({"version": 2, "plugins": {"orch@orch": [{"scope": "user", "installPath": p} for p in paths]}}, fh)
 
-    @unittest.skipUnless(POSIX, "symlinks")
     def test_pointer_to_the_listed_root_is_ok(self):
         listed = os.path.join(self.tmp, "cache", "abc")
         os.makedirs(listed)
         self.listing(listed)
         os.makedirs(self.data)
-        os.symlink(listed, os.path.join(self.data, "plugin"))
+        paths.link_dir(listed, os.path.join(self.data, "plugin"))
         self.assertEqual(self.check("install.pointer")["status"], "ok")
 
-    @unittest.skipUnless(POSIX, "symlinks")
     def test_pointer_to_another_root_warns(self):
         listed = os.path.join(self.tmp, "cache", "new")
         old = os.path.join(self.tmp, "cache", "old")
@@ -465,29 +464,30 @@ class TestInstall(DoctorBase):
         os.makedirs(old)
         self.listing(listed)
         os.makedirs(self.data)
-        os.symlink(old, os.path.join(self.data, "plugin"))
+        paths.link_dir(old, os.path.join(self.data, "plugin"))
         c = self.check("install.pointer")
         self.assertEqual((c["status"], c["fix"]["kind"]), ("warn", "manual"))      # a development copy cannot move it
         self.assertIn("not the installed copy", c["detail"])
         self.assertIn("start a new session or run /reload-plugins; the pointer moves at SessionStart", c["fix"]["text"])
 
-    @unittest.skipUnless(POSIX, "symlinks")
     def test_pointer_dangling_or_missing_warns_and_is_auto_only_for_the_live_copy(self):
         self.listing(os.path.realpath(self.plugin))
         c = self.check("install.pointer")
         self.assertIn("missing", c["detail"])
         self.assertEqual((c["status"], c["fix"]["kind"]), ("warn", "manual"))
         os.makedirs(self.data)
-        os.symlink(os.path.join(self.tmp, "gone"), os.path.join(self.data, "plugin"))
+        gone = os.path.join(self.tmp, "gone")
+        os.makedirs(gone)                       # a junction needs its target when it is made; then the target goes
+        paths.link_dir(gone, os.path.join(self.data, "plugin"))
+        os.rmdir(gone)
         with mock.patch.dict(os.environ, self.env), mock.patch.object(doctor, "is_live", return_value=True):
             kind, detail = doctor.check_install_pointer(None)[2], doctor.check_install_pointer(None)[1]
         self.assertEqual(kind, "auto")
         self.assertIn("gone", detail)
 
-    @unittest.skipUnless(POSIX, "symlinks")
     def test_pointer_without_a_listing_is_ok_when_it_resolves(self):
         os.makedirs(self.data)
-        os.symlink(self.plugin, os.path.join(self.data, "plugin"))
+        paths.link_dir(self.plugin, os.path.join(self.data, "plugin"))
         c = self.check("install.pointer")
         self.assertEqual(c["status"], "ok")
         self.assertIn("no installed_plugins.json entry", c["detail"])
@@ -701,18 +701,24 @@ class TestTasks(DoctorBase):
             self.assertEqual(self.check(cid)["detail"], "not in a git repo")
 
 
+EXE = "" if POSIX else ".exe"      # the installer leaves orch-index.exe on Windows
+# the installed binary: a one-line sh script on POSIX; on Windows a real .exe that runs on its own and exits 0 for
+# --version (System32's curl.exe; CreateProcess cannot run a script named .exe), so the re-check after the install runs it
+STANDALONE_EXE = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "curl.exe")
+INSTALLED = "printf '#!/bin/sh\\nexit 0\\n' > \"$2/orch-index\"" if POSIX else 'cp "%s" "$2/orch-index.exe"' % STANDALONE_EXE.replace("\\", "/")
 INSTALLER_OK = """#!/bin/sh
 [ "$1" = --dest ] || exit 2
-mkdir -p "$2" && printf '#!/bin/sh\\nexit 0\\n' > "$2/orch-index" && chmod +x "$2/orch-index"
-echo "installed $2/orch-index v%s"
-""" % PIN
+mkdir -p "$2" && %s && chmod +x "$2/orch-index%s"
+echo "installed $2/orch-index%s v%s"
+""" % (INSTALLED, EXE, EXE, PIN)
 
 
-@unittest.skipUnless(POSIX, "fake installer and orch-index are shell scripts")
 class TestFix(DoctorBase):
     def setUp(self):
         DoctorBase.setUp(self)
-        self.env["PATH"] = self.gitbin + os.pathsep + "/bin" + os.pathsep + "/usr/bin"     # the installer needs mkdir
+        # the installer needs mkdir, printf, chmod: Git's own usr/bin (next to the sh that runs it) on Windows
+        tools = [os.path.dirname(shexec.SH)] if os.name == "nt" else ["/bin", "/usr/bin"]
+        self.env["PATH"] = os.pathsep.join([self.gitbin] + tools)
 
     def fix(self, repo=None, env=None, *flags):
         rc, out, err = self.run_orch("doctor", "--fix", "--json", "--repo", repo or self.nogit, *flags, env=env or {})
@@ -798,7 +804,7 @@ class TestFix(DoctorBase):
 
     def test_the_fixers_refuse_a_path_outside_the_scope_even_when_called_directly(self):
         with mock.patch.dict(os.environ, dict(self.env, ORCH_DATA="", ORCH_DIR=self.scratch_tasks())):
-            self.assertEqual(os.path.expanduser("~"), self.home)   # the temp home: never the real ~/.claude
+            self.assertEqual(paths.user_home(), self.home)   # the temp home: never the real ~/.claude
             result, detail = doctor.fix_data_folders(None)
             self.assertEqual(result, "done")                       # only ORCH_DIR's tasks folder
             for name in ("orch-data", "logs", "cache"):            # the temp home's data folders are named as left alone
@@ -862,9 +868,9 @@ class TestFix(DoctorBase):
         f = self.results(rep)["index.binary"]
         self.assertEqual(f["result"], "done")
         self.assertIn("installed", f["detail"])
-        self.assertTrue(os.access(os.path.join(self.data, "bin", "orch-index"), os.X_OK))
+        self.assertTrue(os.access(os.path.join(self.data, "bin", "orch-index" + EXE), os.X_OK))
         self.assertEqual(next(c for c in rep["checks"] if c["id"] == "index.binary")["status"], "ok")
-        self.assertEqual(rc, 0)         # the re-check decides the exit code
+        self.assertEqual(rc, 0, [(c["id"], c["detail"]) for c in rep["checks"] if c["status"] == "fail"])   # the re-check decides the exit code
 
     def test_binary_script_failure_is_failed_with_its_last_line_and_the_exit_stays_2(self):
         self.installer("#!/bin/sh\necho first\necho 'failed: checksum mismatch'\nexit 1\n")
@@ -902,10 +908,17 @@ class TestFix(DoctorBase):
             result, detail = doctor.fix_index_binary(None)
         self.assertEqual(result, "skipped")
         self.assertIn("Git Bash", detail)
-        self.assertFalse(os.path.exists(os.path.join(self.data, "bin", "orch-index")))
+        self.assertFalse(os.path.exists(os.path.join(self.data, "bin", "orch-index" + EXE)))
 
     def test_windows_bash_is_found_next_to_git(self):
         gitdir = os.path.join(self.tmp, "Git", "cmd")
+        make_exec(os.path.join(gitdir, "git.exe"))
+        bash = make_exec(os.path.join(self.tmp, "Git", "bin", "bash.exe"))
+        with mock.patch.object(shutil, "which", return_value=os.path.join(gitdir, "git.exe")):
+            self.assertEqual(doctor.windows_bash(), os.path.realpath(bash))
+
+    def test_windows_bash_is_found_from_the_mingw64_git_a_git_bash_session_finds_first(self):
+        gitdir = os.path.join(self.tmp, "Git", "mingw64", "bin")
         make_exec(os.path.join(gitdir, "git.exe"))
         bash = make_exec(os.path.join(self.tmp, "Git", "bin", "bash.exe"))
         with mock.patch.object(shutil, "which", return_value=os.path.join(gitdir, "git.exe")):

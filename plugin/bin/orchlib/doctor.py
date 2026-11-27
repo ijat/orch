@@ -662,12 +662,14 @@ def fix_pointer(ctx):
 
 
 def windows_bash():
-    """The bash that ships with Git for Windows, found next to git; None when there is none."""
+    """The bash that ships with Git for Windows, found from git: next to it, or from Git's own folders (cmd\\git.exe,
+    bin\\git.exe, and mingw64\\bin\\git.exe, the git a Git Bash session finds first); None when there is none."""
     git_exe = shutil.which("git")
     if not git_exe:
         return None
     here = os.path.dirname(os.path.realpath(git_exe))
-    for rel in (("bash.exe",), ("..", "bin", "bash.exe"), ("..", "usr", "bin", "bash.exe")):
+    for rel in (("bash.exe",), ("..", "bin", "bash.exe"), ("..", "usr", "bin", "bash.exe"),
+                ("..", "..", "bin", "bash.exe"), ("..", "..", "usr", "bin", "bash.exe")):
         cand = os.path.normpath(os.path.join(here, *rel))
         if os.path.isfile(cand):
             return cand
