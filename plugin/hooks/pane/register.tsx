@@ -11,7 +11,7 @@ import {
   historyRows, isChosen, isCritical, isMulti, togglePick, metaText, needsHoldRow, nextInQueue, openListOf, optionNote, pageCount, pickCurrent, pickedLabel,
   recommendedOf, skipFor, staleQuestion, UNGROUPED, HOLD_LABEL, HOLD_NOTE,
   CHANGE_WAKE_TEXT, MULTI_SEP, answerText, asksBecause, changeAnswerOf, changeArgv, changeEffects, differs, isSent, kindOf, listWindow, navList, sendPairs,
-  paneVisibility, sentEntry, staleChange, visibilityOf,
+  sentEntry, staleChange, unconfirmedParent, unlocks, visibilityOf,
   COMPACT_SEND_NOTE, COMPACT_TOOL, COMPACT_TOOL_FULL, COMPACT_WAKE_TEXT, busyReason,
 } from './lib'
 import type { ItemState, MdLine, MemoryState } from './lib'
@@ -1066,10 +1066,9 @@ async function skipQuestion($: EngineInterface, t: StatusTask, q: StatusQuestion
 async function openQuestion($: EngineInterface, t: StatusTask, q: StatusQuestion) {
   const v = await viewNow($, t)
   const left = v.current
-  // A follow-up shown only by the answer in view would vanish on leaving it: that answer counts, as with Next.
-  if (left && left.id !== q.id && !isSent(left) && !isSent(q) && paneVisibility(q, v.known, v.mine, q.id, v.sent) !== 'shown') {
-    await confirmQuestion($, t, left)
-  }
+  // Opening a follow-up of the answer in view confirms that answer, as Next does: it cannot be sent without it (and one
+  // shown only by a preselection would vanish).
+  if (left && left.id !== q.id && !isSent(left) && !isSent(q) && unlocks(left, q, v.known, v.mine, v.sent)) await confirmQuestion($, t, left)
   if (!isSent(q)) await writeDrafts($, all => (draftOf(all, t.id, q.id) ? withDraft(all, t.id, q.id, { skipped: false }) : all))
   await viewQuestion($, t, q)
 }
@@ -1744,13 +1743,18 @@ export const registerPane: Register = on => {
         // What a skip would move to; with nothing, there is no Skip (as for a last question).
         const others = q ? nextInQueue(v.askable(), v.mine, q.id) : null
         if (!q && pairs.length === 0) return null
+        // An answered follow-up that no Send would take yet: its parent's answer is still to be confirmed.
+        const waits = q && !ready.has(q.id) && answerOf(q, v.mine[q.id]) !== null ? unconfirmedParent(q, v.known, v.mine) : undefined
         return (
-          <Box flexDirection="row" marginTop={1} paddingLeft={2} columnGap={6}>
-            {pairs.length > 0
-              ? <Button key={`send:${t.id}`} variant="primary" onPress={() => sendTask($, t)}>{`Send ${plural(pairs.length, 'answer')}`}</Button>
-              : <Text color="warning">Choose an option first</Text>}
-            {q && others !== null ? <Button key={`skip:${t.id}`} onPress={() => skipQuestion($, t, q)}>Skip for now</Button> : null}
-            {pairs.length > 0 && others === null ? <Text dimColor>{afterSend(t)}</Text> : null}
+          <Box flexDirection="column" marginTop={1} paddingLeft={2}>
+            {waits ? <Text color="warning">{`Confirm Question ${waits.n} first (Next on it)`}</Text> : null}
+            <Box flexDirection="row" columnGap={6}>
+              {pairs.length > 0
+                ? <Button key={`send:${t.id}`} variant="primary" onPress={() => sendTask($, t)}>{`Send ${plural(pairs.length, 'answer')}`}</Button>
+                : waits ? null : <Text color="warning">Choose an option first</Text>}
+              {q && others !== null ? <Button key={`skip:${t.id}`} onPress={() => skipQuestion($, t, q)}>Skip for now</Button> : null}
+              {pairs.length > 0 && others === null ? <Text dimColor>{afterSend(t)}</Text> : null}
+            </Box>
           </Box>
         )
       }

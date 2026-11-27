@@ -10,7 +10,7 @@ import {
   pageCount, pickCurrent, pickedLabel, staleQuestion, togglePick, isChosen, isMulti, needsHoldRow, openListOf, skipFor,
   COMPACT_TOOL_FULL, COMPACT_WAKE_TEXT, busyReason,
   CHANGE_WAKE_TEXT, asksBecause, changeAnswerOf, changeArgv, changeEffects, differs, kindOf, listWindow, navList, paneVisibility, sendPairs,
-  sentEntry, staleChange,
+  sentEntry, staleChange, unlocks,
 } from '../hooks/pane/lib'
 import type { ItemState, MdLine } from '../hooks/pane/lib'
 import type { DoctorReport, Draft, IndexStatus, StatusQuestion, StatusTask } from '../types'
@@ -2282,6 +2282,14 @@ test('a hidden or not-needed question is neither auto-answered nor listed', () =
   expect(navList([mkq(1, { visibility: 'hidden' }), mkq(2, { visibility: 'not_needed' }), mkq(3)], [], UNG, undefined, [], null).map(q => q.id)).toEqual(['Q3'])
 })
 
+test('unlocks: only a follow-up that waits for the left answer asks for its confirmation', () => {
+  const list = [limit(), follow(8, 7, ['Add a limit']), mkq(9)]
+  expect(unlocks(list[0]!, list[1]!, list, undefined)).toBe(true)                          // by the preselection
+  expect(unlocks(list[0]!, list[1]!, list, { Q7: draft({ pick: 'No limit' }) })).toBe(false)
+  expect(unlocks(list[0]!, list[1]!, list, { Q7: confirmed('Add a limit') })).toBe(false) // already shown
+  expect(unlocks(list[0]!, list[2]!, list, undefined)).toBe(false)                         // not its follow-up
+})
+
 test('changeEffects names the direct follow-ups a change removes or brings back', () => {
   const q7 = sentQ(7, 'Add a limit', { options: limit().options })
   const open = [follow(8, 7, ['Add a limit'], { visibility: 'shown' }), follow(10, 8, ['Keep'])]
@@ -2361,6 +2369,29 @@ test('a pick reveals a follow-up at once, unpicking hides it and keeps its draft
   await ui.press({ key: 'send:app/build' })
   expect(w.answers).toEqual([[ORCH, 'answers', '-t', 'app/build', '--via', 'pane', '--', 'Q7', 'Add a limit', 'Q8', 'Change']])
   expect(w.wakes).toEqual([WAKE_TEXT])
+  await ui.unmount()
+})
+
+test('opening a follow-up from the list confirms the pick it depends on, so both can be sent', async ($, on) => {
+  const { ui, w, store } = await pane($, on, [withQs(PROGRAM, chain())])
+  await ui.press({ key: 'app/build:Q7:o0' })
+  await ui.press({ key: 'row:app/build:Q8' })
+  expect(draftsKept(store).Q7?.confirmed).toBe(true)
+  expect(await buttonText(ui, 'send:app/build')).toBe('Send 2 answers')
+  await ui.press({ key: 'send:app/build' })
+  expect(w.answers[0]?.slice(-4)).toEqual(['Q7', 'Add a limit', 'Q8', 'Keep'])
+  await ui.unmount()
+})
+
+test('a follow-up reached past an unconfirmed pick says which question to confirm', async ($, on) => {
+  const { ui, store } = await pane($, on, [withQs(PROGRAM, chain())])
+  await ui.press({ key: 'app/build:Q7:o0' })
+  await ui.press({ key: 'row:app/build:Q9' })
+  await ui.press({ key: 'row:app/build:Q8' })
+  expect(draftsKept(store).Q7?.confirmed).toBe(false)
+  expect(await allText(ui)).toContain('Confirm Question 7 first (Next on it)')
+  expect(await allText(ui)).not.toContain('Choose an option first')
+  expect(await buttonText(ui, 'send:app/build')).toBeUndefined()
   await ui.unmount()
 })
 

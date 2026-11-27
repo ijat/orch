@@ -813,6 +813,19 @@ export function sendPairs(known: readonly StatusQuestion[], drafts: Record<strin
   return Object.entries(taken).flatMap(([id, d]): [string, string][] => ((states.get(id) ?? 'shown') === 'shown' && d.answer ? [[id, d.answer]] : []))
 }
 
+// Whether `target` can be sent only once `left`'s answer counts: not shown by the confirmed answers, shown with it.
+export function unlocks(left: StatusQuestion, target: StatusQuestion, known: readonly StatusQuestion[],
+  drafts: Record<string, Draft> | undefined, sent: readonly StatusQuestion[] = []): boolean {
+  const answer = answerOf(left, drafts?.[left.id])
+  const confirmed: Record<string, Draft> = Object.fromEntries(confirmedOf(drafts))
+  const shownWith = (more: Record<string, Draft>) => paneStates(known, { ...confirmed, ...more }, null, sent).get(target.id) === 'shown'
+  return answer !== null && !shownWith({}) && shownWith({ [left.id]: { ...NO_DRAFT, confirmed: true, answer } })
+}
+
+// The first open parent of `q` whose answer is not confirmed: what a follow-up waits for before it can be sent.
+export const unconfirmedParent = (q: StatusQuestion, known: readonly StatusQuestion[], drafts: Record<string, Draft> | undefined) =>
+  (q.show_if ?? []).flatMap(c => known.filter(p => p.id === c.id && p.status === 'open' && !drafts?.[p.id]?.confirmed))[0]
+
 export type RowKind = 'sent' | 'ready' | 'open'
 
 // `ready`: the ids a Send would take now.
