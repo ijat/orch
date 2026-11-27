@@ -117,7 +117,10 @@ class LiveRule(unittest.TestCase):
             self.assertIn("| planner | in_progress |", fh.read())
         r = self.session_start(v1)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertTrue(os.path.islink(self.pointer))
+        if os.name == "nt":   # a directory junction there: a symlink would need Developer Mode or a privilege
+            self.assertTrue(os.path.isjunction(self.pointer))
+        else:
+            self.assertTrue(os.path.islink(self.pointer))
         self.assertEqual(shexec.readlink(self.pointer), v1)
         self.assertTrue(os.path.isfile(os.path.join(self.data, "tasks", "ACTIVE.md")))
         # a second version replaces the link and leaves the first dir untouched

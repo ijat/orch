@@ -39,7 +39,12 @@ def est(state='OK', p5=50.0, e=None, line=95.0, window=R5, rolled=False, k_src='
 
 
 def ps_failures():
-    """Each way `ps` can be unusable: missing from PATH, timing out, failing to fork, listing nothing."""
+    """Each way `ps` can be unusable: missing from PATH, timing out, failing to fork, listing nothing. On Windows the
+    process table is read from the kernel (usage._nt_proc_start, usage._nt_cmdline): failing or reading nothing."""
+    if os.name == 'nt':
+        def both(**kw):
+            return mock.patch.multiple(usage, _nt_proc_start=mock.Mock(**kw), _nt_cmdline=mock.Mock(**kw))
+        return (('oserror', both(side_effect=OSError(5, 'access denied'))), ('no-rows', both(return_value=None)))
     empty = subprocess.CompletedProcess(['ps'], 1, stdout='')
     return (('missing', mock.patch.dict(os.environ, {'PATH': '/nonexistent'})),
             ('timeout', mock.patch.object(usage.subprocess, 'run', side_effect=subprocess.TimeoutExpired('ps', 5))),
@@ -1136,6 +1141,13 @@ class TestCli(unittest.TestCase):
             self.assertTrue(os.path.exists(pidfile))
             b = subprocess.run(argv, env=self.env, stdout=subprocess.PIPE, encoding="utf-8", errors="replace", timeout=10)
             self.assertEqual((b.returncode, b.stdout.strip()), (0, 'ARMED pid=%d' % a.pid))
+            if os.name == 'nt':
+                # Windows delivers no SIGTERM to another process: send_signal is TerminateProcess, no handler runs
+                # and the pidfile stays. A left pidfile of a dead wait is not armed.
+                a.kill()
+                a.wait(timeout=5)
+                self.assertIsNone(usage.wait_armed(self.state, 'session-' + SID))
+                return
             a.send_signal(signal.SIGTERM)
             self.assertEqual(a.wait(timeout=5), 143)
             self.assertFalse(os.path.exists(pidfile))

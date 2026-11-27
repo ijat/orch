@@ -20,6 +20,20 @@ if [ ! -f "$checker" ]; then
     exit 2
 fi
 
+# A Python that really runs: on Windows `python3` may be the Microsoft Store stub (as bin/orch's launcher picks).
+py=python3
+case $(uname -s 2>/dev/null) in
+MINGW*|MSYS*|CYGWIN*)
+    py=
+    for c in python3 python "py -3"; do
+        if $c -c 'import sys; sys.exit(sys.version_info < (3, 9))' >/dev/null 2>&1; then py=$c; break; fi
+    done
+    if [ -z "$py" ]; then
+        echo "pre-push: no working Python 3.9+ found (tried python3, python, py -3): nothing checked (not a pass)" >&2
+        exit 2
+    fi ;;
+esac
+
 status=0
 while read -r local_ref local_sha remote_ref remote_sha; do
     [ -n "$local_ref" ] || continue
@@ -37,9 +51,9 @@ while read -r local_ref local_sha remote_ref remote_sha; do
                 status=2
                 continue
             fi
-            python3 "$checker" --rev "$local_sha" --range "$remote_sha..$local_sha" ;;
+            $py "$checker" --rev "$local_sha" --range "$remote_sha..$local_sha" ;;
         *)
-            python3 "$checker" --rev "$local_sha" --range "$local_sha" ;;
+            $py "$checker" --rev "$local_sha" --range "$local_sha" ;;
     esac
     rc=$?
     if [ "$rc" -ne 0 ]; then

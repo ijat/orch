@@ -112,9 +112,11 @@ def record_driver(status):
     return bool(sid) and status.set_field(st.DRIVER_FIELD, sid, add=True)
 
 
-def record_driver_keep_times(task_dir):
+def record_driver_keep_times(task_dir, atime_ns=None):
     """`orch resume`'s only write: driver_session in status.md, with the file's atime/mtime put back so `last activity`
-    and the updated ordering (orch current, orch status) still mean the last real change. Never fails the caller."""
+    and the updated ordering (orch current, orch status) still mean the last real change. `atime_ns`: the access time
+    read before the caller's own reads of the file (a filesystem that updates it on read, as NTFS does, would
+    otherwise keep the caller's read). Never fails the caller."""
     if not st.driver_session_id() or not writes_allowed():
         return False
     path = status_path(task_dir)
@@ -125,7 +127,7 @@ def record_driver_keep_times(task_dir):
             if not record_driver(status):
                 return False
             write_atomic(path, status.render())
-            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            os.utime(path, ns=(before.st_atime_ns if atime_ns is None else atime_ns, before.st_mtime_ns))
         return True
     except (OSError, OrchError) as exc:
         warn_stderr("driver_session not recorded: %s" % exc)

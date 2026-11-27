@@ -211,7 +211,8 @@ class TestInit(Base):
         self.assertEqual(roles["planner"]["state"], "pending")
         self.assertEqual(roles["security-reviewer"]["state"], "not_offered")
         self.assertTrue(text.startswith("# Status: add-login\n"))
-        self.assertEqual(os.stat(os.path.join(d, "status.md")).st_mode & 0o777, 0o644)
+        if os.name != "nt":   # Windows keeps no POSIX mode bits (only a read-only flag)
+            self.assertEqual(os.stat(os.path.join(d, "status.md")).st_mode & 0o777, 0o644)
         log = self.read(d, "log.md").decode()
         self.assertTrue(log.startswith("# Log: add-login\n"))
         self.assertRegex(log.splitlines()[-1], r"^- 2026-03-01T10:00Z orchestrator: task dir created")
@@ -367,6 +368,7 @@ class TestStatusFidelity(Base):
         self.assertIn("no change", out)
         self.assertEqual(os.stat(p).st_mtime, 1000000)
 
+    @unittest.skipIf(os.name == "nt", "Windows keeps no POSIX mode bits (only a read-only flag)")
     def test_mode_is_kept(self):
         d = self.init()
         p = os.path.join(d, "status.md")

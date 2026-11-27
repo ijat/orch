@@ -1485,10 +1485,10 @@ class TestRepoAndRefs(GitBase):
 
     def tearDown_world(self):
         """Fresh temp world for the next subTest of a loop."""
-        import shutil
-        shutil.rmtree(self.repo, ignore_errors=True)
-        shutil.rmtree(os.path.join(self.projects, "myapp-worktrees"), ignore_errors=True)
-        shutil.rmtree(os.path.dirname(self.d), ignore_errors=True)   # the repo folder too: its repo.json names the old repo
+        import shexec
+        shexec.rmtree(self.repo)     # read-only git objects too (Windows cannot unlink a read-only file)
+        shexec.rmtree(os.path.join(self.projects, "myapp-worktrees"))
+        shexec.rmtree(os.path.dirname(self.d))   # the repo folder too: its repo.json names the old repo
 
     def test_git_dir_in_the_environment_cannot_redirect_the_merge(self):
         self.setup_task()
@@ -1904,23 +1904,18 @@ class TestProgramMergePoints(GitBase):
 
 class TestConcurrency(GitBase):
     def test_merge_waits_for_the_task_lock(self):
-        import fcntl
         import time
+        from orchlib.paths import TaskLock
         self.setup_task()
         self.ready()
         env = {"PATH": os.environ.get("PATH", ""), "HOME": self.home, "PYTHONDONTWRITEBYTECODE": "1",
                "ORCH_DIR": self.root, "ORCH_NO_INDEX": "1", "ORCH_NOW": core.DEFAULT_NOW}
-        fd = os.open(os.path.join(self.d, ".orch.lock"), os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0))
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
+        with TaskLock(self.d):      # the lock orch takes (flock; msvcrt.locking on Windows)
             p = subprocess.Popen([sys.executable, core.LAUNCHER, "merge", "--recheck-ok", "-t", T], env=env,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
             time.sleep(2.0)
             self.assertIsNone(p.poll(), "merge ran while another process held the task lock")
             self.assertEqual(self.kinds("auto_merge"), [])
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            os.close(fd)
         out, err = p.communicate(timeout=120)
         self.assertEqual(p.returncode, 0, err)
         self.assertEqual(len(self.kinds("auto_merge")), 1)

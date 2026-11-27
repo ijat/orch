@@ -429,6 +429,8 @@ class TestCheck(Base):
 
     def test_a_type_change_symlink_to_file_is_checked(self):
         r = self.repo("ty")
+        if os.name == "nt":   # Git for Windows inits with core.symlinks=false: a link would be staged as a plain file
+            self.git(r, "config", "core.symlinks", "true")
         self.private("agent-docs-deny-content.txt", PRIV)
         base = self.git(r, "rev-parse", "HEAD").strip()
         os.makedirs(os.path.join(r, "docs"))

@@ -2,3 +2,4 @@
 plugin/bin/** text eol=lf
 *.sh text eol=lf
 plugin/bin/vendor/** binary
+githooks/** text eol=lf

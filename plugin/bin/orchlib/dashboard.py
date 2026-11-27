@@ -94,11 +94,20 @@ def read_text(path, cap=None):
     return None if data is None else data.decode("utf-8", "replace").replace("\r\n", "\n")
 
 
+def _reparse(entry):
+    """A Windows reparse point (a directory junction, which is_dir(follow_symlinks=False) follows, or a symlink)."""
+    try:
+        return bool(getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0) & 0x400)
+    except OSError:
+        return True
+
+
 def real_dirs(path):
-    """Sorted names of the real (not symlinked) directories in `path`, dot names skipped."""
+    """Sorted names of the real (not symlinked, not junctioned) directories in `path`, dot names skipped."""
     try:
         with os.scandir(path) as it:
-            return sorted(e.name for e in it if not e.name.startswith(".") and e.is_dir(follow_symlinks=False))
+            return sorted(e.name for e in it if not e.name.startswith(".") and e.is_dir(follow_symlinks=False)
+                          and not (os.name == "nt" and _reparse(e)))
     except OSError:
         return []
 

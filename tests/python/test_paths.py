@@ -220,5 +220,68 @@ class StatsNames(TmpHome):
         self.assertNotIn("orch:planner", r.stdout)
 
 
+class Links(unittest.TestCase):
+    """Directory links (the plugin pointer, a checkout's .agent): a junction on Windows, which needs no privilege."""
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="orch-links-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.a = os.path.join(self.tmp, "a")
+        self.b = os.path.join(self.tmp, "b")
+        for d in (self.a, self.b):
+            os.makedirs(d)
+            with open(os.path.join(d, "name"), "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(os.path.basename(d))
+
+    def read(self, path):
+        with open(os.path.join(path, "name"), encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_link_dir_is_a_link_and_removing_it_keeps_the_target(self):
+        link = os.path.join(self.tmp, "link")
+        paths.link_dir(self.a, link)
+        self.assertTrue(paths.is_link(link))
+        self.assertFalse(paths.is_link(self.a))
+        self.assertEqual(paths.readlink(link), self.a)
+        self.assertEqual(self.read(link), "a")
+        if os.name == "nt":
+            self.assertTrue(os.path.isjunction(link))
+        paths.remove_link(link)
+        self.assertFalse(os.path.lexists(link))
+        self.assertEqual(self.read(self.a), "a")
+
+    @unittest.skipUnless(os.name == "nt", "the junction swap is the Windows path; POSIX uses os.replace")
+    def test_swap_replaces_a_junction_and_leaves_no_temp(self):
+        link = os.path.join(self.tmp, "plugin")
+        paths.link_dir(self.a, link)
+        tmp = link + ".tmp-1"
+        paths.link_dir(self.b, tmp)
+        paths._swap_dir_link_nt(tmp, link)
+        self.assertEqual((paths.readlink(link), self.read(link)), (self.b, "b"))
+        self.assertEqual(sorted(n for n in os.listdir(self.tmp) if n.startswith("plugin")), ["plugin"])
+        self.assertEqual(self.read(self.a), "a")
+        os.makedirs(os.path.join(self.tmp, "real"))
+        paths.link_dir(self.a, tmp)
+        with self.assertRaises(OSError):            # a real directory is never replaced
+            paths._swap_dir_link_nt(tmp, os.path.join(self.tmp, "real"))
+
+    @unittest.skipUnless(os.name == "nt", "the file-link privilege error exists only on Windows")
+    def test_a_file_link_without_the_privilege_names_what_it_needs(self):
+        from orchlib import docs
+        root = os.path.join(self.tmp, "repo")
+        os.makedirs(os.path.join(root, ".agent", "sub"))
+        with open(os.path.join(root, ".agent", "f.md"), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("x\n")
+        err = OSError(22, "A required privilege is not held by the client")
+        err.winerror = 1314
+        with mock.patch.object(docs.os, "symlink", side_effect=err):
+            with self.assertRaises(paths.OrchError) as cm:
+                docs.put_link(root, "f.md")
+            self.assertIn("Developer Mode", str(cm.exception))
+            self.assertFalse(docs.file_links_possible(root))
+            docs.put_link(root, "sub")                 # a directory: a junction, no symlink needed
+        self.assertTrue(os.path.isjunction(os.path.join(root, "sub")))
+
+
 if __name__ == "__main__":
     unittest.main()

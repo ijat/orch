@@ -49,7 +49,12 @@ def spawn_child(argv):
 
 
 def ps_failures():
-    """Each way `ps` can be unusable: missing from PATH, timing out, failing to fork, listing nothing."""
+    """Each way `ps` can be unusable: missing from PATH, timing out, failing to fork, listing nothing. On Windows the
+    process table is read from the kernel (usage._nt_proc_start, usage._nt_cmdline): failing or reading nothing."""
+    if os.name == 'nt':
+        def both(**kw):
+            return mock.patch.multiple(usage, _nt_proc_start=mock.Mock(**kw), _nt_cmdline=mock.Mock(**kw))
+        return (('oserror', both(side_effect=OSError(5, 'access denied'))), ('no-rows', both(return_value=None)))
     empty = subprocess.CompletedProcess(['ps'], 1, stdout='')
     return (('missing', mock.patch.dict(os.environ, {'PATH': '/nonexistent'})),
             ('timeout', mock.patch.object(usage.subprocess, 'run', side_effect=subprocess.TimeoutExpired('ps', 5))),

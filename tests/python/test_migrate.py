@@ -1,5 +1,4 @@
 """orch migrate: status.md upgrades, backup, idempotence, dry run, mtimes. Neutral fixtures only."""
-import fcntl
 import hashlib
 import json
 import os
@@ -17,6 +16,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "plugin"
 
 import test_core as core  # noqa: E402
 from orchlib import migrate as mg, status as st  # noqa: E402
+from orchlib.paths import TaskLock  # noqa: E402
 
 OLD = os.path.join(core.FIX, "old")
 PLANS = os.path.join(core.FIX, "plans")
@@ -371,7 +371,8 @@ class TestSafety(MigrateBase):
         new = read(self.status_path(d1))
         self.assertNotIn(b"\n", new.replace(b"\r\n", b""))
         self.assertIn(b"- usage_override: none\r\n", new)
-        self.assertEqual(os.stat(self.status_path(d1)).st_mode & 0o777, 0o600)
+        if os.name != "nt":   # Windows keeps no POSIX mode bits (only a read-only flag)
+            self.assertEqual(os.stat(self.status_path(d1)).st_mode & 0o777, 0o600)
         new2 = read(self.status_path(d2))
         self.assertIn(b"(caf\xe9 \xff)\n", new2)
         self.assertTrue(new2.endswith(b"| orchestrator | done | |"))  # progress column added, no newline invented
@@ -380,17 +381,12 @@ class TestSafety(MigrateBase):
     def test_the_task_lock_is_taken_for_a_write(self):
         d = self.make("myapp", "fix-menu", "legacy_done.md")
         env = dict(os.environ, ORCH_DIR=self.root, ORCH_NO_INDEX="1", HOME=self.home, PYTHONDONTWRITEBYTECODE="1")
-        fd = os.open(os.path.join(d, ".orch.lock"), os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o644)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
+        with TaskLock(d):      # the lock orch takes (flock; msvcrt.locking on Windows)
             p = subprocess.Popen([sys.executable, core.LAUNCHER, "migrate", "--all"], env=env, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE)
             time.sleep(1.0)
             self.assertIsNone(p.poll(), "migrate must wait for the task lock")
             self.assertNotIn(b"usage_override", read(self.status_path(d)))
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            os.close(fd)
         out, err = p.communicate(timeout=30)
         self.assertEqual(p.returncode, 0, err)
         self.assertIn(b"usage_override", read(self.status_path(d)))

@@ -4,6 +4,7 @@ POSIX executes a script through its shebang. On Windows CreateProcess cannot, so
 (bin/orch, the .sh scripts) is run through Git's sh, which is what Git Bash and git hooks use there."""
 import os
 import shutil
+import sys
 
 SH = shutil.which("sh") or r"C:\Program Files\Git\usr\bin\sh.exe"
 
@@ -25,3 +26,15 @@ def readlink(path):
     if os.name == "nt" and not os.path.isabs(target):
         return target.replace("\\", "/")                   # a relative link is stored with `\`; tests state it with `/`
     return target
+
+
+def rmtree(path):
+    """shutil.rmtree that also removes read-only files (git's objects are 0444: on Windows a read-only file cannot be
+    unlinked). A missing path is fine."""
+    import stat
+
+    def retry(func, p, _exc):
+        os.chmod(p, stat.S_IWRITE)
+        func(p)
+    if os.path.lexists(path):
+        shutil.rmtree(path, **({"onexc": retry} if sys.version_info >= (3, 12) else {"onerror": retry}))

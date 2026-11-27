@@ -653,15 +653,80 @@ def _etime_sec(v):
 PS_UNKNOWN = object()   # proc_start(): `ps` could not be read -- not the same as "not running"
 
 
+def _nt_open(pid):
+    """Windows: a PROCESS_QUERY_LIMITED_INFORMATION handle (enough for both readers below), or None."""
+    import ctypes
+    k32 = ctypes.windll.kernel32
+    k32.OpenProcess.restype = ctypes.c_void_p
+    h = k32.OpenProcess(0x1000, False, int(pid))
+    return (k32, h) if h else (k32, None)
+
+
+def _nt_proc_start(pid):
+    """Windows: the process's creation time (epoch s, 100 ns resolution, from GetProcessTimes), or None when it
+    cannot be read. Windows has no `ps -o etime`; the kernel gives the same fact directly."""
+    import ctypes
+    k32, h = _nt_open(pid)
+    if not h:
+        return None
+    try:
+        times = [ctypes.c_ulonglong() for _ in range(4)]   # creation, exit, kernel, user (FILETIME as one 64-bit value)
+        k32.GetProcessTimes.argtypes = [ctypes.c_void_p] + [ctypes.c_void_p] * 4
+        if not k32.GetProcessTimes(ctypes.c_void_p(h), *[ctypes.byref(t) for t in times]):
+            return None
+        return times[0].value / 1e7 - 11644473600.0   # FILETIME counts 100 ns since 1601-01-01
+    finally:
+        k32.CloseHandle(ctypes.c_void_p(h))
+
+
+def _nt_cmdline(pid):
+    """Windows: the process's command line (NtQueryInformationProcess, ProcessCommandLineInformation, Windows 8.1+),
+    or None when it cannot be read -- the counterpart of `ps -o command=`."""
+    import ctypes
+    k32, h = _nt_open(pid)
+    if not h:
+        return None
+    try:
+        ntdll = ctypes.windll.ntdll
+        ntdll.NtQueryInformationProcess.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong,
+                                                    ctypes.POINTER(ctypes.c_ulong)]
+        ntdll.NtQueryInformationProcess.restype = ctypes.c_long
+        need = ctypes.c_ulong(0)
+        ntdll.NtQueryInformationProcess(ctypes.c_void_p(h), 60, None, 0, ctypes.byref(need))
+        if not 0 < need.value <= 1 << 20:
+            return None
+        buf = ctypes.create_string_buffer(need.value)
+        if ntdll.NtQueryInformationProcess(ctypes.c_void_p(h), 60, buf, need, ctypes.byref(need)) != 0:
+            return None
+
+        class UnicodeString(ctypes.Structure):
+            _fields_ = [('Length', ctypes.c_ushort), ('MaximumLength', ctypes.c_ushort), ('Buffer', ctypes.c_void_p)]
+        us = UnicodeString.from_buffer(buf)
+        if not us.Buffer or us.Length > need.value:
+            return None
+        return ctypes.wstring_at(us.Buffer, us.Length // 2)
+    finally:
+        k32.CloseHandle(ctypes.c_void_p(h))
+
+
 def proc_starts(pids):
-    """{pid: start epoch} for the live pids among `pids` (from `ps -o etime=`, locale-free, 1 s resolution).
-    {} when none of them is alive; None when `ps` is unusable (missing, fails, times out, or lists none of the live
-    pids) -- callers then fall back to `pid_alive`, so a degraded reader never reads a live pid as dead."""
+    """{pid: start epoch} for the live pids among `pids` (from `ps -o etime=`, locale-free, 1 s resolution; on
+    Windows from the kernel's creation time). {} when none of them is alive; None when `ps` is unusable (missing,
+    fails, times out, or lists none of the live pids) -- callers then fall back to `pid_alive`, so a degraded reader
+    never reads a live pid as dead."""
     live = sorted(set(int(p) for p in pids if pid_alive(p)))
     if not live:
         return {}
     if os.name == 'nt':
-        return None   # no `ps` with -o (Git Bash's lists its own pids)
+        res = {}
+        for p in live:
+            try:
+                s = _nt_proc_start(p)
+            except Exception:   # OSError, ctypes.ArgumentError, ...: unreadable, as a failed `ps`
+                s = None
+            if s is not None:
+                res[p] = s
+        return res or None
     try:
         out = subprocess.run(['ps', '-o', 'pid=,etime=', '-p', ','.join(map(str, live))], stdout=subprocess.PIPE,
                              stderr=subprocess.DEVNULL, encoding='utf-8', errors='replace', timeout=5,
@@ -965,15 +1030,18 @@ def is_wait_proc(pid, launch='-'):
     if not pid_alive(pid):
         return False
     if os.name == 'nt':
-        return True   # no usable `ps`: pid liveness only
-    try:
-        cmd = subprocess.run(['ps', '-o', 'command=', '-p', str(int(pid))], stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, encoding='utf-8', errors='replace', timeout=5,
-                             env=dict(os.environ, LC_ALL='C')).stdout
-    except (OSError, subprocess.SubprocessError):
-        return True   # `ps` unusable: pid liveness only
-    except (ValueError, TypeError, OverflowError):
-        return False
+        try:
+            cmd = _nt_cmdline(pid)
+        except Exception:
+            return True   # command line unreadable: pid liveness only
+        if cmd is None:
+            return pid_alive(pid)   # unreadable (or it just exited), as a live pid `ps` doesn't list
+    else:
+        cmd = _ps_command(pid)
+        if cmd is None:
+            return True   # `ps` unusable: pid liveness only
+        if cmd is False:
+            return False
     if not cmd.strip():
         return pid_alive(pid)   # a live pid `ps` doesn't list: `ps` unusable (or it just exited)
     if not _argv_is_wait(cmd):
@@ -986,6 +1054,18 @@ def is_wait_proc(pid, launch='-'):
         return False
     s = proc_start(pid)
     return True if s is PS_UNKNOWN else started_by(s, epoch)
+
+
+def _ps_command(pid):
+    """`ps -o command=` of pid; None when `ps` is unusable, False for a pid that is not a number."""
+    try:
+        return subprocess.run(['ps', '-o', 'command=', '-p', str(int(pid))], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, encoding='utf-8', errors='replace', timeout=5,
+                              env=dict(os.environ, LC_ALL='C')).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    except (ValueError, TypeError, OverflowError):
+        return False
 
 
 def wait_armed(state, key):

@@ -57,6 +57,39 @@ def readlink(path):
     return target
 
 
+def is_link(path):
+    """A symlink, or on Windows also a directory junction (os.path.islink is False for one)."""
+    if os.path.islink(path):
+        return True
+    if os.name != "nt":
+        return False
+    try:
+        os.readlink(path)      # reads a junction's target as well (Python 3.8+)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def link_dir(target, link):
+    """A link at `link` to the directory `target`. On Windows a directory junction: unlike a symlink it needs no
+    privilege or Developer Mode (a junction's target is made absolute). Elsewhere os.symlink(target, link)."""
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(os.path.abspath(os.path.join(os.path.dirname(link), target)), link)
+    else:
+        os.symlink(target, link)
+
+
+def remove_link(path):
+    """Remove a symlink or junction (a directory one too), never what it points at."""
+    try:
+        os.unlink(path)
+    except OSError:
+        if os.name != "nt" or not is_link(path):
+            raise
+        os.rmdir(path)         # a directory link on Windows: RemoveDirectory removes the link, not the target
+
+
 class OrchError(Exception):
     """An error with an exit code: 1 usage/validation, 2 refused, 3 internal."""
 
@@ -150,7 +183,8 @@ def require_write_allowed():
 
 def update_pointer(root):
     """Point POINTER at realpath(root), only when this copy is live and root is this copy's own plugin root.
-    A temp link plus os.replace, so readers never see the link missing. Returns True when the link changed."""
+    A temp link plus os.replace, so readers never see the link missing (on Windows a junction, swapped by two renames:
+    see _swap_dir_link_nt). Returns True when the link changed."""
     if not is_live():
         return False
     target = os.path.realpath(root)
@@ -165,19 +199,41 @@ def update_pointer(root):
     os.makedirs(os.path.dirname(link), exist_ok=True)
     tmp = "%s.tmp-%d" % (link, os.getpid())
     try:
-        os.unlink(tmp)
+        remove_link(tmp)
     except OSError:
         pass
-    os.symlink(target, tmp)
+    link_dir(target, tmp)
     try:
-        os.replace(tmp, link)
+        if os.name == "nt":
+            _swap_dir_link_nt(tmp, link)
+        else:
+            os.replace(tmp, link)
     except BaseException:
         try:
-            os.unlink(tmp)
+            remove_link(tmp)
         except OSError:
             pass
         raise
     return True
+
+
+def _swap_dir_link_nt(tmp, link):
+    """Windows: os.replace cannot move a directory link over another (access denied). Move the old link aside, the
+    new one in, then drop the old; a failure puts the old one back. Readers can miss the link only between the two
+    renames. Anything at `link` that is not a link is left alone (an error, as os.replace onto a directory is)."""
+    if not os.path.lexists(link):
+        os.rename(tmp, link)
+        return
+    if not is_link(link):
+        raise OSError("%s exists and is not a link" % link)
+    old = "%s.old-%d" % (link, os.getpid())
+    os.rename(link, old)
+    try:
+        os.rename(tmp, link)
+    except BaseException:
+        os.rename(old, link)
+        raise
+    remove_link(old)
 
 
 AGENT_PREFIX_RE = re.compile(r"^orch:")

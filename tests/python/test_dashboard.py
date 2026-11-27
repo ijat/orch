@@ -287,10 +287,16 @@ class TestData(Base):
         os.rename(os.path.join(d, "journal.jsonl"), os.path.join(d, "journal.real"))
         os.symlink(os.path.join(outside, "journal.jsonl"), os.path.join(d, "journal.jsonl"))
         os.makedirs(os.path.join(self.root, "myapp", "t-fifo"))
-        os.mkfifo(os.path.join(self.root, "myapp", "t-fifo", "status.md"))
+        if hasattr(os, "mkfifo"):   # Windows has no fifos in the filesystem
+            os.mkfifo(os.path.join(self.root, "myapp", "t-fifo", "status.md"))
+        if os.name == "nt":         # a directory junction (no privilege needed) is a link too
+            import _winapi
+            _winapi.CreateJunction(outside, os.path.join(self.root, "junction-repo"))
+            _winapi.CreateJunction(outside, os.path.join(self.root, "myapp", "t-junction"))
         data = self.dash().data(NOW)
         ids = [t["id"] for t in data["tasks"]]
-        self.assertFalse([i for i in ids if i.startswith("linked-repo") or "t-link" in i or "t-fifo" in i], ids)
+        self.assertFalse([i for i in ids if i.startswith(("linked-repo", "junction-repo")) or "t-link" in i
+                          or "t-fifo" in i or "t-junction" in i], ids)
         self.assertIsNone(self.task(data, "myapp/add-login")["tokens_reported"])           # the symlinked journal was ignored
         self.assertNotIn("leak", json.dumps(data))
         with mock.patch.object(db, "MAX_FILE", 100):
@@ -304,7 +310,8 @@ class TestData(Base):
         with open(reg, "wb") as fh:
             fh.write(b"12345")
         os.symlink(reg, os.path.join(d, "link"))
-        os.mkfifo(os.path.join(d, "fifo"))
+        if hasattr(os, "mkfifo"):   # Windows has no fifos in the filesystem
+            os.mkfifo(os.path.join(d, "fifo"))
         os.makedirs(os.path.join(d, "dir"))
         self.assertEqual(db.read_file(reg), b"12345")
         self.assertEqual(db.read_file(reg, 5), b"12345")
@@ -806,7 +813,7 @@ class TestServer(Base):
             extra.sendall(b"GET / HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n\r\n" % port)
             try:
                 data = extra.recv(65536)
-            except ConnectionResetError:
+            except (ConnectionResetError, ConnectionAbortedError):   # Windows reports the close as WinError 10053
                 data = b""
         finally:
             extra.close()

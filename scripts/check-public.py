@@ -91,7 +91,7 @@ def load_denylist(explicit):
     else:
         path, used = paths.denylist_path(), "private"
         if not os.path.lexists(path):
-            path, used = os.path.join(os.path.expanduser("~"), ".claude", "orch-export-denylist.txt"), "legacy"
+            path, used = os.path.join(paths.user_home(), ".claude", "orch-export-denylist.txt"), "legacy"
     if not os.path.isfile(path):
         raise Fail("no denylist at %s: nothing checked (not a pass)" % (path if explicit else used))
     try:

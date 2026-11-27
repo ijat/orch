@@ -7,6 +7,8 @@ import sys
 import tempfile
 import unittest
 
+import shexec
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 CHECK = os.path.join(REPO, "scripts", "check-public.py")
@@ -120,7 +122,7 @@ class Scanner(Fixture):
         self.assertEqual(self.check("--tree", ".").returncode, 0)
         os.chmod(os.path.join(self.repo, "a.txt"), 0)
         self.addCleanup(os.chmod, os.path.join(self.repo, "a.txt"), 0o644)
-        if os.geteuid() != 0:
+        if os.name != "nt" and os.geteuid() != 0:   # Windows: chmod sets only the read-only flag, a file stays readable
             res = self.check("--tree", ".")
             self.assertEqual(res.returncode, 2)
             self.assertIn("cannot read a.txt", res.stderr)
@@ -232,7 +234,7 @@ class Scanner(Fixture):
         # an unreadable new file is exit 2, not a fallback
         os.chmod(new, 0)
         self.addCleanup(os.chmod, new, 0o644)
-        if os.geteuid() != 0:
+        if os.name != "nt" and os.geteuid() != 0:   # Windows: chmod sets only the read-only flag, a file stays readable
             self.assertEqual(self.check("--tree", ".", deny=False).returncode, 2)
         # an explicit file that is missing never falls back, even though the legacy file exists
         res = self.check("--tree", ".", "--denylist", os.path.join(self.tmp, "nope.txt"), deny=False)
@@ -314,7 +316,7 @@ class PrePushHook(Fixture):
     def test_remote_sha_missing_locally_asks_to_fetch_first(self):
         self.commit({"a.txt": "fine\n"})
         stdin = "refs/heads/main %s refs/heads/main %s\n" % (self.git("rev-parse", "HEAD").stdout.strip(), "2" * 40)
-        res = subprocess.run([HOOK, "origin", self.bare], cwd=self.repo, env=self.env(), input=stdin,
+        res = subprocess.run(shexec.argv([HOOK, "origin", self.bare]), cwd=self.repo, env=self.env(), input=stdin,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
         self.assertEqual(res.returncode, 2)
         self.assertIn("fetch first", res.stderr)

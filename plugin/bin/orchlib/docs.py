@@ -20,7 +20,7 @@ import subprocess
 import sys
 import types
 
-from .paths import native, readlink
+from .paths import is_link, link_dir, native, readlink, remove_link
 from .paths import expanduser
 from .paths import OrchError, docs_store, pointer_path, private_dir
 
@@ -126,8 +126,8 @@ def repo_name(cwd, store):
     root = repo_root(cwd)
     for base in (root, main_checkout(cwd)):
         link = os.path.join(base, ".agent")
-        if os.path.islink(link):
-            return os.path.basename(readlink(link).rstrip("/"))
+        if is_link(link):
+            return os.path.basename(readlink(link).rstrip("/\\"))
     origin = norm_url(origin_url(cwd))
     if origin and os.path.isdir(store):
         for entry in sorted(os.listdir(store)):
@@ -174,23 +174,52 @@ def add_link_entry(entry, p):
 def entry_of_root(root):
     """The store entry dir the checkout's .agent link points at (None when it is not a link)."""
     link = os.path.join(root, ".agent")
-    return readlink(link) if os.path.islink(link) else None
+    return readlink(link) if is_link(link) else None
+
+
+FILE_LINK_NT = ("on Windows a file link is a symlink, which needs Developer Mode (Settings > System > For "
+                "developers) or the Create symbolic links privilege; a directory is linked by a junction, which needs "
+                "neither")
 
 
 def put_link(root, p):
+    """<root>/<p> -> .agent/<p> (relative). A directory on Windows: a junction (no privilege needed); a file there:
+    a symlink, or an OrchError naming what it needs."""
     full = os.path.join(root, p)
     os.makedirs(os.path.dirname(full), exist_ok=True)
-    os.symlink(native(rel_to_agent(p)), full)
+    rel = native(rel_to_agent(p))
+    if os.name == "nt" and os.path.isdir(os.path.join(root, ".agent", native(p))):
+        link_dir(rel, full)
+        return
+    try:
+        os.symlink(rel, full)
+    except OSError as exc:
+        if os.name == "nt" and getattr(exc, "winerror", None) == 1314:   # ERROR_PRIVILEGE_NOT_HELD
+            raise OrchError("cannot link %s: %s" % (p, FILE_LINK_NT), 1)
+        raise
+
+
+def file_links_possible(where):
+    """False on Windows when a file symlink cannot be made here (no privilege): checked before adopt moves anything."""
+    if os.name != "nt":
+        return True
+    probe = os.path.join(where, ".orch-link-probe-%d" % os.getpid())
+    try:
+        os.symlink("x", probe)
+    except OSError:
+        return False
+    os.unlink(probe)
+    return True
 
 
 def point_agent_link(root, entry):
-    """ln -sfn: (re)point <root>/.agent at the entry; refuse a real file or directory in its place."""
+    """ln -sfn: (re)point <root>/.agent at the entry (a junction on Windows); refuse a real file or directory there."""
     link = os.path.join(root, ".agent")
-    if os.path.lexists(link) and not os.path.islink(link):
+    if os.path.lexists(link) and not is_link(link):
         raise OrchError("%s exists and is not a symlink" % link, 1)
-    if os.path.islink(link):
-        os.unlink(link)
-    os.symlink(entry, link)
+    if is_link(link):
+        remove_link(link)
+    link_dir(entry, link)
 
 
 def ensure_entry(ctx, root):
@@ -216,7 +245,7 @@ def cmd_init(ctx):
     if known is not None and origin and norm_url(known.rstrip("\n")) != norm_url(origin):
         raise OrchError("store entry '%s' belongs to %s; pick another: orch docs init --name <name>"
                         % (name, known.rstrip("\n")), 1)
-    if os.path.lexists(os.path.join(root, ".agent")) and not os.path.islink(os.path.join(root, ".agent")):
+    if os.path.lexists(os.path.join(root, ".agent")) and not is_link(os.path.join(root, ".agent")):
         raise OrchError("%s exists and is not a symlink" % os.path.join(root, ".agent"), 1)
     os.makedirs(entry, exist_ok=True)
     open(os.path.join(entry, ".links"), "a", encoding="utf-8", newline="\n").close()
@@ -240,7 +269,7 @@ def cmd_adopt(ctx):
         if p == ".agent" or p.startswith(".agent/"):
             say("%s is the store link itself, skipped" % p)
             continue
-        if os.path.islink(full):
+        if is_link(full):
             say("%s is already a link, skipped" % p)
             continue
         if not os.path.exists(full):
@@ -248,11 +277,13 @@ def cmd_adopt(ctx):
             continue
         if os.path.lexists(os.path.join(entry, p)):
             raise OrchError("%s already exists in the store; merge it by hand first" % os.path.join(entry, p), 1)
+        if not os.path.isdir(full) and not file_links_possible(entry):   # before anything moves
+            raise OrchError("%s not adopted: %s" % (p, FILE_LINK_NT), 1)
         if git(root, "ls-files", "--", p).stdout.strip():
             git(root, "rm", "-r", "-q", "--cached", "--", p, check=True)
         os.makedirs(os.path.dirname(os.path.join(entry, p)), exist_ok=True)
         shutil.move(full, os.path.join(entry, p))
-        os.symlink(native(rel_to_agent(p)), full)
+        put_link(root, p)
         add_link_entry(entry, p)
         exclude_local(ctx.cwd, p)
         say("adopted %s" % p)
@@ -273,7 +304,7 @@ def cmd_add(ctx):
             say("%s is not in the store, skipped" % p)
             rc = 1
             continue
-        if os.path.islink(full):
+        if is_link(full):
             say("%s is already a link" % p)
         elif os.path.exists(full):
             say("%s exists as a real file; not replaced (orch docs adopt it, or remove it)" % p)
@@ -309,7 +340,7 @@ def cmd_link(ctx):
             say("%s in .links is not a repo-relative path, skipped" % p)
             continue
         full = os.path.join(root, p)
-        if os.path.islink(full):
+        if is_link(full):
             continue
         if os.path.exists(full):
             say("%s exists as a real file; not replaced (orch docs adopt it, or remove it)" % p)
@@ -382,13 +413,13 @@ def cmd_status(ctx):
     print("repo:  %s" % root)
     print("store: %s%s" % (entry, "" if os.path.isdir(entry) else " (none)"))
     link = os.path.join(root, ".agent")
-    print(".agent -> %s" % readlink(link) if os.path.islink(link) else ".agent: missing")
+    print(".agent -> %s" % readlink(link) if is_link(link) else ".agent: missing")
     if os.path.isfile(os.path.join(entry, ".links")):
         for p in links_of(entry):
             full = os.path.join(root, p)
-            if os.path.islink(full) and os.path.exists(full):
+            if is_link(full) and os.path.exists(full):
                 print("  ok      %s" % p)
-            elif os.path.islink(full):
+            elif is_link(full):
                 print("  BROKEN  %s" % p)
             else:
                 print("  MISSING %s" % p)

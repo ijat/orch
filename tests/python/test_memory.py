@@ -303,12 +303,14 @@ class TestSwitch(MemoryBase):
         self.assertEqual(data["env"]["API_TOKEN"], SECRET)
         self.assertIs(data["autoMemoryEnabled"], False)
         self.assertIn('\n    "env"', text)                       # the file's own indent is kept
-        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        if os.name != "nt":   # Windows keeps no POSIX mode bits (only a read-only flag)
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
         out, err = self.ok("memory", "auto-on", "--project", self.proj)
         self.assertNotIn(SECRET, out + err)
         data = self.load(path)
         self.assertEqual(list(data), ["env", "model", "permissions"])
-        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        if os.name != "nt":   # Windows keeps no POSIX mode bits (only a read-only flag)
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
 
     def test_auto_off_creates_the_local_file_and_global_writes_claude_home(self):
         self.ok("memory", "auto-off", "--project", self.proj)

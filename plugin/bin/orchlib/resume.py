@@ -166,9 +166,13 @@ def cmd_resume(ns, extra):
     if not arg:
         raise OrchError("resume needs a task: <repo>/<slug>, a unique slug, or an absolute dir", 1)
     task_dir = find_task(arg)
+    try:
+        atime_ns = os.stat(cli.status_path(task_dir)).st_atime_ns   # before the packet reads it
+    except OSError:
+        atime_ns = None
     for line in packet(task_dir):
         print(line)
-    cli.record_driver_keep_times(task_dir)   # the one write: which session drives this task (times kept)
+    cli.record_driver_keep_times(task_dir, atime_ns)   # the one write: which session drives this task (times kept)
     return 0
 
 

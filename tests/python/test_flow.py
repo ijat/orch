@@ -13,6 +13,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "plugin", "bin"))
 
+import shexec  # noqa: E402
 import test_core as core  # noqa: E402
 from orchlib import flow, questions as qs, status as st  # noqa: E402
 
@@ -62,6 +63,8 @@ class FlowBase(core.Base):
         with open(path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("#!/bin/sh\necho '%s'\nexit %d\n" % (line, code))
         os.chmod(path, 0o755)
+        if os.name == "nt":   # CreateProcess cannot run a `#!` script: name Git's sh, quoted (its path has a space)
+            return {"ORCH_USAGE_CMD": '"%s" "%s"' % (shexec.SH, path)}
         return {"ORCH_USAGE_CMD": path}
 
     @property
@@ -1536,8 +1539,8 @@ class TestDriverSession(FlowBase):
             os.utime(os.path.join(self.d, name), (old, old))
         before = os.stat(path)
         out, _ = self.ok("resume", T, env={"CLAUDE_CODE_SESSION_ID": SID})
+        after = os.stat(path)      # before field() reads the file: NTFS sets the access time on a read
         self.assertEqual(self.field(), SID)
-        after = os.stat(path)
         self.assertEqual((after.st_mtime_ns, after.st_atime_ns), (before.st_mtime_ns, before.st_atime_ns))
         self.assertIn("last activity: 4 h", out)   # the write did not make the task look freshly active
         self.assertNotIn("another session may be active", out)
