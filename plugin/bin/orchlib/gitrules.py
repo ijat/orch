@@ -196,7 +196,8 @@ def _config_read_keys(w):
 def _env_reasons(w):
     """The forms that start a command with a cleaned environment (HOME, PATH, CLAUDECODE and GIT_CONFIG* are gone, so
     git reads no global config and no hooks path): `env -i` / `env -`, `env -S` (a string the guard does not read),
-    bash's `exec -c` (also `-cl`, `-lc`, `-a NAME -c`), `sudo -i` / `--login` and `setpriv --reset-env`."""
+    bash's `exec -c` (also `-cl`, `-lc`, `-a NAME -c`), `sudo -i` / `--login` and `setpriv --reset-env`; and a plain
+    `sudo` that runs git (its default env_reset drops the same names)."""
     bad = []
     for k, a in enumerate(w):
         base = _base(a)
@@ -220,9 +221,17 @@ def _env_reasons(w):
                 if "c" in w[j][1:]:
                     bad.append("exec -c")
                 j += 2 if w[j].endswith("a") else 1     # -a takes the next word as the program's name
-        elif base == "sudo":
-            if any(re.match(r"^-[a-zA-Z]*i[a-zA-Z]*$", o) or o == "--login" for o in w[k + 1:k + 6]):
+        elif base == "sudo":      # sudo's own options end at its first other word (the command it runs)
+            j, login = k + 1, False
+            while j < len(w) and w[j].startswith("-") and w[j] != "--":
+                o = w[j]
+                if o == "--login" or re.match(r"^-[a-zA-Z]*i[a-zA-Z]*$", o):
+                    login = True
+                j += 2 if re.match(r"^-[a-zA-Z]*[CDgpRrtTUu]$", o) else 1    # -u USER, -g GROUP, ...: a value follows
+            if login:
                 bad.append("sudo -i")
+            elif any(_is_git(x) for a in w[j:] for x in re.split(r"[\s;&|()`'\"]+", a) if x):
+                bad.append("sudo")      # env_reset, sudo's default, drops CLAUDECODE and GIT_CONFIG* as -i does
         elif base == "setpriv" and "--reset-env" in w[k + 1:]:
             bad.append("setpriv --reset-env")
     return bad

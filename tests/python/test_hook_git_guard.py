@@ -168,6 +168,11 @@ BLOCKED = [   # the shell guard's own cases
     'bash -c "exec -c git commit -m x"',
     'sudo -i git commit -m x',
     'setpriv --reset-env git commit -m x',
+    # F9: plain sudo resets the environment too (env_reset); its options end at the first other word
+    'sudo git commit -m x',
+    'sudo -u root git push',
+    'sudo -- git commit -m x',
+    'sudo -u admin -i true; git status',
     "git -c alias.ci='commit --no-verify' ci -m x",
     "git config alias.ci 'commit -n'",
     "git config alias.ci 'commit --no-verif'",
@@ -258,6 +263,8 @@ ALLOWED = [
     'unset HOME; ls',
     'env -i PATH=/bin make test',
     'exec -c make test',
+    'git commit -m sudo',
+    'sudo apt-get install jq && git status',
     'exec git status',
     'exec -a g git status',
     'git commit -m "fix exec -c"',
@@ -322,6 +329,8 @@ class TestRules(unittest.TestCase):
         self.assertEqual(gitrules.reasons("orch setting set agent_docs off"), ["orch setting set agent_docs off"])
         self.assertEqual(gitrules.reasons("git config agentdocs.mode warn"), ["git agentdocs.*"])
         self.assertEqual(gitrules.reasons("unset HOME; git commit -m x"), ["env HOME"])
+        self.assertEqual(gitrules.reasons("sudo git commit -i a.txt -m x"), ["sudo"])     # git's -i is not sudo's
+        self.assertEqual(gitrules.reasons("sudo -u root -i git commit -m x"), ["sudo -i"])
         self.assertEqual(gitrules.reasons("echo 'x\ngit commit --no-verify"), ["--no-verify", gitrules.UNPARSED])
 
     def test_message_is_one_line_naming_the_match_and_the_user(self):
