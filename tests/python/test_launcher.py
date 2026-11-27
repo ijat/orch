@@ -155,12 +155,11 @@ class Launcher(unittest.TestCase):
         self.assertEqual((a.returncode, a.stdout), (b.returncode, b.stdout))
         self.assertEqual(a.stdout.strip(), "orch 0.1.0")
 
-    @unittest.skipIf(os.name == "nt", "the shell scripts need a POSIX PATH of tools")
     def test_orch_index_sh_uses_the_probed_python_on_windows(self):
         self.uname("MINGW64_NT-10.0")
         self.stub()
         self.real("python")
-        r = self.run_entry("orch-index.sh", "--stdout", path=os.pathsep.join([self.fakebin, "/usr/bin", "/bin"]))
+        r = self.run_entry("orch-index.sh", "--stdout", path=os.pathsep.join([self.fakebin] + ([os.path.dirname(shexec.SH)] if os.name == "nt" else ["/usr/bin", "/bin"])))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("## Active", r.stdout)
         self.assertIn("python", self.calls())

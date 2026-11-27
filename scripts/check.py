@@ -110,7 +110,7 @@ def check_validate():
 
 RAN_RE = re.compile(r"^Ran (\d+) tests? in", re.M)
 SKIP_RE = re.compile(r"skipped=(\d+)")
-SKIP_LINE_RE = re.compile(r"^(\S+) \((\S+)\) \.\.\. skipped (.*)$", re.M)    # `unittest -v`: "test (mod.Class.test) ... skipped 'why'"
+SKIP_LINE_RE = re.compile(r"^(\S+) \((\S+)\)(?:\n.*?)? \.\.\. skipped (.*)$", re.M)   # `unittest -v`: "test (mod.Class.test) ... skipped 'why'" (a docstring's first line may sit between)
 SKIPS_BLOCK_RE = re.compile(r"^  skipped tests \(\d+\):\n(?:    .*\n?)*", re.M)
 SHOW_SKIPS = False
 FAIL_RE = re.compile(r"^(FAILED|OK)\b(.*)$", re.M)
@@ -217,7 +217,9 @@ export USERPROFILE=$(cygpath -w "$HOME")
 export TMP=$(cygpath -w "$base/scratch/tmp") TEMP=$(cygpath -w "$base/scratch/tmp")
 export GIT_CONFIG_GLOBAL="$base/scratch/gitconfig"
 : > "$GIT_CONFIG_GLOBAL"
-git -C src init -q || exit 95      # a git tree, as a checkout is (some tests look for .git); no commit, no identity
+git -C src init -q || exit 95      # a git tree with one commit, as a checkout is (some tests look for .git and HEAD)
+git -C src add -A >/dev/null 2>&1 || exit 94
+git -C src -c user.name=orch-check -c user.email=orch-check@example.invalid -c commit.gpgsign=false commit -q -m tree || exit 93
 unset PYTHONUTF8 PYTHONIOENCODING CLAUDECODE ORCH_DIR ORCH_DATA
 PY=
 for cand in python "py -3" python3; do
