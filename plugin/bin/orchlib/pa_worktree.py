@@ -3,6 +3,8 @@ current branch, and taken away again only by git's own non-forcing rules.
 
 orch never edits, resets or removes a checkout or branch it did not create: every git call here names only `pa/<key>` or
 `.claude/worktrees/pa-<key>` (and reads HEAD or the branch's upstream). Never `prune`, never `--force`, never `-D`.
+A worktree is made, opened and removed only inside the repo's own `.claude/worktrees`, with no link or junction on
+the way (place_problem).
 The runners (_git, _docs_link) are module-level so tests can replace them.
 """
 import os
@@ -52,6 +54,42 @@ def names(repo, key):
     return os.path.join(repo, ".claude", "worktrees", "pa-" + key), "pa/" + key
 
 
+def _place_problem(repo, path):
+    """Why `path` (`<repo>/.claude/worktrees/pa-<key>`) is no place to make, open or remove a worktree in, else None.
+
+    A repo can carry `.claude` or `.claude/worktrees` as a committed link, and git follows a link on the way: the
+    checkout would land wherever it points (S1). So `.claude`, `.claude/worktrees` and the path itself must not be a
+    link or junction, the first two must be folders where they exist, and the folder holding the path must really be
+    `<real repo>/.claude/worktrees`. No git call; nothing is made."""
+    holder = os.path.dirname(path)
+    for p in (os.path.dirname(holder), holder, path):
+        if is_link(p):
+            return "%s is a link or junction; an agent's worktree goes only in the repo's own .claude/worktrees" % p
+    for p in (os.path.dirname(holder), holder):
+        if os.path.lexists(p) and not os.path.isdir(p):
+            return "%s is not a folder" % p
+    if os.path.lexists(holder):
+        real, want = os.path.realpath(holder), os.path.join(os.path.realpath(repo), ".claude", "worktrees")
+        if os.path.normcase(real) != os.path.normcase(want):
+            return "%s is really %s, not %s" % (holder, real, want)
+    return None
+
+
+def place_problem(rec):
+    """For a reopen: why the record's folder is not its own worktree in a safe place (_place_problem), else None. A
+    record with no worktree (an adopted session) has nothing to check."""
+    try:
+        got = _stored(rec)
+    except OrchError as exc:
+        return str(exc)
+    if got is None:
+        return None
+    repo, path, _branch = got
+    if rec.get("cwd") != path:
+        return "record %s's folder %.300r is not its worktree %s" % (rec.get("id"), rec.get("cwd"), path)
+    return _place_problem(repo, path)
+
+
 def _owner(records, repo, path, branch):
     """The id of the record whose worktree is this path or this repo's branch, else None."""
     for rec in records or ():
@@ -66,9 +104,13 @@ def _owner(records, repo, path, branch):
 def plan(repo, key, records=()):
     """{"path","branch","base","owner"} for a new worktree of `key` in the main checkout `repo`.
 
-    OrchError 2 when the main checkout is detached, or when the path (any kind) or `refs/heads/pa/<key>` exists and no
-    record in `records` owns them. `owner` is the owning record's id when one does, else None."""
+    OrchError 2 when the place is not safe (_place_problem: checked before any git call), when the main checkout is
+    detached, or when the path (any kind) or `refs/heads/pa/<key>` exists and no record in `records` owns them. `owner`
+    is the owning record's id when one does, else None."""
     path, branch = names(repo, key)
+    problem = _place_problem(repo, path)
+    if problem is not None:
+        raise OrchError("%s; nothing made" % problem, 2)
     head = _git(repo, "symbolic-ref", "--short", "-q", "HEAD")
     if not head.ok or not head.text:
         raise OrchError("the main checkout has no branch checked out (%s)" % repo, 2)
@@ -115,10 +157,10 @@ def _stored(rec):
         return None
     repo = rec.get("repo_root")
     if not isinstance(repo, str) or not os.path.isabs(repo) or not isinstance(wt, dict):
-        raise OrchError("record %s has no usable repo_root or worktree; nothing removed" % rec.get("id"), 2)
+        raise OrchError("record %s has no usable repo_root or worktree" % rec.get("id"), 2)
     path, branch = names(repo, rec.get("task"))
     if wt.get("path") != path or wt.get("branch") != branch:
-        raise OrchError("record %s names worktree %r on %r, not %s on %s; nothing removed"
+        raise OrchError("record %s names worktree %.300r on %.80r, not %s on %s"
                         % (rec.get("id"), wt.get("path"), wt.get("branch"), path, branch), 2)
     return repo, path, branch
 
@@ -126,15 +168,19 @@ def _stored(rec):
 def check_forget(rec):
     """None when forget may remove this record's worktree and branch, else the reason (git's, for an unmerged branch).
 
-    The path and branch must be the recomputed ones (checked before any git call), and the branch merged by
-    `git branch -d`'s rule: into its upstream when one is set and resolves, else into the main checkout's HEAD."""
+    The path and branch must be the recomputed ones, in a safe place (_place_problem), both checked before any git call,
+    and the branch merged by `git branch -d`'s rule: into its upstream when one is set and resolves, else into the main
+    checkout's HEAD."""
     try:
         got = _stored(rec)
     except OrchError as exc:
-        return str(exc)
+        return "%s; nothing removed" % exc
     if got is None:
         return None
-    repo, _path, branch = got
+    repo, path, branch = got
+    problem = _place_problem(repo, path)
+    if problem is not None:
+        return "%s; nothing removed" % problem
     ref = "refs/heads/" + branch
     there = _branch_there(repo, branch)
     if there is None:
@@ -182,14 +228,18 @@ def remove(rec):
     through, else the refusal verbatim (the branch is not touched after a refused worktree removal).
 
     Git for Windows reports a removal as done and leaves a junction (the docs link `.agent`) and the folder holding it;
-    those go too, or the key could not be opened again."""
+    those go too, or the key could not be opened again. Nothing is removed through a link or junction on the way
+    (_place_problem, before any git call)."""
     try:
         got = _stored(rec)
     except OrchError as exc:
-        return str(exc)
+        return "%s; nothing removed" % exc
     if got is None:
         return None
     repo, path, branch = got
+    problem = _place_problem(repo, path)
+    if problem is not None:
+        return "%s; nothing removed" % problem
     if os.path.lexists(path):
         res = _git(repo, "worktree", "remove", path)
         if not res.ok:

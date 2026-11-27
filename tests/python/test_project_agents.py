@@ -9,9 +9,9 @@ from unittest import mock
 import pa_testbase as base
 from pa_testbase import INSTANCE, PABase, aid, owner, record, uid
 
+from orchlib import paths, sessionfacts, terminal
 from orchlib import pa_store as store
 from orchlib import project_agents as pa
-from orchlib import sessionfacts, terminal
 
 MAIN = uid(1)
 OTHER_MAIN = uid(2)
@@ -460,6 +460,38 @@ class TestOpen(Env):
             store.write_record(rec)
         self.open(self.proj, "--task", "gone", code=2)
         self.assertEqual(self.rec(aid(5))["state"], "closed")
+
+    # -- the worktree's place: nothing goes through a link on the way (S1) ------------------------------------------
+
+    def test_open_refuses_a_linked_worktrees_folder_and_writes_nothing_where_it_points(self):
+        target = os.path.join(self.tmp, "elsewhere")
+        os.makedirs(target)
+        os.makedirs(os.path.join(self.proj, ".claude"))
+        paths.link_dir(target, os.path.join(self.proj, ".claude", "worktrees"))
+        err = self.open(self.proj, "--for", "t", code=2)
+        self.assertIn("is a link or junction", err)
+        self.assertEqual(os.listdir(target), [])
+        self.assertEqual(self.records(), {})
+        self.assertEqual(self.branches(self.proj), [])
+        self.assertEqual(self.calls("ctl", "tab", "new"), [])
+        self.assertEqual([n for n in os.listdir(store.root()) if n.endswith(".task")], [])
+
+    def test_reopen_refuses_a_worktree_reached_through_a_link(self):
+        a = self.open(self.proj, "--task", "x")["id"]
+        self.report(a, "--state", "idle")
+        self.ok("project-agents", "close", a)
+        claude = os.path.join(self.proj, ".claude")
+        moved = os.path.join(self.tmp, "claude-moved")
+        os.rename(claude, moved)
+        paths.link_dir(moved, claude)
+        news = len(self.calls("ctl", "tab", "new"))
+        err = self.open(self.proj, "--task", "x", code=2)
+        self.assertIn("%s not reopened" % a, err)
+        self.assertIn("is a link or junction", err)
+        self.assertEqual(self.rec(a)["state"], "closed")
+        self.assertEqual(len(self.calls("ctl", "tab", "new")), news)
+        self.refuse(2, "project-agents", "forget", a)    # nor removed through it
+        self.assertTrue(os.path.isdir(os.path.join(moved, "worktrees", "pa-x")))
 
     def test_task_text_over_64_kib_is_refused(self):
         path = os.path.join(self.tmp, "big.txt")

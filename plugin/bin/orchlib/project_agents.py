@@ -373,6 +373,9 @@ def _phase_a(ns, caller, repo, key, text, drv, um_before, moves):
     _cap_check(records, roots, repo, key)
     if pair:                                                                             # (6)
         rec = pair[0]
+        problem = pa_worktree.place_problem(rec)    # its own worktree, with no link or junction on the way (S1)
+        if problem is not None:
+            raise OrchError("%s not reopened: %s" % (rec["id"], problem), 2)
         if not os.path.isdir(rec["cwd"]):
             raise OrchError("%s's folder %s no longer exists; forget it, then open again" % (rec["id"], rec["cwd"]), 2)
         fresh = isinstance(rec["closed_reason"], str) and rec["closed_reason"].startswith("open-failed")

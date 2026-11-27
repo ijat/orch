@@ -199,6 +199,91 @@ class TestForget(WorktreeBase):
                 self.assertNotIn(a, ("-D", "--force", "-f", "prune", "reset", "checkout", "clean"))
 
 
+class TestPlace(WorktreeBase):
+    """S1: a repo can carry `.claude` or `.claude/worktrees` as a committed link; no checkout goes where it points, and
+    nothing is removed through one."""
+
+    def setUp(self):
+        WorktreeBase.setUp(self)
+        self.target = os.path.join(self.tmp, "elsewhere")
+        os.makedirs(self.target)
+
+    def nothing_made(self):
+        self.assertEqual(os.listdir(self.target), [])
+        self.assertEqual(self.git(self.repo, "branch", "--list", "pa/*"), "")
+        self.assertNotIn("pa-x", self.git(self.repo, "worktree", "list", "--porcelain"))
+
+    def refused(self, why):
+        with mock.patch.object(pa_worktree, "_git", side_effect=AssertionError("git ran")):
+            with self.assertRaises(OrchError) as cm:
+                pa_worktree.plan(self.repo, "x")
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn(why, str(cm.exception))
+        with self.assertRaises(OrchError) as cm:
+            pa_worktree.create(self.repo, "x")
+        self.assertEqual(cm.exception.code, 2)
+        self.nothing_made()
+
+    def test_a_linked_claude_or_worktrees_folder_is_refused_and_its_target_stays_empty(self):
+        claude = os.path.join(self.repo, ".claude")
+        for link in (claude, os.path.join(claude, "worktrees")):
+            with self.subTest(link=link):
+                os.makedirs(os.path.dirname(link), exist_ok=True)
+                paths.link_dir(self.target, link)
+                self.refused("is a link or junction")
+                paths.remove_link(link)
+
+    def test_a_file_in_the_way_is_refused(self):
+        claude = os.path.join(self.repo, ".claude")
+        self.write(claude, "x\n")
+        self.refused(".claude is not a folder")
+        os.unlink(claude)
+        os.makedirs(claude)
+        self.write(os.path.join(claude, "worktrees"), "x\n")
+        self.refused("worktrees is not a folder")
+
+    def test_a_holder_that_is_really_elsewhere_is_refused(self):
+        holder = os.path.join(self.repo, ".claude", "worktrees")
+        os.makedirs(holder)
+        real = os.path.realpath
+        with mock.patch.object(pa_worktree.os.path, "realpath", side_effect=lambda p: self.target if p == holder
+                               else real(p)):
+            self.refused("is really")
+
+    def test_forget_goes_through_no_link_on_the_way(self):
+        made = pa_worktree.create(self.repo, "x")
+        claude = os.path.join(self.repo, ".claude")
+        moved = os.path.join(self.tmp, "claude-moved")
+        os.rename(claude, moved)
+        paths.link_dir(moved, claude)
+        rec = self.rec(made)
+        with mock.patch.object(pa_worktree, "_git", side_effect=AssertionError("git ran")):
+            self.assertIn("is a link or junction", pa_worktree.check_forget(rec))
+            self.assertIn("is a link or junction", pa_worktree.remove(rec))
+            self.assertIn("is a link or junction", pa_worktree.place_problem(rec))
+        self.assertTrue(os.path.isfile(os.path.join(moved, "worktrees", "pa-x", "a.txt")))
+        self.assertIn("pa/x", self.git(self.repo, "branch", "--list", "pa/x"))
+
+    def test_a_worktree_path_that_links_to_another_checkout_is_never_removed(self):
+        """`git worktree remove <link>` follows the link and removes the checkout it points at."""
+        other = os.path.join(self.tmp, "other")
+        self.git(self.repo, "worktree", "add", "-q", other, "-b", "pa/y", "main")
+        path = os.path.join(self.repo, ".claude", "worktrees", "pa-y")
+        os.makedirs(os.path.dirname(path))
+        paths.link_dir(other, path)
+        rec = self.rec({"path": path, "branch": "pa/y", "base": "main"}, task="y")
+        with mock.patch.object(pa_worktree, "_git", side_effect=AssertionError("git ran")):
+            self.assertIn("is a link or junction", pa_worktree.check_forget(rec))
+            self.assertIn("is a link or junction", pa_worktree.remove(rec))
+        self.assertTrue(os.path.isfile(os.path.join(other, "a.txt")))
+
+    def test_a_record_whose_folder_is_not_its_worktree_is_not_reopened(self):
+        made = pa_worktree.create(self.repo, "x")
+        self.assertIsNone(pa_worktree.place_problem(self.rec(made)))
+        self.assertIn("is not its worktree", pa_worktree.place_problem(self.rec(made, cwd=self.target)))
+        self.assertIsNone(pa_worktree.place_problem(self.rec(made, worktree=None)))    # adopted: nothing to check
+
+
 class TestLeftovers(WorktreeBase):
     """What Git for Windows leaves of a removed worktree (here: git answers "done" and removes nothing)."""
 
