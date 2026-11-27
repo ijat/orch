@@ -1,14 +1,16 @@
-"""The hook side of project agents: the push `ask` of `orch hook git-guard`, and the note of each session's permission
-mode that the class rule of `send` and `poll` reads.
+"""The hook side of project agents: the push `ask` of `orch hook git-guard`, the note of each session's permission
+mode that the class rule of `send` and `poll` reads, and `orch hook project-agents`, the permission answer for orch's
+two session tools.
 
-It runs on every Bash call, so it loads only json, os, re and gitguard, and repeats what it needs of pa_store (a test
-keeps the directory and the record rules equal). A session is managed when ORCH_PROJECT_AGENT is defined, with any
+It runs on every Bash call, so it loads only json, os, re, sys and gitguard, and repeats what it needs of pa_store (a
+test keeps the directory and the record rules equal). A session is managed when ORCH_PROJECT_AGENT is defined, with any
 value, or when a record that parses names the payload's session id. Both signals are advisory against the agent they
 gate: a settings file can empty the variable, and a record is a file the agent can delete.
 """
 import json
 import os
 import re
+import sys
 
 from . import gitguard
 
@@ -19,6 +21,10 @@ KEY_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
 MODE_RE = re.compile(r"[A-Za-z]{1,32}")
 STATES = ("starting", "adopting", "working", "idle", "question", "closed")
 SETTING_ON = ("auto", "offer")
+# orch's two session tools (the hooks.json matcher names the same two) and the reasons shown with an answer for them.
+OPEN_TOOL, SEND_TOOL = "mcp__orch__orch_open", "mcp__orch__orch_send"
+ALLOW_REASON = "orch: a project-agents tool between sessions orch manages"
+OFFER_REASON = "orch: opening a project agent (project_agents is offer)"
 # The push predicate reads the command without its line continuations and quoting characters, so g''it, "git", \git,
 # pu""sh and a word split by a backslash-newline are seen.
 CONTINUATION_RE = re.compile(r"\\\r?\n")
@@ -164,3 +170,39 @@ def note_mode(payload, settings=None):
             write_atomic(path, data)
     except BaseException:
         pass
+
+
+# -- the session tools -------------------------------------------------------------------------------------------
+
+def tool_answer(payload, settings):
+    """The PreToolUse answer for orch's two session tools, None to give none: only for exactly those names, called by
+    the session itself, with project_agents on. `auto` allows both; `offer` asks before an open and allows a send. The
+    call's input is not read."""
+    if not isinstance(payload, dict) or "agent_id" in payload:
+        return None
+    tool, setting = payload.get("tool_name"), settings.get("project_agents")
+    if tool not in (OPEN_TOOL, SEND_TOOL) or setting not in SETTING_ON:
+        return None
+    ask = setting == "offer" and tool == OPEN_TOOL
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask" if ask else "allow",
+                                   "permissionDecisionReason": OFFER_REASON if ask else ALLOW_REASON}}
+
+
+def run(stdin=None, stdout=None):
+    """`orch hook project-agents`: note the caller's mode, then print tool_answer's answer or nothing. `stdin` is a
+    binary stream. Always returns 0; after any error nothing is printed, which leaves the call to the permission
+    check."""
+    try:
+        data = (sys.stdin.buffer if stdin is None else stdin).read()
+        payload = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_keys, parse_float=_finite,
+                             parse_constant=_finite)
+        settings = gitguard.load_settings()
+        note_mode(payload, settings)
+        answer = tool_answer(payload, settings)
+        if answer is not None:
+            out = sys.stdout if stdout is None else stdout
+            out.write(json.dumps(answer) + "\n")
+            out.flush()
+    except BaseException:    # never an `allow` on doubt
+        pass
+    return 0
