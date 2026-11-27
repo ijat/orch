@@ -1,6 +1,7 @@
-import { expect, mock, test } from 'claude-code/testing'
+import { expect, mock } from 'claude-code/testing'
 import type { On } from 'claude-code'
 import type { Engine, MockClock } from 'claude-code/testing'
+import { SLOW_TEST_MS, test } from './fixtures/budget'
 
 import { FORMAT_SYSTEM, KINDS, LIMITS, MARK, TAG_EDGE, TAG_ONE, TAG_ZERO, stripTag, tagOf, untag } from '../hooks/ui/format'
 import { FMT_MAX_BYTES, FMT_MAX_ENTRIES, FORMAT_TOOL, FORMAT_TOOL_FULL, FRAMES, PILL_LEFT, PILL_RIGHT } from '../hooks/ui/format-view'
@@ -11,8 +12,8 @@ import * as options from './fixtures/format/options'
 import * as review from './fixtures/format/review'
 import { textKey } from '../hooks/ui/lib'
 
-// The timeout cases move the mock clock by minutes (CPU-bound, ~1.7 s alone, over the 5 s default beside the Python
-// suite in scripts/check.py): they carry `timeoutMs: 30000`.
+// Every test here runs with the budget of fixtures/budget.ts, not the kit's 5 s: moving the mock clock is CPU-bound.
+// The timeout cases move it by minutes (~3 s alone): they carry SLOW_TEST_MS.
 type Call = {
   model: string; effort?: string; maxTokens?: number; timeoutMs?: number; system?: string; prompt: string
   argv: string[]; env: Record<string, string>; cwd?: string
@@ -371,7 +372,7 @@ const FAILS: [string, Reply, string, string][] = [
   ['a rewrite that drops an id', options.output.replace(/`v3\.0\.0`/g, 'the release'), 'missing-id', ' · api $0.01'],
 ]
 for (const [name, reply, reason, tail] of FAILS) {
-  test(`${name}: the original stays, the reason is recorded`, { timeoutMs: 30000 }, async ($, on) => {
+  test(`${name}: the original stays, the reason is recorded`, { timeoutMs: SLOW_TEST_MS }, async ($, on) => {
     const b = await boot($, on)
     b.w.replies.set(options.source, reply)
     await orchestrate($)
@@ -1375,7 +1376,7 @@ const TIMEOUT_CASES: [string, Reply, string][] = [
   ['a missing program, said otherwise', { deny: 'claude: command not found' }, 'cli-missing'],
 ]
 for (const [name, reply, reason] of TIMEOUT_CASES) {
-  test(`timeouts are told by elapsed time, not by the message: ${name} is ${reason}`, { timeoutMs: 30000 }, async ($, on) => {
+  test(`timeouts are told by elapsed time, not by the message: ${name} is ${reason}`, { timeoutMs: SLOW_TEST_MS }, async ($, on) => {
     const b = await boot($, on)
     b.w.replies.set(options.source, reply)
     await orchestrate($)
