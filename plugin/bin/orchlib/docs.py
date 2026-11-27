@@ -615,6 +615,8 @@ SHIM_MARKER = "# orch docs hook"
 CHAIN_ENV = "ORCH_HOOK_CHAIN"     # outside Claude Code only: "<name>:<common dir>" while <name>.pre-orch runs,
                                   # "!<name>:<common dir>" while the repo's own hook runs; the Python path never reads it
 MISSING_ORCH = "orch docs hook: orch not found; private-docs check skipped"
+UNRUNNABLE_ORCH = "orch docs hook: orch cannot start (no working Python 3.9+); private-docs check skipped"
+LAUNCHER_PROBE = "--orch-launcher-probe"    # bin/orch: exit 0 when a Python would start, 127 when not; nothing else runs
 
 
 def default_orch_bin():
@@ -664,8 +666,9 @@ def shim_text(name, orch_bin, private):
     """The hook shim. A checking hook (CHECK_HOOKS) runs the orch check only inside Claude Code (CLAUDECODE=1): the
     launcher and the private-list directory are written into it at install time, so nothing in the environment of
     whoever runs `git commit` or `git push` can name another program or another list (the shim sets ORCH_DOCS_PRIVATE
-    itself and drops PYTHON* variables); orch chains on from there. When orch is not there, one line on stderr and the
-    commit goes on. Outside Claude Code, and in every forwarder, the shim only chains, in sh: plain git never starts
+    itself and drops PYTHON* variables); orch chains on from there. When orch is not there, or its launcher
+    finds no Python (asked with LAUNCHER_PROBE before the exec, so a chained hook's own 127 is never mistaken for it),
+    one line on stderr and the commit goes on. Outside Claude Code, and in every forwarder, the shim only chains, in sh: plain git never starts
     Python."""
     claude = ""
     if name in CHECK_HOOKS:
@@ -673,9 +676,11 @@ def shim_text(name, orch_bin, private):
                   "    unset PYTHONPATH PYTHONHOME PYTHONSTARTUP\n"
                   "    ORCH=%s\n"
                   '    [ -x "$ORCH" ] || ORCH="$(command -v orch 2>/dev/null)"\n'
-                  '    if [ -n "$ORCH" ] && [ -x "$ORCH" ]; then ORCH_DOCS_PRIVATE=%s exec "$ORCH" docs hook %s "$@"; fi\n'
-                  '    echo "%s" >&2\n'
-                  "fi\n") % (shlex.quote(orch_bin), shlex.quote(private), name, MISSING_ORCH)
+                  '    if [ -n "$ORCH" ] && [ -x "$ORCH" ]; then\n'
+                  '        if "$ORCH" %s >/dev/null 2>&1; then ORCH_DOCS_PRIVATE=%s exec "$ORCH" docs hook %s "$@"; fi\n'
+                  '        echo "%s" >&2\n'
+                  '    else echo "%s" >&2; fi\n'
+                  "fi\n") % (shlex.quote(orch_bin), LAUNCHER_PROBE, shlex.quote(private), name, UNRUNNABLE_ORCH, MISSING_ORCH)
         what = "inside Claude Code runs the orch check (which chains on); elsewhere chains"
     else:
         what = "chains"
@@ -944,8 +949,8 @@ def chain_hook(name, args, cwd, stdin_data=None, reentry=False, depth=None):
     if depth is not None:
         env[DEPTH_ENV] = "%d:%s" % (depth, depth_key(name, cwd))
     argv = [target] + list(args)
-    if os.name == "nt":     # CreateProcess cannot run a script: git runs hooks through its sh, and so does this
-        argv = [shutil.which("sh") or "sh"] + argv
+    if os.name == "nt":     # CreateProcess cannot run a script: sh execs it, which honours its `#!` line (python, node, an
+        argv = [shutil.which("sh") or "sh", "-c", 'exec "$0" "$@"'] + argv     # .exe) as git does, and runs a bare sh script
     try:
         return subprocess.run(argv, input=stdin_data, encoding="utf-8", errors="replace",
                               env=env).returncode

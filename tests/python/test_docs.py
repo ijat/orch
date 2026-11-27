@@ -775,6 +775,61 @@ class TestHooks(Base):
             self.git(r, "commit", "-q", "--allow-empty", "-m", "next")
         self.assertEqual(self.git(r, "rev-list", "--count", "HEAD").strip(), "5")
 
+    def own_hook(self, r, name, body):
+        path = os.path.join(r, ".git", "hooks", name)
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("#!/bin/sh\n" + body)
+        os.chmod(path, 0o755)
+
+    def test_shim_with_a_launcher_that_cannot_start_python_warns_and_chains_inside_claude(self):
+        """F1: the launcher file exists but finds no Python (it exits 127): D2 says warn and allow, and the repo's own
+        hook still runs once. Asked with the launcher's probe before the exec, never by catching a 127 afterwards."""
+        r = self.repo("np")
+        stub = os.path.join(self.tmp, "no-python-orch")
+        with open(stub, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write('#!/bin/sh\necho "$@" >> %s\necho "orch: no working Python 3.9+ found" >&2\nexit 127\n'
+                     % shlex.quote(os.path.join(self.tmp, "stub.log")))
+        os.chmod(stub, 0o755)
+        self.assertEqual(self.install(r, orch_bin=stub).returncode, 0)
+        log = os.path.join(self.tmp, "ran.log")
+        self.own_hook(r, "pre-commit.pre-orch", "echo own >> %s\n" % shlex.quote(log))
+        # the repo's own hook sits behind the shim as a .pre-orch (what --chain-existing leaves)
+        for claude, want in (("1", 1), (None, 0)):
+            if os.path.exists(log):
+                os.unlink(log)
+            res = self.sh(r, "git", "commit", "-q", "--allow-empty", "-m", "b%s" % claude, env={"CLAUDECODE": claude})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stderr.count(docs.UNRUNNABLE_ORCH), want, res.stderr)
+            self.assertEqual(slurp(log).split(), ["own"], "the chained hook runs once, %s" % claude)
+        self.assertEqual(slurp(os.path.join(self.tmp, "stub.log")).split(), [docs.LAUNCHER_PROBE])    # asked once, never run
+
+    def test_a_chained_hook_with_another_shebang_runs_that_interpreter_inside_claude(self):
+        """F2: on Windows the Python path ran the hook as `sh <hook>`, which ignores its `#!` line (a Python hook was read
+        as shell commands). The hook runs through its own interpreter, with the arguments git gave."""
+        r = self.repo("sb")
+        self.assertEqual(self.install(r).returncode, 0)
+        log = os.path.join(self.tmp, "py.log")
+        interpreter = "/usr/bin/env python" if os.name == "nt" else sys.executable
+        if os.name == "nt" and not shutil.which("python"):
+            self.skipTest("no `python` on PATH for the hook's shebang")
+        with open(os.path.join(r, ".git", "hooks", "post-checkout.pre-orch"), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("#!%s\nimport sys\nwith open(%r, 'a') as f:\n    f.write('py %%d\\n' %% len(sys.argv[1:]))\n" % (interpreter, log))
+        os.chmod(os.path.join(r, ".git", "hooks", "post-checkout.pre-orch"), 0o755)
+        res = self.sh(r, "git", "checkout", "-q", "-b", "topic", env={"CLAUDECODE": "1"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(slurp(log).split("\n")[:1], ["py 3"], res.stderr)       # post-checkout: previous, new, flag
+
+    def test_a_chained_hook_that_exits_127_fails_the_commit_once_inside_claude(self):
+        """F1's pitfall: a 127 from the chained hook itself is the hook's answer, not "no Python": no second chain run."""
+        r = self.repo("c127")
+        self.assertEqual(self.install(r).returncode, 0)
+        log = os.path.join(self.tmp, "ran.log")
+        self.own_hook(r, "pre-commit.pre-orch", "echo own >> %s\nexit 127\n" % shlex.quote(log))
+        res = self.sh(r, "git", "commit", "-q", "--allow-empty", "-m", "x", env={"CLAUDECODE": "1"})
+        self.assertNotEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(slurp(log).split(), ["own"])
+        self.assertNotIn(docs.UNRUNNABLE_ORCH, res.stderr)
+
     def global_hooks(self, name="gh"):
         """A global hooks dir (core.hooksPath in the temp global config) holding orch shims, as `orch docs enable` leaves it."""
         d = os.path.join(self.tmp, name)
