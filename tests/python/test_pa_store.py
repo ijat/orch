@@ -131,7 +131,7 @@ class Records(StoreBase):
             {"owners": [{"session_id": "x", "agent_id": None}]}, {"owners": [{"session_id": uid(1)}]},
             {"owners": [owner(uid(1), agent_id="x")]}, {"root": {"session_id": uid(1)}}, {"root": "x"},
             {"root": {"session_id": "x", "repo_root": "/r"}}, {"repo_root": "rel"}, {"cwd": "rel"}, {"cwd": 3},
-            {"cwd": "/tmp/\0x"}, {"terminal": None}, {"terminal": dict(terminal, by_orch=1)},
+            {"cwd": base.DRIVE + "/tmp/\0x"}, {"terminal": None}, {"terminal": dict(terminal, by_orch=1)},
             {"terminal": dict(terminal, tab_id=True)}, {"terminal": dict(terminal, tab_id="1")},
             {"terminal": {"by_orch": True}}, {"worktree": {"path": "/p", "branch": "b"}},
             {"worktree": {"path": "/p", "branch": "b", "base": None}},
@@ -191,7 +191,7 @@ class Walks(StoreBase):
 
     def test_a_chain(self):
         records, a, b, c = self.chain()
-        self.assertEqual(store.roots(records, c), [{"session_id": uid(1), "repo_root": "/tmp/x/main"}])
+        self.assertEqual(store.roots(records, c), [{"session_id": uid(1), "repo_root": base.XDIR + "/main"}])
         self.assertEqual(self.ids(store.ancestors(records, c)), [b["id"], a["id"]])
         self.assertEqual(self.ids(store.descendants(records, a)), [b["id"], c["id"]])
         self.assertEqual(store.descendants(records, c), [])

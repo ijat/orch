@@ -10,7 +10,7 @@ from unittest import mock
 import pa_testbase as base
 from pa_testbase import record
 
-from orchlib import merge, pa_store as store, sessionfacts, usage
+from orchlib import merge, pa_store as store, paths, sessionfacts, usage
 
 MAIN, OTHER, TWIN, KEYED = ["11111111-1111-4111-8111-%012d" % n for n in (1, 2, 3, 6)]
 STARTED = 1767225600.0    # the fixtures' startedAt, in seconds
@@ -37,7 +37,7 @@ class Registry(base.PABase):
 
     def put(self, number, drop=(), file=None, **fields):
         """Write `<number>.json`, an entry for pid `number`; `fields` replace its keys, `drop` removes some."""
-        entry = {"pid": number, "sessionId": MAIN, "cwd": "/tmp/x/main", "startedAt": int(STARTED * 1000),
+        entry = {"pid": number, "sessionId": MAIN, "cwd": base.XDIR + "/main", "startedAt": int(STARTED * 1000),
                  "name": "probe"}
         entry.update(fields)
         for key in drop:
@@ -57,7 +57,7 @@ class Read(Registry):
         self.assertEqual(self.ids(facts), [MAIN, OTHER, TWIN, TWIN])
         self.assertEqual(facts.twins, frozenset([TWIN]))
         first = [e for e in facts.live if e.session_id == MAIN]
-        self.assertEqual(first, [sessionfacts.Entry(99990001, MAIN, "/tmp/x/main", "probe")])
+        self.assertEqual(first, [sessionfacts.Entry(99990001, MAIN, base.XDIR + "/main", "probe")])
 
     def test_the_key_file_is_never_opened(self):
         key = os.path.join(self.sessions, "99990006.abc123.key")
@@ -112,7 +112,8 @@ class Read(Registry):
         self.clear()
         self.put(101)
         bad = [{"sessionId": "not-a-uuid"}, {"sessionId": MAIN + "\n"}, {"sessionId": 5}, {"cwd": "rel/dir"},
-               {"cwd": ""}, {"cwd": None}, {"cwd": "/tmp/\0x"}, {"cwd": "/tmp/\ud800"}, {"pid": "102"},
+               {"cwd": ""}, {"cwd": None}, {"cwd": base.DRIVE + "/tmp/\0x"}, {"cwd": base.DRIVE + "/tmp/\ud800"},
+               {"pid": "102"},
                {"pid": True}, {"pid": 0}, {"pid": -1}, {"startedAt": 10 ** 400}]
         for n, fields in enumerate(bad):
             self.put(200 + n, **dict({"sessionId": OTHER}, **fields))
@@ -151,7 +152,7 @@ class Read(Registry):
             self.assertEqual(sessionfacts.read(), unknown)    # no directory
 
     def test_a_home_with_pattern_characters(self):
-        home = os.path.join(self.tmp, "a[1]*")
+        home = os.path.join(self.tmp, "a[1]" if os.name == "nt" else "a[1]*")    # no `*` in a Windows name
         os.makedirs(os.path.join(home, "sessions"))
         self.sessions = os.path.join(home, "sessions")
         self.put(101)
@@ -196,10 +197,8 @@ class Unmanaged(Registry):
             self.assertEqual(self.found(), [MAIN] if listed else [], cwd)
 
     def test_a_link_to_the_repo_counts(self):
-        if os.name == "nt":
-            self.skipTest("symlinks need a privilege on Windows")
         link = os.path.join(self.tmp, "link")
-        os.symlink(self.repo, link)
+        paths.link_dir(self.repo, link)    # on Windows a junction, which needs no privilege
         self.put(101, cwd=link)
         self.assertEqual(self.found(), [MAIN])
         self.assertEqual(self.found(repo=link), [MAIN])
@@ -246,7 +245,7 @@ class Listing(Registry):
         self.assertEqual(got["sessions"], "ok")
         self.assertEqual([(a["derived"]["live"], a["derived"]["twin"]) for a in got["agents"]],
                          [(True, False), (True, True), (False, False)])
-        self.assertEqual(got["unmanaged"], [{"session_id": OTHER, "name": "probe", "cwd": "/tmp/x/other"}])
+        self.assertEqual(got["unmanaged"], [{"session_id": OTHER, "name": "probe", "cwd": base.XDIR + "/other"}])
 
     def test_list_with_an_unknown_registry(self):
         self.put_records()

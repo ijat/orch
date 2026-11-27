@@ -34,7 +34,8 @@ def _entry(path):
             return None
         if not isinstance(cwd, str) or "\0" in cwd or not os.path.isabs(cwd):
             return None
-        os.fsencode(cwd)    # a lone surrogate names no directory
+        # a lone surrogate names no directory; Windows' fsencode lets one through, strict UTF-8 does not
+        cwd.encode("utf-8") if os.name == "nt" else os.fsencode(cwd)
         name = data.get("name")
         name = clean_text(name, NAME_LIMIT) if isinstance(name, str) else ""
         return Entry(pid, session_id, cwd, name), usage._registry_epoch(data)

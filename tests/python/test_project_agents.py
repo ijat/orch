@@ -27,7 +27,7 @@ class Env(PABase):
                         "pid": 1, "input_idle_ms": None}])
         fakebin = os.path.join(self.tmp, "fakebin")
         os.makedirs(fakebin)
-        self.claude = os.path.join(fakebin, "claude")
+        self.claude = os.path.join(fakebin, "claude.exe" if os.name == "nt" else "claude")    # D2'; never run
         with open(self.claude, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("#!/bin/sh\nexit 0\n")
         os.chmod(self.claude, 0o755)

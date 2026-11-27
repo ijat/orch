@@ -103,10 +103,11 @@ class Signals(GateBase):
             self.silent(self.hook(bash()))
             os.unlink(os.path.join(store.root(), name))
 
-    @unittest.skipUnless(hasattr(os, "mkfifo"), "no FIFOs here")
-    def test_a_fifo_in_the_store_does_not_block(self):
+    def test_an_entry_that_is_no_regular_file_does_not_block(self):
         os.makedirs(store.root())
-        os.mkfifo(os.path.join(store.root(), aid(1) + ".json"))
+        # a FIFO would block a reader; Windows puts none in a folder, so there a folder is the entry that is no file
+        make = getattr(os, "mkfifo", os.mkdir)
+        make(os.path.join(store.root(), aid(1) + ".json"))
         self.assertIsNone(pa_gate.push_answer(bash(), dict(os.environ)))
 
     def test_a_store_that_cannot_be_listed_asks(self):
@@ -194,7 +195,7 @@ class SameAsTheStore(GateBase):
     def test_the_record_rules(self):
         self.assertEqual(pa_gate.STATES, store.STATES)
         good = record(1, worktree={"path": "/tmp/x/w", "branch": "pa/general", "base": "main"})
-        junk = (None, True, 0, 1, 1.0, "", "x", "/tmp/x", "a\0b", aid(1), uid(5), uid(5) + "\n", [], [1], {},
+        junk = (None, True, 0, 1, 1.0, "", "x", base.XDIR, "a\0b", aid(1), uid(5), uid(5) + "\n", [], [1], {},
                 [{"session_id": uid(1)}], [owner(uid(1))], [owner("x")], [owner(uid(1), agent_id="x")],
                 {"session_id": uid(1)}, {"session_id": uid(1), "repo_root": "/r"},
                 {"by_orch": 1, "tab_id": 1}, {"by_orch": True, "tab_id": True}, {"by_orch": True, "tab_id": None},

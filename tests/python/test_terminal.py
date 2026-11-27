@@ -12,6 +12,8 @@ import pa_testbase as base
 from orchlib import terminal
 from orchlib.paths import OrchError
 
+PROG = base.DRIVE + "/bin/true"    # an absolute path no call ever runs
+
 
 def user_tab(n, **fields):
     tab = {"id": n, "origin": "user", "group": None, "title": "zsh", "cwd": "/tmp/x", "active": n == 1, "pid": 100 + n,
@@ -20,7 +22,6 @@ def user_tab(n, **fields):
     return tab
 
 
-@unittest.skipIf(os.name == "nt", "the fake luneterm is a #! script, which Windows cannot run")
 class TerminalBase(base.PABase):
     def setUp(self):
         super().setUp()
@@ -52,7 +53,7 @@ class TerminalBase(base.PABase):
         self.assertEqual(ctx.exception.code, 2)
         return ctx.exception
 
-    def new_tab(self, argv=("/bin/true",), group="orch: main", title="repo: general"):
+    def new_tab(self, argv=(PROG,), group="orch: main", title="repo: general"):
         return self.term.tab_new(self.tmp, group, title, list(argv))
 
 
@@ -100,7 +101,10 @@ class Available(TerminalBase):
         with open(plain, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("#!/bin/sh\n")
         os.chmod(plain, 0o644)
-        self.assertIn("not an executable file", self.unavailable(LUNETERM_BIN=plain))
+        if os.name == "nt":    # no execute bit: an existing file passes the driver's check, and cannot be run
+            self.fails("not-run", terminal.driver(dict(os.environ, LUNETERM_BIN=plain)).status)
+        else:
+            self.assertIn("not an executable file", self.unavailable(LUNETERM_BIN=plain))
 
     def test_a_program_that_cannot_be_run_is_a_failure(self):
         junk = os.path.join(self.tmp, "junk")
@@ -123,7 +127,8 @@ class Calls(TerminalBase):
         self.fails("control-off", self.term.tab_group, 1, "g")
 
     def test_the_calls_and_their_argument_lists(self):
-        program = ["/usr/bin/env", "ORCH_PROJECT_AGENT=pa-1", "/bin/true", "--any-origin", "two words", "$(x)", "--"]
+        program = [base.DRIVE + "/usr/bin/env", "ORCH_PROJECT_AGENT=pa-1", "/bin/true", "--any-origin", "two words",
+                   "$(x)", "--"]
         tab_id = self.term.tab_new(self.tmp, "orch: main", "repo: general", program)
         self.assertEqual(tab_id, 2)
         tabs = self.term.tab_list()
@@ -141,8 +146,8 @@ class Calls(TerminalBase):
         self.assertEqual([t["id"] for t in self.state()], [1])
 
     def test_group_and_title_are_optional(self):
-        self.term.tab_new(self.tmp, None, None, ["/bin/true"])
-        self.assertEqual(self.calls(), [["ctl", "tab", "new", "--cwd", self.tmp, "--", "/bin/true"]])
+        self.term.tab_new(self.tmp, None, None, [PROG])
+        self.assertEqual(self.calls(), [["ctl", "tab", "new", "--cwd", self.tmp, "--", PROG]])
 
     def test_a_user_tab_closes_only_with_any_origin(self):
         self.new_tab()
@@ -159,8 +164,8 @@ class Calls(TerminalBase):
 
     def test_a_missing_tab_and_a_bad_directory(self):
         self.fails("no-tab", self.term.tab_focus, 9)
-        self.fails("usage", self.term.tab_new, "relative", None, None, ["/bin/true"])
-        self.fails("usage", self.term.tab_new, os.path.join(self.tmp, "gone"), None, None, ["/bin/true"])
+        self.fails("usage", self.term.tab_new, "relative", None, None, [PROG])
+        self.fails("usage", self.term.tab_new, os.path.join(self.tmp, "gone"), None, None, [PROG])
 
     def test_the_exit_codes_and_the_reason_line(self):
         names = {1: "failed", 2: "usage", 3: "control-off", 4: "no-instance", 5: "no-tab", 6: "refused", 7: "exit",
@@ -172,12 +177,12 @@ class Calls(TerminalBase):
             self.assertNotIn("\n", str(error))
 
     def test_refused_before_the_call(self):
-        invalid = [[], ["/bin/true"] + ["a"] * 256, ["/bin/true", "a" * (64 * 1024 - 8)], ["true"], ["bin/true"],
-                   ["C.cmd"], ["/x/claude.cmd"], ["/x/claude.CMD"], ["/x/run.bat. "], ["/bin/true", "a\0b"],
-                   ["/bin/true", 5], ["/bin/true", "\udcff"]]
+        batches = [base.DRIVE + name for name in ("/x/claude.cmd", "/x/claude.CMD", "/x/run.bat. ")]
+        invalid = [[], [PROG] + ["a"] * 256, [PROG, "a" * (64 * 1024 - len(PROG) + 1)], ["true"], ["bin/true"],
+                   ["C.cmd"]] + [[name] for name in batches] + [[PROG, "a\0b"], [PROG, 5], [PROG, "\udcff"]]
         for argv in invalid:
             self.fails("invalid", self.term.tab_new, self.tmp, None, None, argv)
-        self.fails("invalid", self.term.tab_new, "/tmp/\0", None, None, ["/bin/true"])
+        self.fails("invalid", self.term.tab_new, "/tmp/\0", None, None, [PROG])
         for bad in (True, -1, "1", 1.0, None, 2 ** 64):
             for fn in (self.term.tab_close, self.term.tab_focus, self.term.tab_ungroup):
                 self.fails("invalid", fn, bad)
@@ -185,9 +190,13 @@ class Calls(TerminalBase):
         self.assertEqual(self.calls(), [])
 
     def test_the_limits_themselves_pass(self):
-        self.new_tab(["/bin/true"] + ["a"] * 255)
-        self.new_tab(["/bin/true", "a" * (64 * 1024 - 9)])
-        self.assertEqual(len(self.calls()), 2)
+        self.new_tab([PROG] + ["a"] * 255)
+        longest = [PROG, "a" * (64 * 1024 - len(PROG))]
+        if os.name == "nt":    # a command line there ends at 32767 characters: the driver lets it by, the call fails
+            self.fails("not-run", self.new_tab, longest)
+        else:
+            self.new_tab(longest)
+        self.assertEqual(len(self.calls()), 1 if os.name == "nt" else 2)
 
 
 class Answers(TerminalBase):
@@ -268,7 +277,8 @@ class Fake(TerminalBase):
     """What later tests rely on the fake for."""
 
     def run_fake(self, *words):
-        return subprocess.run([self.luneterm, "ctl"] + list(words), capture_output=True, timeout=10).returncode
+        argv = base.fake_argv(self.luneterm) + ["ctl"] + list(words)
+        return subprocess.run(argv, capture_output=True, timeout=10).returncode
 
     def test_usage_errors(self):
         new = ("tab", "new", "--cwd", self.tmp)

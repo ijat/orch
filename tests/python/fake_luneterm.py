@@ -142,9 +142,10 @@ def run(words):
     path = os.environ.get("FAKE_LUNETERM_STATE")
     if not path or not os.path.isfile(path):
         raise Fail(4, "no running Luneterm could be reached")
-    import fcntl
     with open(path + ".lock", "ab") as lock:    # concurrent calls change the state one at a time
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        if os.name != "nt":    # the tests that run calls at once are POSIX only (D18)
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
         with open(path, encoding="utf-8") as fh:
             state = json.load(fh)
         wanted = os.environ.get("LUNETERM_INSTANCE")
