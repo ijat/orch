@@ -14,7 +14,7 @@ import secrets
 import stat
 import unicodedata
 
-from .paths import OrchError, TaskLock, data_root, now, require_write_allowed, write_atomic
+from .paths import OrchError, TaskLock, data_root, is_link, now, remove_link, require_write_allowed, write_atomic
 
 AGENT_ID_RE = re.compile(r"pa-[0-9a-f]{12}")
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -456,16 +456,22 @@ def remove_inbox(session_id):
     """Delete the session's inbox dir and the messages in it. Call it under lock()."""
     path = inbox_dir(session_id)
     require_write_allowed()
-    if os.path.islink(path) or (os.path.lexists(path) and not os.path.isdir(path)):
+    if is_link(path):                   # a symlink, or a Windows junction (islink is False for one): never its target
+        remove_link(path)
+        return
+    if os.path.lexists(path) and not os.path.isdir(path):
         os.unlink(path)
         return
     if not os.path.isdir(path):
         return
     for name in os.listdir(path):
         full = os.path.join(path, name)
-        if os.path.isdir(full) and not os.path.islink(full):
+        if is_link(full):
+            remove_link(full)
+        elif os.path.isdir(full):
             raise OrchError("unexpected directory in %s; nothing more removed" % path, 3)
-        os.unlink(full)
+        else:
+            os.unlink(full)
     os.rmdir(path)
 
 

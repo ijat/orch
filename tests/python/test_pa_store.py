@@ -388,3 +388,47 @@ class Isolation(StoreBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RemoveInbox(StoreBase):
+    """remove_inbox never removes what a link (a symlink, or a Windows junction) points at (F6)."""
+
+    def outside(self):
+        target = os.path.join(self.tmp, "outside")
+        os.makedirs(target)
+        with open(os.path.join(target, "keep.json"), "w") as fh:
+            fh.write("{}")
+        return target
+
+    def test_an_inbox_that_is_a_link_goes_and_its_target_stays(self):
+        target = self.outside()
+        os.makedirs(os.path.dirname(store.inbox_dir(uid(1))))
+        os.symlink(target, store.inbox_dir(uid(1)))
+        with store.lock():
+            store.remove_inbox(uid(1))
+        self.assertFalse(os.path.lexists(store.inbox_dir(uid(1))))
+        self.assertEqual(os.listdir(target), ["keep.json"])
+
+    def test_a_junction_is_treated_as_a_link(self):
+        """A directory standing in for a junction (islink is False for one, is_link True): the files seen through it
+        stay, and only the link is removed."""
+        inbox = store.inbox_dir(uid(1))
+        os.makedirs(inbox)
+        with open(os.path.join(inbox, "1.json"), "w") as fh:
+            fh.write("{}")
+        with mock.patch.object(store, "is_link", side_effect=lambda p: p == inbox), \
+                mock.patch.object(store, "remove_link") as gone:
+            with store.lock():
+                store.remove_inbox(uid(1))
+        gone.assert_called_once_with(inbox)
+        self.assertEqual(os.listdir(inbox), ["1.json"])
+
+    def test_an_entry_that_links_to_a_directory_goes_and_its_target_stays(self):
+        target = self.outside()
+        inbox = store.inbox_dir(uid(1))
+        os.makedirs(inbox)
+        os.symlink(target, os.path.join(inbox, "1.json"))
+        with store.lock():
+            store.remove_inbox(uid(1))
+        self.assertFalse(os.path.lexists(inbox))
+        self.assertEqual(os.listdir(target), ["keep.json"])
