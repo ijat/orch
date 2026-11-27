@@ -31,7 +31,7 @@ FULL_BUDGET = 30000          # bytes of the printed (indent 1) JSON: a question 
 HISTORY_FULL_BUDGET = 12000  # the history keeps options only on its newest few; the rest keep answer and topic
 COMPACT_BUDGET = 45000       # compact up to here, minimal after (the open list and the history each)
 QUESTIONS_BUDGET = 236000    # bytes of the printed questions block; the history gives way so the block stays under it
-TIGHT_ENTRY = 500            # the most bytes a history entry at its tightest clips takes in the printed JSON
+EXTRA_MAX = 20               # ids `--question-ids` takes in one call
 LABEL_SAFETY = 1000          # a read-side guard only: `orch ask` refuses a label over questions.LABEL_MAX
 QUESTION_STATUSES = ("open", "answered", "assumed", "withdrawn")
 COUNT_KEYS = QUESTION_STATUSES + ("waiting", "not_needed")   # `open` counts the shown ones; the others split off it
@@ -385,29 +385,35 @@ def question_entry(q, state, detail="full", tight=False, shrink=None):
     short text, group and blocks only); and, for the answered history only, `history` (no options, reversible, blocks or
     asker, but the answer, its time and the topic: the pane shows and searches them on every page). Every key is always
     present, so a consumer reads all four the same way.
+    `old_answers` (the replaced ones, oldest first) and `changed` are empty and null on a minimal entry, as `answer` is.
     A label is never clipped (`orch ask` refuses one over LABEL_MAX, and an answer is the label as written); the text
     limits are generous, and `fit`'s byte budget bounds the payload. `tight` is a `history` entry the budget has no room
     for at the usual clips: answer, topic and text stay, shortened to a fixed number of printed bytes, and so does
     a `minimal` entry's every field, since nothing budgets those. `shrink` is a byte limit for the text and each
-    explanation of a full entry too large for its list (labels stay whole)."""
+    explanation (and old answer) of a full entry too large for its list (labels stay whole)."""
     full = detail == "full"
-    asked_by = asked = answer = answered = None
+    asked_by = asked = answer = answered = changed = None
+    old = []
     if detail != "minimal":
         if detail != "history":
             m = ASKED_RE.match(q.fields.get("asked by", ""))
             if m:
                 asked_by, asked = db.cell(m.group(1), 60), db.cell(m.group(2), 32)
+        cut = (lambda v: json_cell(v, 48)) if tight else (lambda v: db.cell(v, {"full": 1000, "history": 160, "compact": 50}[detail]))
         raw = q.fields.get("answer", "")
         if raw:
-            cut = (lambda v: json_cell(v, 36)) if tight else (lambda v: db.cell(v, {"full": 1000, "history": 160, "compact": 50}[detail]))
             m = qs.ANSWER_RE.match(raw)
             answer, answered = (cut(m.group(1)), db.cell(m.group(2), 32)) if m else (cut(raw), None)
+        changed = db.cell(q.fields.get("changed"), 32)
+        old_cut = (lambda v: json_cell(v, shrink)) if shrink else cut
+        old = [{"answer": old_cut(x["answer"]), "at": db.cell(x.get("at"), 32), "until": db.cell(x.get("until"), 32),
+                "via": db.cell(x.get("via"), 10), "void": db.cell(x.get("void"), 40)} for x in q.old_answers() or []]
     long_text = (lambda v: json_cell(v, shrink)) if shrink else (lambda v: db.cell(v, 2000))
     options = [{"label": db.cell(o.label, LABEL_SAFETY), "text": long_text(o.text), "kind": o.kind,
                 "recommended": o.recommended} for o in q.option_details()] if full else []
     text_max = {"full": 2000, "history": 80, "compact": 100, "minimal": 60}[detail]
     if tight:
-        text, topic, group = json_cell(q.text, 18), json_cell(q.fields.get("topic"), 16), json_cell(q.fields.get("group"), 12)
+        text, topic, group = json_cell(q.text, 30), json_cell(q.fields.get("topic"), 24), json_cell(q.fields.get("group"), 16)
     elif detail == "minimal":
         text, topic, group = json_cell(q.text, text_max), None, json_cell(q.fields.get("group"), 60)
     else:
@@ -419,18 +425,14 @@ def question_entry(q, state, detail="full", tight=False, shrink=None):
             "blocks": (json_cell if detail == "minimal" else db.cell)(q.fields.get("blocks"), 60) if detail != "history" else None,
             "asked_by": asked_by, "asked": asked,
             "options": options, "answer": answer, "answered": answered, "detail": detail,
-            "show_if": show_if_entry(q), "visibility": state}
+            "old_answers": old, "changed": changed, "show_if": show_if_entry(q), "visibility": state}
 
 
 def printed_size(value):
+    """What the byte budgets count for `value`: its size indented by one, six levels deep, as an entry sits in the
+    block. The status JSON itself prints with no indentation, so this is never less than the bytes printed."""
     text = json.dumps(value, indent=1)
-    return len(text) + 6 * text.count("\n")   # an entry sits about six levels deep in the printed block
-
-
-def tight_size(q):
-    """The most a tight history entry takes: TIGHT_ENTRY, plus its `show_if`, which is never clipped further."""
-    cond = show_if_entry(q)
-    return TIGHT_ENTRY + (printed_size({"show_if": cond}) if cond else 0)
+    return len(text) + 6 * text.count("\n")
 
 
 def fit(questions, states, skip=0, tail=None, full_budget=FULL_BUDGET, total=None):
@@ -442,7 +444,8 @@ def fit(questions, states, skip=0, tail=None, full_budget=FULL_BUDGET, total=Non
     an entry takes the tight clips once the list would otherwise pass `total` bytes with every later entry tight."""
     out, used = [], 0
     level = lambda: "full" if used < full_budget else tail or ("compact" if used < COMPACT_BUDGET else "minimal")   # noqa: E731
-    reserve = [tight_size(q) for q in questions] if tail and total is not None else []
+    reserve = [printed_size(question_entry(q, states[q.n], tail, True)) for q in questions] \
+        if tail and total is not None else []
     later = sum(reserve)
     for i, q in enumerate(questions):
         later -= reserve[i] if reserve else 0
@@ -469,16 +472,31 @@ def fit(questions, states, skip=0, tail=None, full_budget=FULL_BUDGET, total=Non
     return out
 
 
+def extra_entries(wanted, states):
+    """The questions `--question-ids` names, each in full. Past FULL_BUDGET bytes in all, the ones over an equal share
+    have their longest texts shortened, as the first entry of a full list does."""
+    out = [question_entry(q, states[q.n]) for q in wanted]
+    if sum(map(printed_size, out)) > FULL_BUDGET:
+        share = FULL_BUDGET // len(out)
+        for i, q in enumerate(wanted):
+            if printed_size(out[i]) > share:
+                out[i] = question_entry(q, states[q.n], shrink=max(120, share // (len(out[i]["options"]) + 1) // 2))
+    return out
+
+
 def empty_questions():
     return {"counts": dict.fromkeys(COUNT_KEYS, 0), "groups": [], "open_group": None, "open": [],
             "history": [], "history_total": 0}
 
 
-def questions_block(task_dir, group=None, skip=0):
+def questions_block(task_dir, group=None, skip=0, ids=None):
     """Counts by status and by group, the open questions of one group in full (the group of the first shown open
     question by sort_key, or `group`; full from the `skip`-th on; hidden and not-needed ones are listed too, flagged by
-    `visibility`), and the newest HISTORY_MAX answered or assumed ones."""
+    `visibility`), and the newest HISTORY_MAX answered or assumed ones. With `ids`, `extra` also holds those questions
+    (any status; one the file lacks is skipped) in full, inside the same byte budget."""
     out = empty_questions()
+    if ids is not None:
+        out["extra"] = []
     data = db.read_file(os.path.join(task_dir, "questions.md"))
     if data is None:
         return out
@@ -500,6 +518,9 @@ def questions_block(task_dir, group=None, skip=0):
     out["open_group"] = chosen
     if chosen is not None:
         out["open"] = fit([q for q in opens if label(q) == chosen], states, skip)
+    if ids is not None:   # before the history, which gets what the budget has left
+        by_n = dict((q.n, q) for q in every)
+        out["extra"] = extra_entries([by_n[n] for n in ids if n in by_n], states)
     done = [q for q in every if q.status in ("answered", "assumed")]
     out["history_total"] = len(done)
 
@@ -546,7 +567,7 @@ KEYS = ("id", "repo", "slug", "task_dir", "repo_path", "worktree", "in_cwd", "th
         "running", "steps", "milestones", "overall", "error")
 
 
-def build(repo, slug, d, text, state, cwd, question_group=None, question_skip=0, session=None):
+def build(repo, slug, d, text, state, cwd, question_group=None, question_skip=0, session=None, question_ids=None):
     jtext = db.read_text(os.path.join(d, "journal.jsonl"))
     journal = db.Journal(jtext, "%s/%s" % (repo, slug))
     base, _ = db.build_task(repo, slug, d, text, state, journal)
@@ -561,7 +582,7 @@ def build(repo, slug, d, text, state, cwd, question_group=None, question_skip=0,
     t["overall"] = {"percent": None, "estimate": False, "basis": "steps"}
     t["questions"] = empty_questions()
     try:
-        t["questions"] = questions_block(d, question_group, question_skip)
+        t["questions"] = questions_block(d, question_group, question_skip, question_ids)
     except Exception as exc:
         t["error"] = db.cell("%s: %s" % (type(exc).__name__, exc), 200)
     try:
@@ -593,7 +614,7 @@ def build(repo, slug, d, text, state, cwd, question_group=None, question_skip=0,
     return t
 
 
-def compute(root, cwd=None, question_group=None, question_skip=0, session=None):
+def compute(root, cwd=None, question_group=None, question_skip=0, session=None, question_ids=None):
     cwd = os.path.realpath(cwd) if cwd else None
     found = []
     for repo, slug, d in db.task_dirs(root):
@@ -604,9 +625,20 @@ def compute(root, cwd=None, question_group=None, question_skip=0, session=None):
         if state in db.FINISHED:
             continue
         mtimes = [i.st_mtime for i in (db.stat_regular(os.path.join(d, n)) for n in ("status.md", "log.md")) if i]
-        found.append((-(max(mtimes) if mtimes else 0), "%s/%s" % (repo, slug), build(repo, slug, d, text, state, cwd, question_group, question_skip, session)))
+        found.append((-(max(mtimes) if mtimes else 0), "%s/%s" % (repo, slug),
+                      build(repo, slug, d, text, state, cwd, question_group, question_skip, session, question_ids)))
     found.sort(key=lambda f: (f[0], f[1]))
     return {"schema": SCHEMA, "generated": now(), "cwd": cwd, "tasks": [f[2] for f in found]}
+
+
+def parse_question_ids(raw):
+    """[n] from `--question-ids Q7,Q12`, repeats dropped; None without the flag."""
+    if raw is None:
+        return None
+    ids = list(dict.fromkeys(qs.parse_qid(x) for x in raw.split(",")))
+    if len(ids) > EXTRA_MAX:
+        raise OrchError("--question-ids takes at most %d ids" % EXTRA_MAX, 1)
+    return ids
 
 
 def cmd_status(ns, extra):
@@ -614,7 +646,9 @@ def cmd_status(ns, extra):
         raise OrchError("status lists every active task; -t is not supported", 1)
     if not ns.json_out:
         raise OrchError("status needs --json", 1)
-    sys.stdout.write(json.dumps(compute(orch_root(), ns.cwd, ns.question_group, ns.question_skip, ns.session), indent=1) + "\n")
+    data = compute(orch_root(), ns.cwd, ns.question_group, ns.question_skip, ns.session,
+                   parse_question_ids(ns.question_ids))
+    sys.stdout.write(json.dumps(data, indent=0) + "\n")   # no indentation: the pane reads it, and it is bounded
     return 0
 
 
@@ -627,6 +661,9 @@ def register(add):
     sp.add_argument("--question-skip", type=int, default=0, metavar="N",
                     help="in that group, the first N open questions come as minimal entries and the full ones start at "
                          "the next (the pane's way to read the options of a question past the first ~50)")
+    sp.add_argument("--question-ids", default=None, metavar="Q7,Q12",
+                    help="also return these questions (at most %d, any status) in full, as `questions.extra` of every task "
+                         "that has them" % EXTRA_MAX)
     sp.add_argument("--cwd", default=None, help="mark tasks whose repo or worktree holds this directory (in_cwd)")
     sp.add_argument("--session", default=None, metavar="ID",
                     help="mark tasks whose driver_session is this Claude Code session id (this_session; null without the flag)")

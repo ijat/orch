@@ -16,6 +16,7 @@ from .paths import OrchError, orch_root, resolve_task, task_names, tilde
 BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 RECENT_SECONDS = 15 * 60
 MAX_LINES = 40
+CHANGE_LINES = 8   # the most lines the changed answers take in the packet
 # state -> what to do next (a suggestion; the session verifies it against the files first)
 NEXT = {
     "planning": "plan.md missing or half-written: read log.md; no live planner -> `orch spawn planner` (tier from TIERS.md)",
@@ -138,10 +139,15 @@ def packet(task_dir):
             roles.append("  %s | %s | %s | %s" % (role, row.get("state", ""), cli.clip(row.get("step", ""), 30), cli.clip(row.get("notes", ""), 60)))
     except OrchError as exc:
         roles = ["  unreadable (%s)" % str(exc).split(";")[0]]
-    opens, waiting = qs.split_open(qs.load_questions(task_dir))
+    every = qs.load_questions(task_dir)
+    opens, waiting = qs.split_open(every)
     qlines = [qs.count_line(len(opens), len(waiting))]
     for q in sorted(opens, key=qs.sort_key)[:4]:
         qlines.append("  Q%d (blocks %s): %s" % (q.n, q.fields.get("blocks", "all"), cli.clip(q.text, 90)))
+    changes = [cli.clip(line, 140) for line in qs.change_lines(task_dir, every)]
+    if len(changes) > CHANGE_LINES:
+        more = len(changes) - CHANGE_LINES + 1
+        changes = changes[:CHANGE_LINES - 1] + ["  … (%d more lines of changes; `orch checkpoint` lists them all)" % more]
     logs = ["log (last 8):"] + ["  " + cli.clip(l, 140) for l in cli.last_log_lines(task_dir, 8)]
     tail = []
     act = last_activity(task_dir)
@@ -154,10 +160,10 @@ def packet(task_dir):
     tail.append("suggested next (verify): %s" % NEXT.get(state, "read status.md and log.md"))
     # fixed parts first; role rows, questions and log lines give way when the packet would pass the cap
     fixed = len(head) + len(tail) + 1
-    room = MAX_LINES - fixed - len(qlines) - len(logs)
+    room = MAX_LINES - fixed - len(qlines) - len(changes) - len(logs)
     if len(roles) > max(room, 3):
         roles = roles[:max(room, 3) - 1] + ["  … (%d more rows)" % (len(roles) - max(room, 3) + 1)]
-    out = head + ["roles:"] + roles + qlines + logs + tail
+    out = head + ["roles:"] + roles + qlines + changes + logs + tail
     return out[:MAX_LINES]
 
 

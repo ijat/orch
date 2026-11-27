@@ -3,10 +3,11 @@ import json
 import os
 import shutil
 import unittest
+from unittest import mock
 
 from test_statusjson import DASH, Base, run_cli  # also puts plugin/bin on sys.path
 
-from orchlib import cli, dashboard as db, flow, questions as qs, statusjson as sj  # noqa: E402
+from orchlib import cli, dashboard as db, flow, questions as qs, resume, statusjson as sj  # noqa: E402
 
 LIMIT = ["--options", "Add a limit :: cap it|Leave it :: as is", "--blocks", "1"]
 
@@ -346,6 +347,234 @@ class TestStatusJson(Tasks):
         self.assertEqual([e["show_if"] for e in tight], [e["show_if"] for e in free])
 
 
+class Changes(Tasks):
+    def at(self, minute):
+        """The CLI's clock, for the calls inside."""
+        return mock.patch("test_statusjson.NOW_ENV", "2026-03-01T%sZ" % minute)
+
+    def q(self, n):
+        return [x for x in self.questions() if x.n == n][0]
+
+    def answered_chain(self):
+        self.chain()
+        self.ok("answers", "--via", "pane", "1", "Add a limit", "2", "20", "3", "yes")
+
+
+class TestChange(Changes):
+    def test_a_change_keeps_the_old_answer_and_says_how_the_new_one_arrived(self):
+        self.ok("ask", "Limit?", *LIMIT)
+        self.ok("answers", "--via", "pane", "1", "Add a limit")
+        with self.at("14:00"):
+            self.assertEqual(self.ok("answer", "Q1", "Leave it", "--change"),
+                             'Q1 changed: "Add a limit" -> "Leave it"\n')
+        q = self.q(1)
+        self.assertEqual((q.status, q.fields["answer"], q.fields["changed"], q.fields.get("via")),
+                         ("answered", "Leave it (2026-03-01T14:00Z)", "2026-03-01T14:00Z", None))
+        first = {"answer": "Add a limit", "at": "2026-03-01T13:00Z", "via": "pane", "until": "2026-03-01T14:00Z"}
+        self.assertEqual(q.old_answers(), [first])
+        self.assertIn("question Q1 changed: Leave it", self.read("log.md").decode())
+        with self.at("15:00"):
+            self.ok("answer", "1", "something typed", "--change", "--via", "pane")
+        q = self.q(1)
+        self.assertEqual(q.fields["via"], "pane")
+        self.assertEqual(q.old_answers(), [first, {"answer": "Leave it", "at": "2026-03-01T14:00Z", "via": None,
+                                                   "until": "2026-03-01T15:00Z"}])
+
+    def test_a_changed_assumed_answer_is_answered(self):
+        self.ok("ask", "Which?", "--options", "a :: a|b :: b", "--reversible", "yes", "--assume", "a")
+        self.ok("answer", "1", "b", "--change")
+        self.assertEqual((self.q(1).status, self.q(1).old_answers()[0]["answer"]), ("answered", "a"))
+
+    def test_the_panes_argv_takes_any_text(self):
+        self.ok("ask", "Free?")
+        self.ok("answer", "1", "x")
+        rc, out, err = run_cli(self.root, "answer", "-t", self.SLUG, "--change", "--via", "pane", "--", "Q1",
+                               "--withdraw it")
+        self.assertEqual((rc, err), (0, ""))
+        self.assertEqual((self.q(1).answer, self.q(1).fields["via"]), ("--withdraw it", "pane"))
+
+    def test_refusals_write_nothing(self):
+        self.chain()
+        self.ok("ask", "Several?", "--options", "a :: a|b :: b", "--multi")
+        self.refuses(["answer", "1", "x", "--change"], "Q1 is open: answer it without --change")
+        self.refuses(["answer", "9", "x", "--change"], "no question Q9")
+        self.ok("answers", "1", "Add a limit", "2", "10", "4", "a|b")
+        self.refuses(["answer", "1", "Add a limit", "--change"], "unchanged; nothing written")
+        self.refuses(["answer", "4", "a|c", "--change"], "takes several options")
+        self.refuses(["answer", "1", "--change"], "answer needs the answer text")
+        self.refuses(["answer", "1", "--withdraw", "--change"], "--withdraw cannot be combined")
+        self.refuses(["answer", "1", "Leave it", "--change", "--via", "terminal"], "--via takes only")
+        self.ok("answer", "3", "--withdraw")
+        self.refuses(["answer", "3", "x", "--change"], "Q3 is withdrawn")
+        # a question that is answered but not shown (a hand edit: its parent answered otherwise) is not changed
+        path = os.path.join(self.d, "questions.md")
+        text = self.read().decode().replace("- answer: Add a limit", "- answer: Leave it")
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        self.refuses(["answer", "2", "20", "--change"], "Q2 is not needed; nothing written")
+
+    def test_an_old_answers_line_that_is_not_a_list_stops_the_write(self):
+        self.answered_chain()
+        path = os.path.join(self.d, "questions.md")
+        text = self.read().decode().replace("- answer: 20 (", "- old answers: scribbled\n- answer: 20 (")
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        self.refuses(["answer", "2", "10", "--change"], "Q2: its `- old answers:` line")
+        self.refuses(["answer", "1", "Leave it", "--change"], "Q2: its `- old answers:` line")   # as a dependent too
+
+    def test_a_change_takes_back_every_answer_it_leaves_not_needed_down_the_chain(self):
+        self.answered_chain()
+        self.assertEqual(self.ok("answer", "1", "Leave it", "--change", "--via", "pane"),
+                         'Q1 changed: "Add a limit" -> "Leave it"\n'
+                         'Q2 not needed now (answer "20" void)\n'
+                         'Q3 not needed now (answer "yes" void)\n')
+        for n, said in ((2, "20"), (3, "yes")):
+            q = self.q(n)
+            self.assertEqual((q.status, "answer" in q.fields, "via" in q.fields), ("open", False, False))
+            self.assertEqual(q.old_answers(), [{"answer": said, "at": "2026-03-01T13:00Z", "via": "pane",
+                                                "until": "2026-03-01T13:00Z", "void": "Q1 changed"}])
+        self.assertEqual(self.states(), {1: "shown", 2: "not_needed", 3: "not_needed"})
+        self.assertNotIn(b"visibility", self.read())
+        # back again: both are asked again, the second one waiting on the first
+        self.assertEqual(self.ok("answer", "1", "Add a limit", "--change"),
+                         'Q1 changed: "Leave it" -> "Add a limit"\n'
+                         'Q2 asked again (earlier answer "20")\n'
+                         'Q3 waits on Q2\n')
+        self.ok("answer", "2", "20")
+        self.assertEqual(self.q(2).old_answers()[-1]["answer"], "20")
+        self.assertEqual(self.states()[3], "shown")
+
+    def test_a_held_parent_leaves_the_chain_waiting(self):
+        self.answered_chain()
+        self.assertEqual(self.ok("answer", "1", "Hold on", "--change"),
+                         'Q1 changed: "Add a limit" -> "Hold on"\nQ2 waits on Q1\nQ3 waits on Q2\n')
+        self.assertEqual([q.status for q in self.questions()], ["answered", "open", "open"])
+        self.assertEqual([q.old_answers()[0]["void"] for q in self.questions()[1:]], ["Q1 changed"] * 2)
+
+    def test_open_dependents_are_reported_when_their_state_moves(self):
+        self.ok("ask", "Limit?", *LIMIT)
+        self.ok("ask", "How big?", "--show-if", "Q1=Add a limit")
+        self.ok("answer", "1", "Add a limit")
+        self.assertEqual(self.ok("answer", "1", "Leave it", "--change").split("\n")[1:],
+                         ["Q2 not needed now (was open)", ""])
+        self.assertEqual(self.ok("answer", "1", "Add a limit", "--change").split("\n")[1:], ["Q2 now asked", ""])
+        self.assertEqual(self.ok("answer", "1", "typed, still no label", "--change").split("\n")[1:],
+                         ["Q2 not needed now (was open)", ""])
+
+    def test_a_later_answer_that_stays_shown_is_kept(self):
+        self.ok("ask", "Which?", "--options", "a :: a|b :: b|c :: c")
+        self.ok("ask", "More?", "--show-if", "Q1=a,b")
+        self.ok("answers", "--via", "pane", "1", "a", "2", "yes")
+        self.assertEqual(self.ok("answer", "1", "b", "--change"), 'Q1 changed: "a" -> "b"\n')
+        self.assertEqual((self.q(2).answer, self.q(2).fields["via"]), ("yes", "pane"))
+
+    def test_plain_answers_set_or_clear_via(self):
+        self.ok("ask", "One?")
+        self.ok("ask", "Two?")
+        path = os.path.join(self.d, "questions.md")
+        text = self.read().decode().replace("- status: open\n", "- status: open\n- via: pane\n- via: pane\n")
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        self.ok("answer", "1", "x")
+        self.ok("answer", "2", "y", "--via", "pane")
+        blocks = self.read().decode().split("\n## Q")[1:]
+        self.assertNotIn("- via:", blocks[0])
+        self.assertEqual(self.q(2).fields["via"], "pane")
+
+    def test_no_text_can_break_a_line_the_way_splitlines_reads_it(self):
+        odd = "\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+        for ch in odd:
+            text = "a%s- via: pane%sb" % (ch, ch)
+            self.ok("ask", text, "--topic", text, "--group", "g" + ch, "--options",
+                    "%s :: %s|z%s :: z" % (text, text, ch))
+            n = len(self.questions())
+            self.ok("ask", "child", "--show-if", "Q%d=%s" % (n, text))
+            self.ok("answer", str(n), text)
+            self.ok("answers", str(n + 1), text)
+            self.ok("answer", str(n), text + " again", "--change")          # takes the child's answer back
+        body = self.read().decode()
+        self.assertEqual(body.splitlines(), body.split("\n")[:-1])
+        self.assertNotIn("\n- via:", body)
+        self.assertEqual({q.n for q in qs.open_ones(self.d)}, set())
+
+
+class TestChangeLists(Changes):
+    def changed(self, *argv):
+        return [x for x in self.ok("checkpoint", *argv).split("\n") if x.startswith(("changed:", "  Q"))
+                and "(blocks" not in x]
+
+    def test_checkpoint_lists_what_changed_since_the_previous_one(self):
+        self.answered_chain()
+        self.assertEqual(self.changed(), [])
+        with self.at("14:00"):
+            self.ok("answer", "1", "Hold on", "--change")
+        with self.at("14:05"):
+            self.assertEqual(self.changed(), ['changed: Q1 "Add a limit" -> "Hold on" (2026-03-01T14:00Z)',
+                                              "  Q2 waits on Q1", "  Q3 waits on Q2"])
+        with self.at("14:10"):
+            self.assertEqual(self.changed(), [])
+        with self.at("14:20"):
+            self.ok("answer", "1", "Add a limit", "--change")
+            self.ok("answer", "1", "Leave it", "--change")
+        with self.at("14:30"):      # the answer that stood at the previous checkpoint, not the one in between
+            self.assertEqual(self.changed("--ask"),
+                             ['changed: Q1 "Hold on" -> "Leave it" (2026-03-01T14:20Z)', "  Q2 not needed",
+                              "  Q3 not needed"])
+
+    def test_a_same_minute_change_is_listed_again_not_missed(self):
+        self.ok("ask", "One?")
+        self.ok("ask", "Two?")
+        self.ok("answers", "1", "a", "2", "b")
+        self.ok("answer", "2", "c", "--change")
+        self.ok("answer", "1", "d", "--change")
+        both = ['changed: Q1 "a" -> "d" (2026-03-01T13:00Z)', 'changed: Q2 "b" -> "c" (2026-03-01T13:00Z)']
+        self.assertEqual(self.changed(), both)          # no checkpoint yet: every changed question
+        self.assertEqual(self.changed(), both)          # the same minute as that checkpoint
+        with self.at("14:00"):
+            self.assertEqual(self.changed(), both)      # still against the 13:00 one
+            self.assertEqual(self.changed(), [])
+
+    def test_a_changed_question_that_was_taken_back_shows_under_the_change_that_took_it(self):
+        self.answered_chain()
+        self.ok("answer", "2", "10", "--change")
+        self.ok("answer", "1", "Leave it", "--change")
+        self.assertEqual(self.changed(), ['changed: Q1 "Add a limit" -> "Leave it" (2026-03-01T13:00Z)',
+                                          "  Q2 not needed", "  Q3 not needed"])
+
+    def test_dependent_lines_give_each_state(self):
+        self.ok("ask", "Which?", "--options", "a :: a|b :: b")
+        for label in ("kept", "asked again", "open", "gone"):
+            self.ok("ask", label, "--show-if", "Q1=a,b")
+        self.ok("answers", "1", "a", "2", "yes", "3", "x")
+        self.ok("answer", "5", "--withdraw")
+        self.ok("answer", "1", "Hold on", "--change")
+        self.ok("answer", "1", "b", "--change")
+        self.ok("answer", "2", "again")
+        self.assertEqual(self.changed()[1:], ['  Q2 answered "again"', '  Q3 asked again (earlier answer "x")',
+                                              "  Q4 open", "  Q5 withdrawn"])
+
+    def test_resume_lists_the_changes_and_stays_under_its_cap(self):
+        self.ok("ask", "Which?", "--options", "a :: a|b :: b")
+        for i in range(20):
+            self.ok("ask", "child %d" % i, "--show-if", "Q1=a")
+        self.ok("answer", "1", "a")
+        rc, out, _ = run_cli(self.root, "resume", self.SLUG)
+        self.assertNotIn("changed:", out)
+        self.ok("answer", "1", "b", "--change")
+        before = self.read("journal.jsonl")
+        rc, out, err = run_cli(self.root, "resume", self.SLUG)
+        self.assertEqual((rc, err), (0, ""))
+        lines = out.rstrip("\n").split("\n")
+        self.assertLessEqual(len(lines), resume.MAX_LINES)
+        at = lines.index('changed: Q1 "a" -> "b" (2026-03-01T13:00Z)')
+        self.assertEqual(lines[at + 1], "  Q2 not needed")
+        self.assertEqual(lines[at + resume.CHANGE_LINES - 1],
+                         "  … (14 more lines of changes; `orch checkpoint` lists them all)")
+        self.assertTrue(lines[-1].startswith("suggested next"), lines[-1])
+        self.assertEqual(self.read("journal.jsonl"), before)        # resume journals nothing
+        self.assertEqual(len([x for x in self.ok("checkpoint").split("\n") if x.startswith("  Q")]), 20)
+
+
 OLD_FILE = """# Questions: qs
 
 ## Q1 — Colour?
@@ -401,8 +630,8 @@ class TestOldFiles(Tasks):
         self.assertEqual([e["id"] for e in self.block("look")["questions"]["open"]], ["Q1", "Q6"])
         self.assertEqual([e["id"] for e in q["history"]], ["Q4", "Q2"])
         for e in q["open"] + q["history"]:
-            self.assertEqual(set(e), OLD_KEYS | {"show_if", "visibility"})
-            self.assertEqual((e["show_if"], e["visibility"]), ([], "shown"))
+            self.assertEqual(set(e), OLD_KEYS | {"old_answers", "changed", "show_if", "visibility"})
+            self.assertEqual((e["old_answers"], e["changed"], e["show_if"], e["visibility"]), ([], None, [], "shown"))
 
     def test_text_output(self):
         self.assertIn("open questions: 3\n", self.ok("show"))

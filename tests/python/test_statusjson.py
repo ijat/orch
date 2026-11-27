@@ -561,6 +561,71 @@ class TestQuestionsBlock(Base):
                          [("Q5", "assumed", "b", "2026-03-01T13:00Z"), ("Q2", "answered", "Inter", "2026-03-01T13:00Z")])
         self.assertEqual(q["history"][0]["options"][1]["label"], "b")
 
+    def test_old_answers_and_changed_on_the_entries(self):
+        self.seed()
+        self.cli("answer", "2", "Lora", "--change")
+        q, _ = self.block("look")
+        (e, other) = sorted(q["history"], key=lambda e: e["n"])
+        self.assertEqual((e["id"], e["answer"], e["changed"]), ("Q2", "Lora", "2026-03-01T13:00Z"))
+        self.assertEqual(e["old_answers"], [{"answer": "Inter", "at": "2026-03-01T13:00Z", "until": "2026-03-01T13:00Z",
+                                             "via": None, "void": None}])
+        self.assertEqual((other["old_answers"], other["changed"], q["open"][0]["old_answers"]), ([], None, []))
+        self.assertNotIn("extra", q)
+
+    def test_an_answer_taken_back_stays_on_the_open_entry(self):
+        self.cli("ask", "Limit?", "--options", "yes :: y|no :: n")
+        self.cli("ask", "Size?", "--show-if", "Q1=yes")
+        self.cli("answers", "--via", "pane", "1", "yes", "2", "20")
+        self.cli("answer", "1", "no", "--change")
+        q, _ = self.block("(ungrouped)")
+        (e,) = q["open"]
+        self.assertEqual((e["id"], e["visibility"], e["answer"], e["changed"]), ("Q2", "not_needed", None, None))
+        self.assertEqual([(o["answer"], o["via"], o["void"]) for o in e["old_answers"]],
+                         [("20", "pane", "Q1 changed")])
+
+    def extra(self, ids, rc=0):
+        got, out, err = run_cli(self.root, "status", "--json", "--question-ids", ids)
+        self.assertEqual(got, rc, (ids, err))
+        if rc:
+            self.assertEqual(out, "")
+            return err
+        return json.loads(out)["tasks"][0]["questions"], len(out.encode())
+
+    def test_question_ids_come_in_full_whatever_their_status(self):
+        self.seed()
+        q, _ = self.extra("Q6,2, q1 ,Q99,Q2")
+        self.assertEqual([(e["id"], e["status"], e["detail"]) for e in q["extra"]],
+                         [("Q6", "withdrawn", "full"), ("Q2", "answered", "full"), ("Q1", "open", "full")])
+        self.assertEqual(q["extra"][2]["options"][0]["label"], "red")
+        self.assertEqual(self.extra("Q99")[0]["extra"], [])
+
+    def test_question_ids_without_a_questions_file(self):
+        self.assertEqual(self.extra("Q1")[0]["extra"], [])
+
+    def test_a_bad_question_ids_list_is_refused(self):
+        self.seed()
+        for raw in ("", "Q1,", "Q1,,Q2", "Q1 Q2", "abc"):
+            self.assertIn("bad question id", self.extra(raw, 1), raw)
+        self.assertIn("at most 20", self.extra(",".join("Q%d" % n for n in range(1, 22)), 1))
+        self.assertEqual(self.extra(",".join("Q%d" % n for n in range(1, 21)))[0]["history_total"], 2)
+
+    def test_extra_counts_inside_the_byte_budget(self):
+        opts = "|".join("%d :: %s" % (i, "explains " * 220) for i in range(8))
+        for i in range(20):
+            self.cli("ask", "q%d %s" % (i, "word " * 300), "--options", opts, "--group", "open")
+        text = ("word " * 80).strip()
+        for i in range(200):
+            self.cli("ask", "%d %s" % (i, text), "--topic", "t" * 70, "--group", "done")
+        self.cli("answers", *sum([["%d" % n, "answer " + "x" * 280] for n in range(21, 221)], []))
+        plain, _ = self.block()
+        q, size = self.extra(",".join("Q%d" % n for n in range(1, 21)))
+        self.assertLess(size, 256 * 1024)
+        self.assertLess(sum(map(sj.printed_size, q["extra"])), 2 * sj.FULL_BUDGET)
+        self.assertTrue(all(e["detail"] == "full" and len(e["options"]) == 8 for e in q["extra"]))
+        self.assertLess(sum(map(sj.printed_size, q["history"])), sum(map(sj.printed_size, plain["history"])))
+        left = sj.QUESTIONS_BUDGET - sj.printed_size(dict(q, history=[]))          # `extra` is part of what is spent
+        self.assertLessEqual(sum(map(sj.printed_size, q["history"])), left)
+
     def test_history_keeps_the_newest_200(self):
         for i in range(210):
             self.cli("ask", "q%d" % i)
