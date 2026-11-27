@@ -731,8 +731,17 @@ const partsOf = (q: StatusQuestion, answer: string) => (isMulti(q) ? answer.spli
 
 const holds = (parent: StatusQuestion, answer: string, any: readonly string[]) => partsOf(parent, answer).some(p => any.includes(p))
 
-// What an open parent's answer counts as: the confirmed one; for the question in view, what Next would record (the
-// preselection too); else a pick or typed text. Null: not decided yet.
+// Whether the person chose the answer themselves (a clicked option or typed text), not just saw it preselected.
+export const userPicked = (q: StatusQuestion, d: Draft | undefined): boolean =>
+  Boolean(!isMulti(q) && d?.custom?.trim()) || Boolean(d?.pick && isOption(q, d.pick))
+
+// Whether no other listed open question is left to ask after `id`: only then does a Send take the one in view as it
+// stands, its preselection included.
+export const isLastToAsk = (openIds: readonly string[], drafts: Record<string, Draft> | undefined, id: string) =>
+  nextInQueue(openIds, drafts, id) === null
+
+// What an open parent's answer counts as: the confirmed one; with the question in view (or a follow-up of it), what
+// Next would record, the preselection too; else a pick or typed text. Null: not decided yet.
 function countedAnswer(p: StatusQuestion, d: Draft | undefined, inView: boolean): string | null {
   if (d?.confirmed) return d.answer
   if (inView) return answerOf(p, d)
@@ -747,6 +756,14 @@ export function paneStates(list: readonly StatusQuestion[], drafts: Record<strin
   const open = new Map(list.filter(q => q.status === 'open').map(q => [q.id, q]))
   const done = new Map(sent.map(q => [q.id, q]))
   const states = new Map<string, Visibility>()
+  // The question in view and the ones it follows: their preselections count, so a follow-up opened from the list stays.
+  const inView = new Set<string>()
+  const view = (id: string) => {
+    if (inView.has(id)) return
+    inView.add(id)
+    for (const c of open.get(id)?.show_if ?? []) view(c.id)
+  }
+  if (currentId !== null) view(currentId)
   const stateOf = (q: StatusQuestion): Visibility => {
     const server = visibilityOf(q)
     if (server !== 'hidden') return server
@@ -759,7 +776,7 @@ export function paneStates(list: readonly StatusQuestion[], drafts: Record<strin
         refined = true
         verdict = states.get(p.id) ?? 'hidden'
         if (verdict === 'shown') {
-          const a = countedAnswer(p, drafts?.[p.id], p.id === currentId)
+          const a = countedAnswer(p, drafts?.[p.id], inView.has(p.id))
           verdict = a === null || isHold(a) ? 'hidden' : holds(p, a, c.any) ? 'shown' : 'not_needed'
         }
       } else if (isHold(done.get(c.id)?.answer ?? '')) verdict = 'hidden'
@@ -813,15 +830,6 @@ export function sendPairs(known: readonly StatusQuestion[], drafts: Record<strin
   return Object.entries(taken).flatMap(([id, d]): [string, string][] => ((states.get(id) ?? 'shown') === 'shown' && d.answer ? [[id, d.answer]] : []))
 }
 
-// Whether `target` can be sent only once `left`'s answer counts: not shown by the confirmed answers, shown with it.
-export function unlocks(left: StatusQuestion, target: StatusQuestion, known: readonly StatusQuestion[],
-  drafts: Record<string, Draft> | undefined, sent: readonly StatusQuestion[] = []): boolean {
-  const answer = answerOf(left, drafts?.[left.id])
-  const confirmed: Record<string, Draft> = Object.fromEntries(confirmedOf(drafts))
-  const shownWith = (more: Record<string, Draft>) => paneStates(known, { ...confirmed, ...more }, null, sent).get(target.id) === 'shown'
-  return answer !== null && !shownWith({}) && shownWith({ [left.id]: { ...NO_DRAFT, confirmed: true, answer } })
-}
-
 // The first open parent of `q` whose answer is not confirmed: what a follow-up waits for before it can be sent.
 export const unconfirmedParent = (q: StatusQuestion, known: readonly StatusQuestion[], drafts: Record<string, Draft> | undefined) =>
   (q.show_if ?? []).flatMap(c => known.filter(p => p.id === c.id && p.status === 'open' && !drafts?.[p.id]?.confirmed))[0]
@@ -844,7 +852,7 @@ export function asksBecause(q: StatusQuestion, open: readonly StatusQuestion[], 
   const entries = new Map([...history, ...open].map(x => [x.id, x]))
   const parts = (q.show_if ?? []).flatMap(c => {
     const p = entries.get(c.id)
-    const answer = !p ? null : p.status === 'open' ? countedAnswer(p, drafts?.[p.id], p.id === currentId) : p.answer
+    const answer = !p ? null : p.status === 'open' ? countedAnswer(p, drafts?.[p.id], p.id === currentId || q.id === currentId) : p.answer
     const label = (p && answer ? partsOf(p, answer).find(x => c.any.includes(x)) : undefined) ?? (c.any.length === 1 ? c.any[0] : undefined)
     return label ? [`"${label}" in Question ${c.id.slice(1)}`] : []
   })

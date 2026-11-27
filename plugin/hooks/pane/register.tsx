@@ -11,7 +11,7 @@ import {
   historyRows, isChosen, isCritical, isMulti, togglePick, metaText, needsHoldRow, nextInQueue, openListOf, optionNote, pageCount, pickCurrent, pickedLabel,
   recommendedOf, skipFor, staleQuestion, UNGROUPED, HOLD_LABEL, HOLD_NOTE,
   CHANGE_WAKE_TEXT, MULTI_SEP, answerText, asksBecause, changeAnswerOf, changeArgv, changeEffects, differs, isSent, kindOf, listWindow, navList, sendPairs,
-  sentEntry, staleChange, unconfirmedParent, unlocks, visibilityOf,
+  sentEntry, staleChange, unconfirmedParent, isLastToAsk, userPicked, visibilityOf,
   COMPACT_SEND_NOTE, COMPACT_TOOL, COMPACT_TOOL_FULL, COMPACT_WAKE_TEXT, busyReason,
 } from './lib'
 import type { ItemState, MdLine, MemoryState } from './lib'
@@ -1044,13 +1044,15 @@ async function viewQuestion($: EngineInterface, t: StatusTask, q: StatusQuestion
   await ensureFull($, t.id)
 }
 
-// Previous and Next move one row; leaving an open question that has an answer confirms it.
+// Previous and Next move one row. Next confirms the answer it leaves (a preselected one too); Previous confirms only an
+// answer the person picked or typed.
 async function moveBy($: EngineInterface, t: StatusTask, step: 1 | -1) {
   const v = await viewNow($, t)
   const at = v.nav.findIndex(x => x.id === v.current?.id)
   const target = v.nav[at + step]
   if (at < 0 || !target) return
-  if (v.current && !isSent(v.current)) await confirmQuestion($, t, v.current)
+  const left = v.current
+  if (left && !isSent(left) && (step === 1 || userPicked(left, v.mine[left.id]))) await confirmQuestion($, t, left)
   await viewQuestion($, t, target)
 }
 
@@ -1062,13 +1064,8 @@ async function skipQuestion($: EngineInterface, t: StatusTask, q: StatusQuestion
   await ensureFull($, t.id)
 }
 
-// A row of the list: it comes into view as it is (a confirmed one stays confirmed until a new pick).
+// A row of the list: it comes into view as it is. It confirms nothing; a confirmed one stays confirmed until a new pick.
 async function openQuestion($: EngineInterface, t: StatusTask, q: StatusQuestion) {
-  const v = await viewNow($, t)
-  const left = v.current
-  // Opening a follow-up of the answer in view confirms that answer, as Next does: it cannot be sent without it (and one
-  // shown only by a preselection would vanish).
-  if (left && left.id !== q.id && !isSent(left) && !isSent(q) && unlocks(left, q, v.known, v.mine, v.sent)) await confirmQuestion($, t, left)
   if (!isSent(q)) await writeDrafts($, all => (draftOf(all, t.id, q.id) ? withDraft(all, t.id, q.id, { skipped: false }) : all))
   await viewQuestion($, t, q)
 }
@@ -1126,13 +1123,15 @@ async function afterWrite($: EngineInterface, t: StatusTask, text: string, saved
   $.ui.toast(`${done}${woke ? '' : ', agent woken'}`)
 }
 
-// Send: the question in view is confirmed, then every confirmed answer of a question the confirmed ones show goes in
-// one `orch answers`; on success, one wake. A failure keeps the drafts.
-async function sendTask($: EngineInterface, t: StatusTask) {
+// Send: every confirmed answer of a question the confirmed ones show goes in one `orch answers`; on success, one wake.
+// A failure keeps the drafts. `last`: the question the button counted as the last one to ask; it is confirmed first,
+// while it still is that.
+async function sendTask($: EngineInterface, t: StatusTask, last: string | null) {
   if ((await readQ($)).sending[t.id]) return
   await setQ($, t.id, { sending: true, error: null })
-  const open = (await viewNow($, t)).current
-  if (open && !isSent(open)) await confirmQuestion($, t, open)
+  const now = await viewNow($, t)
+  const open = now.current
+  if (open && open.id === last && !isSent(open) && isLastToAsk(now.openIds, now.mine, open.id)) await confirmQuestion($, t, open)
   // A draft of a group not loaded this session (after a restart) is checked against that group's list first.
   const q = await readQ($)
   const groups = confirmedOf((await draftsOf($))[t.id]).flatMap(([, d]) => (d.group !== null && d.group !== t.questions?.open_group
@@ -1644,8 +1643,8 @@ export const registerPane: Register = on => {
     }
 
     // The Needs you section of a task's card: Previous and Next over the group's list, the question in view (to answer,
-    // or, once sent, to change), Send, and the list. An open answer counts once confirmed (leaving it with Previous or
-    // Next, Accept, or Send for the one in view); before that it is a draft.
+    // or, once sent, to change), Send, and the list. An open answer counts once confirmed (Next, Previous after a pick,
+    // Accept, or Send for the last one to ask); before that it is a draft.
     const needsYou = (t: StatusTask): RenderChildren[] => {
       const qq = t.questions
       if (!qq) return []
@@ -1656,7 +1655,9 @@ export const registerPane: Register = on => {
       const foldKey = `needs:${t.id}`
       const folded = isExpanded(foldKey)
       const asking = cur && !isSent(cur) ? cur : null
-      const pairs = sendPairs(v.known, v.mine, asking, v.sent)
+      // The question in view counts unconfirmed only when no other is left to ask.
+      const last = asking && isLastToAsk(v.openIds, v.mine, asking.id) ? asking : null
+      const pairs = sendPairs(v.known, v.mine, last, v.sent)
       const ready = new Set(pairs.map(p => p[0]))
       // The CLI counts what its answers show; a follow-up the drafts reveal counts too.
       const shownOpen = qq.counts.open + v.nav.filter(x => !isSent(x) && visibilityOf(x) === 'hidden').length
@@ -1741,18 +1742,24 @@ export const registerPane: Register = on => {
 
       // The row of buttons under an open question; with nothing in view, only Send.
       const sendRow = (q: StatusQuestion | null) => {
-        // What a skip would move to; with nothing, there is no Skip (as for a last question).
+        // What a skip would move to; with nothing, there is no Skip.
         const others = q ? nextInQueue(v.askable(), v.mine, q.id) : null
         if (!q && pairs.length === 0) return null
-        // An answered follow-up that no Send would take yet: its parent's answer is still to be confirmed.
-        const waits = q && !ready.has(q.id) && answerOf(q, v.mine[q.id]) !== null ? unconfirmedParent(q, v.known, v.mine) : undefined
+        // An answered question in view that no Send would take yet: a parent to confirm, or the question itself.
+        const answered = q !== null && !ready.has(q.id) && answerOf(q, v.mine[q.id]) !== null
+        const waits = answered ? unconfirmedParent(q, v.known, v.mine) : undefined
+        const atEnd = q !== null && v.nav.at(-1)?.id === q.id
+        const how = !atEnd ? 'Next › confirms this answer'
+          : q && userPicked(q, v.mine[q.id]) ? '‹ Previous confirms this answer' : 'Click an option, then ‹ Previous, to confirm it'
+        // A hint has a line of its own: beside a button it would wrap.
         return (
           <Box flexDirection="column" marginTop={1} paddingLeft={2}>
             {waits ? <Text color="warning">{`Confirm Question ${waits.n} first (Next on it)`}</Text> : null}
+            {pairs.length === 0 && answered && !waits ? <Text dimColor>{how}</Text> : null}
             <Box flexDirection="row" columnGap={6}>
               {pairs.length > 0
-                ? <Button key={`send:${t.id}`} variant="primary" onPress={() => sendTask($, t)}>{`Send ${plural(pairs.length, 'answer')}`}</Button>
-                : waits ? null : <Text color="warning">Choose an option first</Text>}
+                ? <Button key={`send:${t.id}`} variant="primary" onPress={() => sendTask($, t, last?.id ?? null)}>{`Send ${plural(pairs.length, 'answer')}`}</Button>
+                : answered || waits ? null : <Text color="warning">Choose an option first</Text>}
               {q && others !== null ? <Button key={`skip:${t.id}`} onPress={() => skipQuestion($, t, q)}>Skip for now</Button> : null}
               {pairs.length > 0 && others === null ? <Text dimColor>{afterSend(t)}</Text> : null}
             </Box>
