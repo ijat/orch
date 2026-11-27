@@ -520,7 +520,7 @@ class TestServer(Base):
             while True:
                 try:
                     c = s.recv(65536)
-                except ConnectionResetError:
+                except (ConnectionResetError, ConnectionAbortedError):   # Windows: a server close can be WinError 10053
                     break
                 if not c:
                     break
