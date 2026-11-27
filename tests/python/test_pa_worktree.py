@@ -7,7 +7,7 @@ from unittest import mock
 import pa_testbase
 from pa_testbase import PABase
 
-from orchlib import pa_worktree
+from orchlib import merge, pa_worktree, paths
 from orchlib.paths import OrchError
 
 
@@ -180,13 +180,55 @@ class TestForget(WorktreeBase):
                 self.assertNotIn(a, ("-D", "--force", "-f", "prune", "reset", "checkout", "clean"))
 
 
+class TestLeftovers(WorktreeBase):
+    """What Git for Windows leaves of a removed worktree (here: git answers "done" and removes nothing)."""
+
+    def setUp(self):
+        WorktreeBase.setUp(self)
+        self.target = os.path.join(self.tmp, "target")
+        os.makedirs(self.target)
+        self.write(os.path.join(self.target, "keep.md"), "keep\n")
+        os.makedirs(os.path.join(self.path, "docs"))
+        paths.link_dir(self.target, os.path.join(self.path, ".agent"))
+        paths.link_dir(self.target, os.path.join(self.path, "docs", "notes"))
+        self.made = {"path": self.path, "branch": "pa/x", "base": "main"}
+
+    def removed(self):
+        with mock.patch.object(pa_worktree, "_git", return_value=merge.Res(0, "", "")), \
+                mock.patch.object(pa_worktree, "warn_stderr") as warn:
+            self.assertIsNone(pa_worktree.remove(self.rec(self.made)))
+        self.assertEqual(os.listdir(self.target), ["keep.md"])    # a link is removed, never followed
+        return warn
+
+    def test_links_and_the_folders_left_empty_go(self):
+        self.removed().assert_not_called()
+        self.assertFalse(os.path.lexists(self.path))
+
+    def test_a_file_stays_with_its_folders_and_is_said(self):
+        self.write(os.path.join(self.path, "docs", "mine.txt"), "mine\n")
+        warn = self.removed()
+        self.assertEqual(os.listdir(self.path), ["docs"])
+        self.assertEqual(os.listdir(os.path.join(self.path, "docs")), ["mine.txt"])
+        warn.assert_called_once()
+
+    def test_a_folder_that_is_itself_a_link_is_not_entered(self):
+        other = os.path.join(self.tmp, "other")
+        os.makedirs(os.path.join(other, "empty"))
+        pa_worktree._sweep_links(self.path)
+        paths.link_dir(other, self.path)
+        pa_worktree._sweep_links(self.path)
+        self.assertTrue(os.path.isdir(os.path.join(other, "empty")))
+        self.assertTrue(paths.is_link(self.path))
+
+
 class TestDocsLinkEndToEnd(WorktreeBase):
     def test_create_links_claude_md_and_forget_still_removes(self):
         store = os.path.join(self.tmp, "store")
         entry = os.path.join(store, os.path.basename(self.repo))
-        os.makedirs(entry)
+        os.makedirs(os.path.join(entry, "docs", "notes"))    # a directory entry: a junction on Windows
+        self.write(os.path.join(entry, "docs", "notes", "n.md"), "note\n")
         self.write(os.path.join(entry, "CLAUDE.md"), "rules\n")
-        self.write(os.path.join(entry, ".links"), "CLAUDE.md\n")
+        self.write(os.path.join(entry, ".links"), "CLAUDE.md\ndocs/notes\n")
         os.environ["AGENTDOCS_STORE"] = store
         self.ok("setting", "set", "agent_docs", "on")
         made = pa_worktree.create(self.repo, "x")
@@ -194,12 +236,14 @@ class TestDocsLinkEndToEnd(WorktreeBase):
         self.assertTrue(os.path.islink(link))
         self.assertEqual(os.path.realpath(link), os.path.realpath(os.path.join(entry, "CLAUDE.md")))
         self.assertEqual(self.git(made["path"], "status", "--porcelain"), "")
+        self.assertTrue(os.path.isfile(os.path.join(made["path"], "docs", "notes", "n.md")))
         rec = self.rec(made)
         self.assertIsNone(pa_worktree.check_forget(rec))
         self.assertIsNone(pa_worktree.remove(rec))
         self.assertFalse(os.path.lexists(made["path"]))
         self.assertEqual(self.git(self.repo, "branch", "--list", "pa/x"), "")
         self.assertTrue(os.path.isfile(os.path.join(entry, "CLAUDE.md")))
+        self.assertTrue(os.path.isfile(os.path.join(entry, "docs", "notes", "n.md")))
 
 
 if __name__ == "__main__":

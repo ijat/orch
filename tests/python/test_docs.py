@@ -242,7 +242,10 @@ class TestNames(Base):
         self.assertIn("  ok      docs/STATE.md", self.ok(wt, "status"))
         # the links do not block a plain (non-forcing) removal
         self.git(r, "worktree", "remove", wt)
-        self.assertFalse(os.path.lexists(wt))
+        if os.name == "nt":    # Git for Windows leaves a junction behind, and never follows it
+            self.assertEqual(os.listdir(wt), [".agent"])
+        else:
+            self.assertFalse(os.path.lexists(wt))
         self.assertTrue(os.path.isfile(os.path.join(entry, "CLAUDE.md")))
 
     def test_name_by_origin_from_a_clone_in_another_dir(self):
