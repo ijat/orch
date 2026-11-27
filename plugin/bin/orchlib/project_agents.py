@@ -726,10 +726,10 @@ def cmd_release(ns):
         pa_store.remove_file(pa_store.record_path(rec["id"]))
         name = rec.get("name")
         name = pa_store.clean_text(name) if isinstance(name, str) else rec["id"]
-        # from orch, under the released session's id: its permission class goes with it, so no class is bridged
-        sender = {"session_id": rec["session_id"], "agent_id": None, "name": "orch"}
+        # A notice, not a message: a message would carry the released session's class, and one the sender's class
+        # holds would hold every later message to the sender behind it. The notice is fixed text, so nothing is bridged.
         for receiver, seq in sorted(undelivered.items()):
-            pa_store.queue_message(receiver, sender, "message",
+            pa_store.append_notice(receiver, "held", rec["id"], name,
                                    "%s was released; your message %d was not delivered" % (name, seq))
     return 0
 

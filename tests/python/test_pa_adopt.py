@@ -106,9 +106,12 @@ class TestAdopt(AdoptEnv):
         self.assertIsNone(self.rec(got))
         self.assertFalse(os.path.lexists(store.record_path(got)))
         self.assertFalse(os.path.lexists(store.inbox_dir(THEIRS)))
-        told = self.messages(MAIN)    # one message per sender, naming the first undelivered seq
-        self.assertEqual([(m["kind"], m["text"], m["from"]["name"]) for m in told],
-                         [("message", "proj: general was released; your message 1 was not delivered", "orch")])
+        # one notice per sender, naming the first undelivered seq; a notice, so no permission class can hold it (F4)
+        self.assertEqual(self.messages(MAIN), [])
+        told = [(n["kind"], n["text"]) for n in store.read_notices(MAIN)]
+        self.assertEqual(told, [("held", "proj: general was released; your message 1 was not delivered")])
+        out, _ = self.ok("project-agents", "poll", "--session", MAIN, "--json")
+        self.assertEqual([n["text"] for n in json.loads(out)["notices"]], [told[0][1]])
         self.assertEqual(self.calls("ctl", "tab", "close"), [])
         self.assertEqual(len(self.tabs()), 2)
 
@@ -335,7 +338,7 @@ class TestRelease(AdoptEnv):
         self.ok("project-agents", "release", got, "--all")
         self.assertIsNone(self.rec(got))
         self.assertEqual(self.calls("ctl"), [])
-        self.assertEqual(len(self.messages(MAIN)), 1)
+        self.assertEqual([n["kind"] for n in store.read_notices(MAIN)], ["held"])    # the adopted message's sender
 
 
 if __name__ == "__main__":
