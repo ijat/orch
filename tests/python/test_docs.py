@@ -96,7 +96,7 @@ class TestRoundTrip(Base):
         r = self.repo("proj", "git@github.com:Own/Proj.git")
         self.ok(r, "init")
         entry = os.path.join(self.store, "proj")
-        self.assertEqual(os.readlink(os.path.join(r, ".agent")), entry)
+        self.assertEqual(shexec.readlink(os.path.join(r, ".agent")), entry)
         with open(os.path.join(entry, ".origin"), encoding="utf-8") as fh:
             self.assertEqual(fh.read(), "git@github.com:Own/Proj.git\n")
         self.assertEqual(os.path.getsize(os.path.join(entry, ".links")), 0)
@@ -109,8 +109,8 @@ class TestRoundTrip(Base):
         with open(os.path.join(r, "CLAUDE.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("rules\n")
         self.ok(r, "adopt", "CLAUDE.md", "./docs/notes.md/")
-        self.assertEqual(os.readlink(os.path.join(r, "CLAUDE.md")), ".agent/CLAUDE.md")
-        self.assertEqual(os.readlink(os.path.join(r, "docs", "notes.md")), "../.agent/docs/notes.md")
+        self.assertEqual(shexec.readlink(os.path.join(r, "CLAUDE.md")), ".agent/CLAUDE.md")
+        self.assertEqual(shexec.readlink(os.path.join(r, "docs", "notes.md")), "../.agent/docs/notes.md")
         with open(os.path.join(r, "docs", "notes.md"), encoding="utf-8") as fh:
             self.assertEqual(fh.read(), "secret\n")
         with open(os.path.join(entry, ".links"), encoding="utf-8") as fh:
@@ -128,8 +128,8 @@ class TestRoundTrip(Base):
         # a fresh checkout: link recreates .agent and the links; a real file is never replaced
         fresh = self.repo("fresh", "https://github.com/own/proj/")
         out = self.ok(fresh, "link")
-        self.assertEqual(os.readlink(os.path.join(fresh, ".agent")), entry)
-        self.assertEqual(os.readlink(os.path.join(fresh, "docs", "notes.md")), "../.agent/docs/notes.md")
+        self.assertEqual(shexec.readlink(os.path.join(fresh, ".agent")), entry)
+        self.assertEqual(shexec.readlink(os.path.join(fresh, "docs", "notes.md")), "../.agent/docs/notes.md")
         self.assertIn("linked CLAUDE.md", out)
         os.unlink(os.path.join(fresh, "CLAUDE.md"))
         with open(os.path.join(fresh, "CLAUDE.md"), "w", encoding="utf-8", newline="\n") as fh:
@@ -184,7 +184,7 @@ class TestRoundTrip(Base):
         with open(os.path.join(entry, "docs", "STATE.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("s\n")
         self.ok(r, "add", "docs/STATE.md")
-        self.assertEqual(os.readlink(os.path.join(r, "docs", "STATE.md")), "../.agent/docs/STATE.md")
+        self.assertEqual(shexec.readlink(os.path.join(r, "docs", "STATE.md")), "../.agent/docs/STATE.md")
         with open(os.path.join(entry, ".links"), encoding="utf-8") as fh:
             self.assertEqual(fh.read(), "docs/STATE.md\n")
         self.assertIn("/docs/STATE.md", self.excludes(r))
@@ -210,7 +210,7 @@ class TestNames(Base):
         wt = os.path.join(r, ".claude", "worktrees", "wt")
         self.git(r, "worktree", "add", "-q", "-b", "wt", wt)
         out = self.ok(wt, "link")
-        self.assertEqual(os.readlink(os.path.join(wt, ".agent")), entry)
+        self.assertEqual(shexec.readlink(os.path.join(wt, ".agent")), entry)
         self.assertFalse(os.path.lexists(os.path.join(wt, "CLAUDE.md")))
         self.assertFalse(os.path.lexists(os.path.join(wt, "AGENTS.md")))
         self.assertTrue(os.path.islink(os.path.join(wt, "docs", "STATE.md")))
@@ -251,7 +251,7 @@ class TestNames(Base):
         c = self.repo("one-https", "https://github.com/Own/one")
         self.assertEqual(docs.repo_name(c, self.store), "one")
         self.ok(c, "init")
-        self.assertEqual(os.readlink(os.path.join(c, ".agent")), os.path.join(self.store, "one"))
+        self.assertEqual(shexec.readlink(os.path.join(c, ".agent")), os.path.join(self.store, "one"))
         self.assertFalse(os.path.lexists(os.path.join(b, ".agent")))
         c = self.repo("two")
         os.mkdir(os.path.join(c, ".agent"))
@@ -307,7 +307,7 @@ class TestStore(Base):
         # a fresh clone is linked by orch, and orch's own adopt extends the same entry
         fresh = self.repo("legacy-clone", "https://github.com/own/legacy.git")
         self.ok(fresh, "link")
-        self.assertEqual(os.readlink(os.path.join(fresh, "CLAUDE.md")), ".agent/CLAUDE.md")
+        self.assertEqual(shexec.readlink(os.path.join(fresh, "CLAUDE.md")), ".agent/CLAUDE.md")
         with open(os.path.join(fresh, "extra.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("e\n")
         self.ok(fresh, "adopt", "extra.md")
@@ -726,7 +726,7 @@ class TestHooks(Base):
         far = os.path.join(self.tmp, "far")
         res = self.sh(r, "git", "worktree", "add", "-q", "-b", "far", far)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(os.readlink(os.path.join(far, ".agent")), entry)
+        self.assertEqual(shexec.readlink(os.path.join(far, ".agent")), entry)
         self.assertTrue(os.path.islink(os.path.join(far, "docs", "STATE.md")))
 
     def test_shim_without_orch_fails_closed_for_commit_and_open_for_checkout(self):
@@ -1012,7 +1012,7 @@ def tree_state(root):
             p = os.path.join(d, n)
             rel = os.path.relpath(p, root)
             if os.path.islink(p):
-                out[rel] = ("link", None, os.readlink(p))
+                out[rel] = ("link", None, shexec.readlink(p))
             elif os.path.isdir(p):
                 out[rel] = ("dir", None, None)
             else:

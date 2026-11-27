@@ -42,7 +42,7 @@ def instruction_files():
             glob.glob(os.path.join(AGENTS_DIR, "*.md"))):
         if os.path.isfile(path) and "__pycache__" not in path and not path.endswith(".DS_Store"):
             with open(path, encoding="utf-8") as fh:
-                out.append((os.path.relpath(path, PLUGIN), fh.read()))
+                out.append((os.path.relpath(path, PLUGIN).replace(os.sep, "/"), fh.read()))
     return out
 
 

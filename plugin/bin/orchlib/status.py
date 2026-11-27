@@ -3,6 +3,7 @@ import os
 import re
 from collections import namedtuple
 
+from .paths import expanduser
 from .paths import OrchError, TEMPLATES_DIR
 
 ROLE_STATES = ("pending", "in_progress", "waiting", "blocked", "failed", "done", "n/a", "not_offered",
@@ -98,7 +99,7 @@ def clean_value(name, raw):
     if name == "worktree" and v in WORKTREE_LITERALS:
         return Clean(v, False)
     if v == "~" or v.startswith("~/"):
-        v = os.path.expanduser(v)
+        v = expanduser(v)
     missing = name in PATH_FIELDS and not os.path.exists(v)
     return Clean(v, missing)
 

@@ -33,7 +33,7 @@ NEXT = {
 
 def find_task(arg):
     """Absolute dir, <repo>/<slug>, or a bare slug that exactly one repo has."""
-    if arg and "/" not in arg and not arg.startswith("~"):
+    if arg and "/" not in arg and os.sep not in arg and not os.path.isabs(arg) and not arg.startswith("~"):
         if arg in ("", ".", ".."):
             raise OrchError("bad task %r" % arg, 1)
         hits = sorted(glob.glob(os.path.join(glob.escape(orch_root()), "*", glob.escape(arg), "status.md")))

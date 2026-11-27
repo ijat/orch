@@ -107,8 +107,10 @@ class MemoryBase(unittest.TestCase):
             fh.write(text)
 
     def transcript(self, sid, ts, memory_loaded, folder=None, cwd=None):
-        line = INSTRUCTIONS_LINE.replace("{CLAUDE_HOME}", self.ch).replace("{PROJECT}", cwd or self.proj) \
-            .replace("{FOLDER}", os.path.basename(folder or self.folder)).replace("{TS}", ts)
+        def esc(text):                                                  # a Windows path holds backslashes: JSON-escape it
+            return json.dumps(text)[1:-1]
+        line = INSTRUCTIONS_LINE.replace("{CLAUDE_HOME}", esc(self.ch)).replace("{PROJECT}", esc(cwd or self.proj)) \
+            .replace("{FOLDER}", esc(os.path.basename(folder or self.folder))).replace("{TS}", ts)
         o = json.loads(line)
         if not memory_loaded:
             o["attachment"]["files"] = [f for f in o["attachment"]["files"] if f["type"] != "AutoMem"]

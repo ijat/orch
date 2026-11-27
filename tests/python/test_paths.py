@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+import shexec
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -97,19 +99,19 @@ class DataRoot(TmpHome):
         tasks = os.path.join(self.home, ".claude", "orch-data", "tasks")
         os.makedirs(tasks)
         with self.env():
-            r = subprocess.run([os.path.join(BIN, "orch-index.sh")], capture_output=True, encoding="utf-8", errors="replace")
+            r = subprocess.run(shexec.argv([os.path.join(BIN, "orch-index.sh")]), capture_output=True, encoding="utf-8", errors="replace")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(os.path.isfile(os.path.join(tasks, "ACTIVE.md")))
         alt = os.path.join(self.tmp, "alt")
         os.makedirs(os.path.join(alt, "tasks"))
         with self.env(ORCH_DATA=alt):
-            r = subprocess.run([os.path.join(BIN, "orch-index.sh")], capture_output=True, encoding="utf-8", errors="replace")
+            r = subprocess.run(shexec.argv([os.path.join(BIN, "orch-index.sh")]), capture_output=True, encoding="utf-8", errors="replace")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(os.path.isfile(os.path.join(alt, "tasks", "ACTIVE.md")))
 
     def test_installer_default_dest_is_the_data_bin(self):
         with self.env(ORCH_INDEX_AUTOINSTALL="1"):
-            r = subprocess.run([os.path.join(BIN, "orch-install-code-index.sh"), "--print-target"],
+            r = subprocess.run(shexec.argv([os.path.join(BIN, "orch-install-code-index.sh"), "--print-target"]),
                                capture_output=True, encoding="utf-8", errors="replace")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn(os.path.join(".claude", "bin"), r.stdout)
@@ -212,7 +214,7 @@ class StatsNames(TmpHome):
                 fh.write(json.dumps({"ts": "2026-11-01T00:00Z", "kind": "return", "agent": agent, "tokens": 10,
                                      "role": "planner"}) + "\n")
         with self.env(ORCH_DIR=root):
-            r = subprocess.run([os.path.join(BIN, "orch-stats.sh")], capture_output=True, encoding="utf-8", errors="replace")
+            r = subprocess.run(shexec.argv([os.path.join(BIN, "orch-stats.sh")]), capture_output=True, encoding="utf-8", errors="replace")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("  orch-planner: n=2", r.stdout)
         self.assertNotIn("orch:planner", r.stdout)

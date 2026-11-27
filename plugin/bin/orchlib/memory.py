@@ -489,7 +489,9 @@ def env_value():
 
 def names_memory(path, memory_md):
     """True when the transcript has an `instructions` attachment that lists `memory_md` among its files."""
-    want = {memory_md, os.path.realpath(memory_md)}
+    def same(p):                           # either separator, any drive-letter case on Windows
+        return os.path.normcase(os.path.normpath(p))
+    want = {same(memory_md), same(os.path.realpath(memory_md))}
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -503,7 +505,7 @@ def names_memory(path, memory_md):
                 if not isinstance(a, dict) or a.get("type") != "instructions":
                     continue
                 for f in a.get("files") or []:
-                    if isinstance(f, dict) and f.get("path") in want:
+                    if isinstance(f, dict) and isinstance(f.get("path"), str) and same(f["path"]) in want:
                         return True
     except OSError:
         pass

@@ -15,6 +15,7 @@ import subprocess
 import sys
 import zlib
 
+from .paths import expanduser
 from .paths import agent_key, data_bin, logs_dir
 
 ENFORCED = ("orch-implementer", "orch-code-reviewer")
@@ -64,7 +65,7 @@ def _inside(path, root):
 
 
 def _resolve(raw, cwd):
-    raw = os.path.expandvars(os.path.expanduser(raw))
+    raw = os.path.expandvars(expanduser(raw))
     if not os.path.isabs(raw):
         raw = os.path.join(cwd, raw)
     return _real(os.path.normpath(raw))
@@ -72,7 +73,7 @@ def _resolve(raw, cwd):
 
 def _dirs_of(raw, cwd):
     """The existing directories a path argument names (a shell glob expands to its matches)."""
-    full = os.path.expandvars(os.path.expanduser(raw))
+    full = os.path.expandvars(expanduser(raw))
     if not os.path.isabs(full):
         full = os.path.join(cwd, full)
     if WILDCARD_RE.search(full):
@@ -215,7 +216,7 @@ def _classify_git(args, cwd, repo):
     while i < len(args):
         a = args[i]
         if a == "-C" and i + 1 < len(args):
-            nxt = os.path.expandvars(os.path.expanduser(args[i + 1]))
+            nxt = os.path.expandvars(expanduser(args[i + 1]))
             cwd = _real(os.path.normpath(nxt if os.path.isabs(nxt) else os.path.join(cwd, nxt)))
             i += 2
         elif a in ("-c", "--namespace", "--git-dir", "--work-tree", "--super-prefix", "--config-env") and i + 1 < len(args):
@@ -238,7 +239,7 @@ def _classify_git(args, cwd, repo):
         return _inside(_real(cwd), repo)
     for k, p in enumerate(rest):
         after_dd = rest_dd is not None and k >= rest_dd
-        full = os.path.expandvars(os.path.expanduser(p))
+        full = os.path.expandvars(expanduser(p))
         full = full if os.path.isabs(full) else os.path.join(cwd, full)
         if os.path.exists(full) or after_dd:
             explicit.append(p)
@@ -309,8 +310,8 @@ def classify(tool, tool_input, cwd, repo):
         if not isinstance(pattern, str) or not WILDCARD_RE.search(pattern):
             return None
         base = tool_input.get("path") or cwd
-        if os.path.isabs(os.path.expanduser(pattern)):
-            full = os.path.expanduser(pattern)
+        if os.path.isabs(expanduser(pattern)):
+            full = expanduser(pattern)
         else:
             full = os.path.join(_resolve(base, cwd), pattern)
         keep = []

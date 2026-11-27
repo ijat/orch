@@ -22,6 +22,7 @@ import sys
 import time
 
 from . import memory, paths, settings as orch_settings, status as st, usage
+from .paths import expanduser
 from .paths import (BIN_DIR, OrchError, cache_dir, data_bin, data_root, is_live, logs_dir, orch_root, plugins_cache,
                     pointer_path, task_names, tilde, writes_allowed)
 
@@ -282,7 +283,7 @@ class Ctx(object):
         out = []
         for t in self.tasks():
             p = t["repo_path"]
-            if p and os.path.realpath(os.path.expanduser(p)) in want:
+            if p and os.path.realpath(expanduser(p)) in want:
                 out.append(t)
         return out
 
@@ -554,7 +555,7 @@ def check_tasks_stale(ctx):
 
 def recorded_worktree(task):
     """The task's recorded worktree as an absolute path, or None when the field holds no path (none, removed, …)."""
-    wt = os.path.expanduser(task["worktree"].strip())
+    wt = expanduser(task["worktree"].strip())
     return wt if os.path.isabs(wt) else None
 
 

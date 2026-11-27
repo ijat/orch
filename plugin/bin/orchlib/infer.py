@@ -11,6 +11,7 @@ import os
 
 from . import current
 from . import status as st
+from .paths import expanduser
 from .paths import OrchError, resolve_task, task_names
 
 SUBAGENT_VERBS = ("role", "log", "plan", "diff", "append", "write", "finding", "findings")
@@ -53,7 +54,7 @@ def infer_task(cwd, session_id, root):
     real_cwd = os.path.realpath(cwd)
     by_cwd, by_sid = [], []
     for d, wt, drv in candidates(root):
-        wt = os.path.expanduser(wt)
+        wt = expanduser(wt)
         if os.path.isabs(wt) and os.path.isdir(wt) and current.inside(real_cwd, os.path.realpath(wt)):
             by_cwd.append(d)
         if session_id and drv == session_id:

@@ -63,9 +63,12 @@ class DoctorBase(core.Base):
         p.start()
         self.addCleanup(p.stop)
         # PATH holds git only, so no real orch-index is ever found there
-        self.gitbin = os.path.join(self.tmp, "gitbin")
-        os.makedirs(self.gitbin)
-        os.symlink(GIT, os.path.join(self.gitbin, "git"))
+        if os.name == "nt":                  # git.exe finds its libraries from its own folder: PATH is that folder
+            self.gitbin = os.path.dirname(GIT)
+        else:
+            self.gitbin = os.path.join(self.tmp, "gitbin")
+            os.makedirs(self.gitbin)
+            os.symlink(GIT, os.path.join(self.gitbin, "git"))
         self.claude = os.path.join(self.home, ".claude")
         self.nogit = os.path.join(self.tmp, "nogit")
         os.makedirs(self.nogit)

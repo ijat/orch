@@ -9,6 +9,8 @@ import sys
 import time
 import unittest
 
+import shexec
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "plugin", "bin"))
@@ -523,7 +525,7 @@ class TestScopeAndReport(MigrateBase):
 class TestIndexStaysTheSame(MigrateBase):
     def index_rows(self):
         env = dict(os.environ, ORCH_DIR=self.root)
-        r = subprocess.run([os.path.join(BIN, "orch-index.sh"), "--stdout"], env=env, stdout=subprocess.PIPE,
+        r = subprocess.run(shexec.argv([os.path.join(BIN, "orch-index.sh"), "--stdout"]), env=env, stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout[r.stdout.index("## Active"):]

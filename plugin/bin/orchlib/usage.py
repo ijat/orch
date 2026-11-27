@@ -351,7 +351,8 @@ def compute(s5, s7, reqs, keys, now, k_hist=None, line_override=None, warn_overr
 # -- I/O -----------------------------------------------------------------------------------------
 
 def home_dir():
-    return os.environ.get('ORCH_USAGE_HOME') or os.path.join(os.path.expanduser('~'), '.claude')
+    from .paths import user_home
+    return os.environ.get('ORCH_USAGE_HOME') or os.path.join(user_home(), '.claude')
 
 
 def state_dir(home=None):

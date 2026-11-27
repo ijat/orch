@@ -81,7 +81,15 @@ class Base(unittest.TestCase):
 class TestData(Base):
     def test_golden_json(self):
         data = self.dash().data(NOW)
-        text = json.dumps(data, indent=1, sort_keys=False).replace(self.root, "<ROOT>")
+        def portable(v):                    # the task root as <ROOT>, and its paths with `/` as the fixture has them
+            if isinstance(v, dict):
+                return {k: portable(x) for k, x in v.items()}
+            if isinstance(v, list):
+                return [portable(x) for x in v]
+            if isinstance(v, str) and v.startswith(self.root):
+                return "<ROOT>" + v[len(self.root):].replace(os.sep, "/")
+            return v
+        text = json.dumps(portable(data), indent=1, sort_keys=False)
         with open(os.path.join(FIX, "expected.json"), encoding="utf-8") as fh:
             want = fh.read()
         self.assertEqual(json.loads(text), json.loads(want))

@@ -11,6 +11,8 @@ import sys
 import tempfile
 import time
 import unittest
+
+import shexec
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1069,7 +1071,7 @@ class TestIndexAndShow(Base):
 
     def test_show_alone_matches_orch_index(self):
         self.make_states()
-        res = subprocess.run([os.path.join(BIN, "orch-index.sh"), "--stdout"], stdout=subprocess.PIPE,
+        res = subprocess.run(shexec.argv([os.path.join(BIN, "orch-index.sh"), "--stdout"]), stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
                              env=dict(os.environ, ORCH_DIR=self.root))
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -1090,6 +1092,34 @@ class TestIndexAndShow(Base):
                 self.assertIn("myapp/" + slug, mine, slug)
             elif expect is False:
                 self.assertNotIn("myapp/" + slug, mine, slug)
+
+
+class TestNativePaths(Base):
+    """A repo and a worktree whose paths hold a space (and, on Windows, a drive letter and backslashes) go through
+    `orch init --repo-path`, `orch set worktree=` and `orch resume` and come back as the same native paths."""
+
+    def test_a_path_with_a_space_round_trips(self):
+        repo = os.path.join(self.tmp, "my projects", "app")
+        wt = os.path.join(self.tmp, "my projects", "app-worktrees", "orch-add-login")
+        os.makedirs(repo)
+        os.makedirs(wt)
+        self.ok("init", "app", "add-login", "--repo-path", repo, "--base", "main", "--request", "r")
+        d = self.tdir("app", "add-login")
+        self.assertEqual(st.Status.load(os.path.join(d, "status.md")).get("repo"), paths.tilde(repo))
+        self.ok("set", "worktree=%s" % wt, "-t", "app/add-login")
+        got = st.Status.load(os.path.join(d, "status.md"))
+        self.assertEqual(st.clean_value("worktree", got.get("worktree")).value, wt)
+        self.assertEqual(st.clean_value("repo", got.get("repo")).value, repo)
+        self.ok("resume", "app/add-login")
+        self.ok("resume", d)                                  # the task dir itself, absolute (a drive letter on Windows)
+        self.ok("resume", "add-login")
+        self.ok("-t", d, "resume")
+
+    def test_tilde_is_the_slash_form_on_every_os(self):
+        home = paths.user_home()
+        self.assertEqual(paths.tilde(os.path.join(home, ".claude", "x")), "~/.claude/x")
+        self.assertEqual(paths.expanduser("~/.claude/x"), os.path.normpath(os.path.join(home, ".claude", "x")))
+        self.assertEqual(paths.expanduser("~"), home)
 
 
 if __name__ == "__main__":

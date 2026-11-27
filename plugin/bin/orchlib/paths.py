@@ -25,6 +25,38 @@ def decode_text(data):
     return data.decode("utf-8", "surrogateescape").replace("\r\n", "\n")
 
 
+def user_home():
+    """The home directory. HOME wins on Windows too (Git Bash and git use it; the tests and scratch runs set only it),
+    where Python's own expanduser reads USERPROFILE and ignores HOME. POSIX: exactly os.path.expanduser("~")."""
+    if os.name == "nt" and os.environ.get("HOME"):
+        return os.environ["HOME"]
+    return os.path.expanduser("~")
+
+
+def expanduser(path):
+    """os.path.expanduser with user_home() for a bare `~` and `~/…` (or `~\\…`); a native path comes back on Windows."""
+    if os.name == "nt" and (path == "~" or path.startswith(("~/", "~\\"))):
+        home = user_home()
+        return os.path.normpath(os.path.join(home, path[2:])) if len(path) > 2 else home
+    return os.path.expanduser(path)
+
+
+def native(path):
+    """A `/`-separated relative path (what plans, git and `files:` fields use) in the OS's own separators."""
+    return path.replace("/", os.sep) if os.sep != "/" else path
+
+
+def readlink(path):
+    """os.readlink without the `\\\\?\\` prefix Windows puts on an absolute target (`\\\\?\\C:\\x` -> `C:\\x`)."""
+    target = os.readlink(path)
+    if os.name == "nt":
+        if target.startswith("\\\\?\\UNC\\"):
+            return "\\\\" + target[8:]
+        if target.startswith("\\\\?\\"):
+            return target[4:]
+    return target
+
+
 class OrchError(Exception):
     """An error with an exit code: 1 usage/validation, 2 refused, 3 internal."""
 
@@ -38,7 +70,7 @@ class OrchError(Exception):
 # holds repo folders, ACTIVE.md and LESSONS.md only. (Before the plugin, tasks lived in ~/.claude/orchestrations; a
 # compat link there points at TASKS during the migration.)
 def data_root():
-    return os.environ.get("ORCH_DATA") or os.path.join(os.path.expanduser("~"), ".claude", "orch-data")
+    return os.environ.get("ORCH_DATA") or os.path.join(user_home(), ".claude", "orch-data")
 
 
 def orch_root():
@@ -86,12 +118,12 @@ def denylist_path():
 
 def claude_home():
     """Claude Code's own config root (projects/, settings.json): ORCH_CLAUDE_HOME, else ~/.claude."""
-    return os.environ.get("ORCH_CLAUDE_HOME") or os.path.join(os.path.expanduser("~"), ".claude")
+    return os.environ.get("ORCH_CLAUDE_HOME") or os.path.join(user_home(), ".claude")
 
 
 def plugins_cache():
     """The tree Claude Code installs plugins into."""
-    return os.path.join(os.path.expanduser("~"), ".claude", "plugins", "cache")
+    return os.path.join(user_home(), ".claude", "plugins", "cache")
 
 
 def _inside(path, root):
@@ -126,7 +158,7 @@ def update_pointer(root):
         return False
     link = pointer_path()
     try:
-        if os.readlink(link) == target:
+        if readlink(link) == target:
             return False
     except OSError:
         pass
@@ -171,9 +203,11 @@ def now():
 
 def tilde(path):
     """Display form: ~/… when the path is under the home directory."""
-    home = os.path.expanduser("~")
-    if home and home != "/" and (path == home or path.startswith(home + os.sep)):
-        return "~" + path[len(home):]
+    home = user_home()
+    if home and home != "/":
+        p, h = os.path.normcase(path), os.path.normcase(home)
+        if p == h or p.startswith(h + os.sep):
+            return "~" + path[len(home):].replace(os.sep, "/")       # `~/…` reads the same on every OS
     return path
 
 
@@ -313,7 +347,7 @@ def _folder_with_task_for(tasks_dir, matches, repo_root):
             if slug.startswith("."):
                 continue
             repo = status_repo_path(os.path.join(folder, slug, "status.md"))
-            if repo and os.path.realpath(os.path.expanduser(repo)) == want:
+            if repo and os.path.realpath(expanduser(repo)) == want:
                 return candidate
     return matches[0]
 
@@ -348,7 +382,7 @@ def backfill(tasks_dir):
             if slug.startswith("."):
                 continue
             repo = status_repo_path(os.path.join(folder, slug, "status.md"))
-            repo = os.path.expanduser(repo) if repo else None
+            repo = expanduser(repo) if repo else None
             if not repo or not os.path.isabs(repo) or not os.path.isdir(repo):
                 continue
             root = root_commit(repo)
@@ -364,11 +398,11 @@ def resolve_task(arg, must_exist=True):
     if not arg:
         raise OrchError("no task: pass -t TASK (absolute dir or <repo>/<slug>)", 1)
     if arg.startswith("~"):
-        arg = os.path.expanduser(arg)
+        arg = expanduser(arg)
     if os.path.isabs(arg):
         path = os.path.normpath(arg)
     else:
-        parts = [p for p in arg.split("/") if p not in ("", ".")]
+        parts = [p for p in arg.replace(os.sep, "/").split("/") if p not in ("", ".")]
         if len(parts) != 2 or ".." in parts:
             raise OrchError("TASK must be an absolute dir or <repo>/<slug>, got %r" % arg, 1)
         path = os.path.join(orch_root(), parts[0], parts[1])

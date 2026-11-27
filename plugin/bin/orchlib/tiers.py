@@ -15,6 +15,7 @@ import time
 import unicodedata
 from collections import namedtuple
 
+from .paths import expanduser
 from .paths import agent_key, orch_root
 
 MODELS = ("haiku", "sonnet", "opus", "fable", "mythos")
@@ -519,7 +520,7 @@ def claude_md_has(path, quote, transcript_path):
     (12+ characters)."""
     if os.path.basename(path) not in ("CLAUDE.md", "CLAUDE.local.md"):
         return False
-    p = os.path.realpath(os.path.expanduser(path))
+    p = os.path.realpath(expanduser(path))
     if not os.path.isfile(p) or p not in listed_instruction_paths(transcript_path):
         return False
     frags = fragments(quote)

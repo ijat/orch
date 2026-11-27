@@ -6,6 +6,7 @@ import re
 import shutil
 
 from . import settings
+from .paths import expanduser, user_home
 from .paths import OrchError, agent_key, require_write_allowed, tilde, write_atomic
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -58,7 +59,7 @@ def block_lines(overrides=None):
 
 
 def default_file():
-    return os.path.join(os.path.expanduser("~"), ".claude", "CLAUDE.md")
+    return os.path.join(user_home(), ".claude", "CLAUDE.md")
 
 
 def block_span(lines):
@@ -147,7 +148,7 @@ def plan_uninstall(lines):
 
 def cmd_install_instructions(ns, extra):
     if ns.file:
-        path = os.path.realpath(os.path.expanduser(ns.file))
+        path = os.path.realpath(expanduser(ns.file))
     else:
         require_write_allowed()
         path = os.path.realpath(default_file())

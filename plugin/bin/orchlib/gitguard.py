@@ -33,7 +33,8 @@ def settings_file():
         return os.path.join(os.environ["ORCH_DATA"], "settings.json")
     if os.environ.get("ORCH_DIR"):
         return os.path.join(os.environ["ORCH_DIR"], ".orch-settings.json")
-    return os.path.join(os.path.expanduser("~"), ".claude", "orch-data", "settings.json")
+    home = (os.environ.get("HOME") if os.name == "nt" else None) or os.path.expanduser("~")   # as paths.user_home()
+    return os.path.join(home, ".claude", "orch-data", "settings.json")
 
 
 def switch_on():

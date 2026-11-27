@@ -20,6 +20,8 @@ import subprocess
 import sys
 import types
 
+from .paths import native, readlink
+from .paths import expanduser
 from .paths import OrchError, docs_store, pointer_path, private_dir
 
 PREFIX = "orch docs"
@@ -50,14 +52,14 @@ def repo_root(cwd):
     res = git(cwd, "rev-parse", "--show-toplevel")
     if res.returncode != 0 or not res.stdout.strip():
         raise OrchError("not in a git repo", 1)
-    return res.stdout.strip()
+    return native(res.stdout.strip())
 
 
 def common_dir(cwd):
     res = git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
     if res.returncode != 0 or not res.stdout.strip():
         raise OrchError("not in a git repo", 1)
-    return res.stdout.strip()
+    return native(res.stdout.strip())
 
 
 def main_checkout(cwd):
@@ -125,7 +127,7 @@ def repo_name(cwd, store):
     for base in (root, main_checkout(cwd)):
         link = os.path.join(base, ".agent")
         if os.path.islink(link):
-            return os.path.basename(os.readlink(link).rstrip("/"))
+            return os.path.basename(readlink(link).rstrip("/"))
     origin = norm_url(origin_url(cwd))
     if origin and os.path.isdir(store):
         for entry in sorted(os.listdir(store)):
@@ -172,13 +174,13 @@ def add_link_entry(entry, p):
 def entry_of_root(root):
     """The store entry dir the checkout's .agent link points at (None when it is not a link)."""
     link = os.path.join(root, ".agent")
-    return os.readlink(link) if os.path.islink(link) else None
+    return readlink(link) if os.path.islink(link) else None
 
 
 def put_link(root, p):
     full = os.path.join(root, p)
     os.makedirs(os.path.dirname(full), exist_ok=True)
-    os.symlink(rel_to_agent(p), full)
+    os.symlink(native(rel_to_agent(p)), full)
 
 
 def point_agent_link(root, entry):
@@ -250,7 +252,7 @@ def cmd_adopt(ctx):
             git(root, "rm", "-r", "-q", "--cached", "--", p, check=True)
         os.makedirs(os.path.dirname(os.path.join(entry, p)), exist_ok=True)
         shutil.move(full, os.path.join(entry, p))
-        os.symlink(rel_to_agent(p), full)
+        os.symlink(native(rel_to_agent(p)), full)
         add_link_entry(entry, p)
         exclude_local(ctx.cwd, p)
         say("adopted %s" % p)
@@ -297,8 +299,8 @@ def cmd_link(ctx):
     exclude_local(ctx.cwd, ".agent")
     # A worktree nested inside the main checkout (orch's .claude/worktrees/*) already gets the main checkout's
     # CLAUDE.md/AGENTS.md as ancestors; linking them again would load them twice.
-    mc = os.path.realpath(main_checkout(ctx.cwd)).rstrip("/")
-    nested = os.path.realpath(root).startswith(mc + "/")
+    mc = os.path.realpath(main_checkout(ctx.cwd)).rstrip("/\\")
+    nested = os.path.realpath(root).startswith(mc + os.sep)
     for p in links_of(entry):
         if nested and p in ("CLAUDE.md", "AGENTS.md"):
             continue
@@ -380,7 +382,7 @@ def cmd_status(ctx):
     print("repo:  %s" % root)
     print("store: %s%s" % (entry, "" if os.path.isdir(entry) else " (none)"))
     link = os.path.join(root, ".agent")
-    print(".agent -> %s" % os.readlink(link) if os.path.islink(link) else ".agent: missing")
+    print(".agent -> %s" % readlink(link) if os.path.islink(link) else ".agent: missing")
     if os.path.isfile(os.path.join(entry, ".links")):
         for p in links_of(entry):
             full = os.path.join(root, p)
@@ -605,7 +607,7 @@ def is_shim(path):
 
 def describe_hook(path):
     if os.path.islink(path):
-        return "a symlink to %s" % os.readlink(path)
+        return "a symlink to %s" % readlink(path)
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
             first = fh.readline().strip()[:80]
@@ -944,7 +946,7 @@ def global_hooks_path():
     """(raw value or None, expanded directory or None) of git's global core.hooksPath."""
     res = git_global("--get", "core.hooksPath")
     raw = res.stdout.rstrip("\n") if res.returncode == 0 else None
-    return raw, (os.path.abspath(os.path.expanduser(raw)) if raw else None)
+    return raw, (os.path.abspath(expanduser(raw)) if raw else None)
 
 
 DRY_VERBS = {"wrote": "write", "renamed": "rename"}
@@ -1112,7 +1114,7 @@ def _nested_worktree(root):
         if not common:
             return False
         main = os.path.dirname(os.path.normpath(os.path.join(gitdir, common)))
-        return os.path.realpath(root).startswith(os.path.realpath(main).rstrip("/") + "/")
+        return os.path.realpath(root).startswith(os.path.realpath(main).rstrip("/\\") + os.sep)
     except OSError:
         return False
 

@@ -17,6 +17,7 @@ import sys
 import tempfile
 
 from . import cli
+from .paths import expanduser
 from .paths import OrchError, backups_dir, decode_text, now, orch_root, require_write_allowed, write_atomic
 from .plan import fence_mask
 
@@ -1123,6 +1124,7 @@ def count_reads(paths, since):
     except (TypeError, ValueError):
         floor = 0
     counts = dict((p, 0) for p in paths)
+    quoted = [json.dumps(p, ensure_ascii=False)[1:-1] for p in counts]       # how a path reads inside a JSON line (`\\` doubled)
     for tp in usage.transcripts(usage.home_dir()):
         try:
             if os.path.getmtime(tp) < floor:
@@ -1132,7 +1134,7 @@ def count_reads(paths, since):
             continue
         with fh:
             for line in fh:
-                if '"Read"' not in line or not any(p in line for p in counts):
+                if '"Read"' not in line or not any(q in line for q in quoted):
                     continue
                 try:
                     rec = json.loads(line)
@@ -1200,6 +1202,7 @@ UNUSED_DAYS = 60
 BACKTICK_RE = re.compile(r"`([^`\n]+)`")
 REL_PATH_RE = re.compile(r"^(?:\.\.?/)*[\w.@+-]+(?:/[\w.@+-]+)+/?$")
 ABS_PATH_RE = re.compile(r"^~?(?:/[\w.@+-]+)+/?$")
+WIN_ABS_RE = re.compile(r"^[A-Za-z]:[\\/](?:[\w.@+-]+[\\/]?)*$")      # `C:\x\y` (checked on Windows only)
 VERB_RE = re.compile(r"^orch[ \t]+([a-z][a-z-]*)\b")
 TRAIL = ".,;:)"
 
@@ -1219,7 +1222,7 @@ def repo_checkout(scope_dir):
         seen = True
         m = re.search(r"^- repo:[ \t]*(\S.*?)[ \t]*$", text, re.M)
         if m:
-            path = os.path.expanduser(m.group(1))
+            path = expanduser(m.group(1))
             if os.path.isdir(path):
                 return path, None
             return None, "the repo path %s in %s/status.md is not a folder" % (m.group(1), n)
@@ -1246,10 +1249,14 @@ def stale_names(text, repo, verbs):
                 out.append((tok, "no `orch %s` command" % m.group(1)))
             continue
         word = tok.split()[0].rstrip(TRAIL) if tok.split() else ""
+        if os.name == "nt" and WIN_ABS_RE.match(word):
+            if not os.path.exists(word):
+                out.append((word, "does not exist"))
+            continue
         if not word or re.search(r"[<>*$?{}|\\]", word):
             continue
         if ABS_PATH_RE.match(word):
-            if not os.path.exists(os.path.expanduser(word)):
+            if not os.path.exists(expanduser(word)):
                 out.append((word, "does not exist"))
         elif REL_PATH_RE.match(word) and repo:
             # `and/or` is not a path: a relative token counts when it ends in "/", its last segment has an extension,
