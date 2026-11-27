@@ -10,6 +10,7 @@ check that the guard's own test then fails."""
 import hashlib
 import io
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -808,7 +809,7 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(self.run_it('Linux', 'x86_64', ORCH_INDEX_REAL=other).stdout.strip(), 'other')
 
     def test_the_shipped_launcher_runs_the_bundled_binary_here(self):
-        if (os.uname().sysname, os.uname().machine) != ('Darwin', 'arm64'):
+        if (platform.system(), platform.machine()) != ('Darwin', 'arm64'):
             self.skipTest('this host cannot run the bundled arm64 binary')
         r = subprocess.run(shexec.argv([self.LAUNCHER, '--version']), capture_output=True, encoding="utf-8", errors="replace", timeout=30,
                            env={'PATH': SYS_PATH, 'HOME': os.path.join(self.tmp, 'home')})
