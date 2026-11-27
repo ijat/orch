@@ -12,7 +12,7 @@ import os
 import stat
 
 from . import current, merge, usage
-from .pa_store import clean_text, is_uuid
+from .pa_store import clean_text, is_uuid, named_sessions
 
 OK, UNKNOWN = "ok", "unknown"
 NAME_LIMIT = 200
@@ -67,12 +67,18 @@ def read():
 
 
 def _listing(entries, records):
-    """The entries whose session no record has as its own, one per session id, as [{session_id, name, cwd}]."""
+    """The entries whose session no record has as its own, one per session id, as [{session_id, name, cwd}]. One that
+    a record names as an owner or a root (a main session that owns agents elsewhere) also has `"adoptable": false`:
+    `adopt` refuses it."""
     managed = {rec["session_id"] for rec in records.values()}
+    named = named_sessions(records)
     out = {}
     for entry in entries:
         if entry.session_id not in managed and entry.session_id not in out:
-            out[entry.session_id] = {"session_id": entry.session_id, "name": entry.name, "cwd": entry.cwd}
+            item = {"session_id": entry.session_id, "name": entry.name, "cwd": entry.cwd}
+            if entry.session_id in named:
+                item["adoptable"] = False
+            out[entry.session_id] = item
     return list(out.values())
 
 

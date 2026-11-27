@@ -298,6 +298,20 @@ def _walk_up(records, rec):
     return above, mains
 
 
+def named_sessions(records):
+    """{session id: the first agent id (sorted) whose record names it}, for every session a record names, closed ones
+    too: as its own, as an owner or as its root. Such a session is part of a chain, and `adopt` refuses it."""
+    named = {}
+    for agent_id in sorted(records):
+        rec = records[agent_id]
+        sids = [rec["session_id"]] + [o["session_id"] for o in rec["owners"]]
+        if rec["root"]:
+            sids.append(rec["root"]["session_id"])
+        for sid in sids:
+            named.setdefault(sid, agent_id)
+    return named
+
+
 def roots(records, rec):
     """The main sessions at the top of `rec`'s chains, as [{session_id, repo_root}] in `since` order, once each;
     [rec's root] when the owners lead to none ([] when it has no root either)."""

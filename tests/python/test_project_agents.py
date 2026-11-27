@@ -212,6 +212,24 @@ class TestOpen(Env):
             self.assertEqual(self.branches(self.proj), [])
             self.assertEqual(self.open(self.proj, "--new")["opened"], "new")
 
+    def test_an_unmanaged_session_that_owns_agents_is_marked_not_adoptable(self):
+        """F10: a main session in proj's main checkout that owns an agent elsewhere: still the exit-4 stop, but marked
+        as one `adopt` refuses, and the line points to --new."""
+        lib = self.open(self.lib, caller=OTHER_MAIN)["id"]
+        facts = sessionfacts.Facts(sessionfacts.OK, (sessionfacts.Entry(4242, OTHER_MAIN, self.proj, "theirs"),),
+                                   frozenset())
+        with mock.patch.object(sessionfacts, "read", return_value=facts):
+            rc, out, err = self.pa("open", self.proj, "--caller", MAIN)
+            self.assertEqual(rc, 4, err)
+            self.assertEqual(json.loads(out), {"unmanaged": [{"session_id": OTHER_MAIN, "name": "theirs",
+                                                              "cwd": self.proj, "adoptable": False}]})
+            self.assertIn("orch: session %s is part of project agent %s's chain, so adopt refuses it; open with --new"
+                          % (OTHER_MAIN, lib), err)
+            rc, _out, err = self.pa("adopt", OTHER_MAIN, "--caller", MAIN)
+            self.assertEqual(rc, 2, err)
+            self.assertIn("already named by project agent %s" % lib, err)
+            self.assertEqual(self.open(self.proj, "--new")["opened"], "new")
+
     def test_cap_refuses_and_notifies_every_root(self):
         self.ok("setting", "set", "project_agents_max", "2")
         a = self.open(self.proj)["id"]

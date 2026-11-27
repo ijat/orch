@@ -362,6 +362,12 @@ def _phase_a(ns, caller, repo, key, text, drv, um_before, moves):
         um = [u for u in um_before if u["session_id"] not in managed]
         if um:
             print(json.dumps({"unmanaged": um}, separators=(",", ":")))
+            named = pa_store.named_sessions(records)
+            for u in um:
+                if u.get("adoptable") is False:
+                    sys.stderr.write("orch: session %s is part of project agent %s's chain, so adopt refuses it; "
+                                     "open with --new for an agent of its own\n" % (u["session_id"],
+                                                                                      named.get(u["session_id"])))
             return None, "unmanaged"
     _cap_check(records, roots, repo, key)
     if pair:                                                                             # (6)
@@ -554,13 +560,9 @@ def _live_session(session_id):
 def _check_unnamed(records, session_id):
     """Exit 2 when any record, closed ones too, names the session: as its own, as an owner or as its root. Such a
     session is already part of a chain."""
-    for agent_id in sorted(records):
-        rec = records[agent_id]
-        named = [rec["session_id"]] + [o["session_id"] for o in rec["owners"]]
-        if rec["root"]:
-            named.append(rec["root"]["session_id"])
-        if session_id in named:
-            raise OrchError("session %s is already named by project agent %s" % (session_id, agent_id), 2)
+    agent_id = pa_store.named_sessions(records).get(session_id)
+    if agent_id is not None:
+        raise OrchError("session %s is already named by project agent %s" % (session_id, agent_id), 2)
 
 
 def _check_pair_free(records, repo, key):
