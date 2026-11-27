@@ -1192,7 +1192,7 @@ export const registerPane: Register = on => {
     const divider = (title: string, right?: string, color?: 'warning') => (
       <Text color={color} dimColor={color ? undefined : true}>{dividerLine(title, right, room)}</Text>
     )
-    const heading = (title: string) => <Text bold color="subtle">{headingLine(title, width - 2)}</Text>
+    const heading = (title: string) => <Text bold dimColor>{headingLine(title, width - 2)}</Text>
     // Card content sits 2 in from the dividers.
     const indented = (rows: RenderChildren) => <Box flexDirection="column" paddingLeft={2}>{rows}</Box>
     const inner = room - 2
