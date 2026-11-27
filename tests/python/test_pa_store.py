@@ -348,15 +348,17 @@ class Verbs(StoreBase):
         self.assertEqual(store.load_record(aid(2)), record(2, state="starting", state_at="2026-03-01T09:00:00Z"))
 
     def test_status(self):
-        self.assertEqual(self.ok("project-agents", "status")[0], "no project agents\n")
+        out = self.ok("project-agents", "status")[0].splitlines()
+        self.assertEqual(out[0], "no project agents")
+        self.assertTrue(out[1].startswith("terminal: "), out)    # the driver line (step 5)
         child = record(2, owners=[owner(uid(1001), agent_id=aid(1))], name="two\x1b[2J\nlines",
                        close_blocked={"why": "tab-mismatch", "at": "x"})
         self.put(record(1), child)
-        lines = self.ok("project-agents", "status")[0].splitlines()
+        lines = self.ok("project-agents", "status")[0].splitlines()[:-1]
         self.assertEqual(lines, [
             "%s  repo1: general  idle  owners: %s" % (aid(1), uid(1)),
             "%s  two[2Jlines  idle  owners: %s  close blocked: tab-mismatch" % (aid(2), aid(1))])
-        self.assertEqual(self.ok("project-agents", "status", aid(2))[0], lines[1] + "\n")
+        self.assertEqual(self.ok("project-agents", "status", aid(2))[0].splitlines()[0], lines[1])
 
     def test_status_refuses_an_id_without_a_record(self):
         self.refuse(2, "project-agents", "status", aid(1))

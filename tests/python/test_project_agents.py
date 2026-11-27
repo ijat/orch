@@ -1,0 +1,501 @@
+"""orch project-agents open, close, focus, forget, report and take-task (roadmap C2), against temp repos, the fake
+`luneterm` and a fake `claude`; never the real terminal, session registry or store."""
+import json
+import os
+import sys
+import unittest
+from unittest import mock
+
+import pa_testbase as base
+from pa_testbase import INSTANCE, PABase, aid, owner, record, uid
+
+from orchlib import pa_store as store
+from orchlib import project_agents as pa
+from orchlib import sessionfacts, terminal
+
+MAIN = uid(1)
+OTHER_MAIN = uid(2)
+
+
+class Env(PABase):
+    def setUp(self):
+        PABase.setUp(self)
+        self.need_fake()
+        self.state = os.path.join(self.tmp, "lt-state.json")
+        self.log = os.path.join(self.tmp, "lt-log.jsonl")
+        self.put_tabs([{"id": 1, "origin": "user", "group": None, "title": "main", "cwd": self.tmp, "active": True,
+                        "pid": 1, "input_idle_ms": None}])
+        fakebin = os.path.join(self.tmp, "fakebin")
+        os.makedirs(fakebin)
+        self.claude = os.path.join(fakebin, "claude")
+        with open(self.claude, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(self.claude, 0o755)
+        os.environ.update({"FAKE_LUNETERM_STATE": self.state, "FAKE_LUNETERM_LOG": self.log,
+                           "PATH": fakebin + os.pathsep + os.environ.get("PATH", "")})
+        self.main = self.make_repo("main")
+        self.proj = self.make_repo("proj")
+        self.lib = self.make_repo("lib")
+        here = os.getcwd()
+        os.chdir(self.main)
+        self.addCleanup(os.chdir, here)
+
+    # -- helpers ---------------------------------------------------------------------------------------------
+
+    def put_tabs(self, tabs, next_id=2):
+        with open(self.state, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump({"instance": INSTANCE, "next_id": next_id, "tabs": tabs}, fh)
+
+    def tabs(self):
+        with open(self.state, encoding="utf-8") as fh:
+            return json.load(fh)["tabs"]
+
+    def calls(self, *head):
+        if not os.path.exists(self.log):
+            return []
+        with open(self.log, encoding="utf-8") as fh:
+            lines = [json.loads(line) for line in fh if line.strip()]
+        return [c for c in lines if c[:len(head)] == list(head)]
+
+    def pa(self, *argv, **kw):
+        return self.run_orch("project-agents", *argv, **kw)
+
+    def open(self, repo, *args, caller=MAIN, code=0):
+        rc, out, err = self.pa("open", repo, "--caller", caller, *args)
+        self.assertEqual(rc, code, "open %s: %s%s" % (repo, out, err))
+        return json.loads(out) if rc in (0, 4) and out.strip() else err
+
+    def records(self):
+        return store.load_records()[0]
+
+    def rec(self, agent_id):
+        return store.load_record(agent_id)
+
+    def branches(self, repo):
+        return self.git(repo, "branch", "--list", "pa/*", "--format=%(refname:short)").split()
+
+    def chain(self):
+        """main -> A (proj) -> B (lib)."""
+        a = self.open(self.proj)["id"]
+        b = self.open(self.lib, caller=self.rec(a)["session_id"])["id"]
+        return a, b
+
+    def report(self, agent_id, *args):
+        self.ok("project-agents", "report", "--session", self.rec(agent_id)["session_id"], *args)
+
+
+class TestOpen(Env):
+    def test_chain_root_and_group(self):
+        a, b = self.chain()
+        ra, rb = self.rec(a), self.rec(b)
+        self.assertEqual(ra["root"], {"session_id": MAIN, "repo_root": self.main})
+        self.assertEqual(rb["root"], {"session_id": MAIN, "repo_root": self.main})
+        self.assertEqual(rb["owners"], [owner(ra["session_id"], agent_id=a, repo_root=self.proj,
+                                              since=rb["owners"][0]["since"])])
+        self.assertEqual((rb["origin"], rb["terminal"]["by_orch"], rb["state"]), ("opened", True, "starting"))
+        news = self.calls("ctl", "tab", "new")
+        self.assertEqual(len(news), 2)
+        words = news[1]
+        self.assertEqual(words[words.index("--group") + 1], "orch: main")
+        self.assertEqual(words[words.index("--title") + 1], "lib: general")
+        self.assertEqual(words[words.index("--cwd") + 1], os.path.join(self.lib, ".claude", "worktrees", "pa-general"))
+        self.assertEqual(rb["terminal"]["tab_id"], max(t["id"] for t in self.tabs()))
+        self.assertEqual(rb["worktree"], {"path": rb["cwd"], "branch": "pa/general", "base": "main"})
+
+    def test_question_report_notifies_root_and_messages_owner(self):
+        a, b = self.chain()
+        self.report(b, "--state", "question", "--question", "ask", "--text", "which\x1b[2J branch?")
+        rb = self.rec(b)
+        self.assertEqual(rb["state"], "question")
+        self.assertEqual(rb["question"]["text"], "which[2J branch?")
+        notes = store.read_notices(MAIN)
+        self.assertEqual([(n["kind"], n["agent"]) for n in notes], [("question", b)])
+        folder = store.inbox_dir(self.rec(a)["session_id"])
+        with open(os.path.join(folder, "1.json"), encoding="utf-8") as fh:
+            msg = json.load(fh)
+        self.assertEqual((msg["kind"], msg["text"]), ("message", "lib: general is asking (ask): which[2J branch?"))
+        self.assertEqual(msg["from"]["agent_id"], b)
+        self.report(b, "--state", "idle")
+        self.assertIsNone(self.rec(b)["question"])
+
+    def test_close_waits_for_busy_descendant(self):
+        a, b = self.chain()
+        self.report(b, "--state", "working")
+        self.report(a, "--state", "idle")
+        tab_a = self.rec(a)["terminal"]["tab_id"]
+        err = self.refuse(2, "project-agents", "close", a)
+        self.assertIn(b, err)
+        self.env["LUNETERM_TAB_ID"] = str(tab_a)
+        self.refuse(2, "project-agents", "close", a, "--self")
+        self.assertEqual(self.rec(a)["state"], "idle")
+        self.report(b, "--state", "idle")
+        self.ok("project-agents", "close", a, "--self")
+        ra = self.rec(a)
+        self.assertEqual((ra["state"], ra["closed_reason"]), ("closed", "self"))
+        self.assertNotIn(tab_a, [t["id"] for t in self.tabs()])
+        self.assertEqual([n["kind"] for n in store.read_notices(MAIN)], ["closed-idle"])
+        rb = self.rec(b)    # descendants and their owner entries are untouched
+        self.assertEqual((rb["state"], rb["owners"][0]["agent_id"]), ("idle", a))
+
+    def test_plain_close_passes_once_descendant_is_idle(self):
+        a, b = self.chain()
+        self.report(b, "--state", "question", "--question", "permission", "--text", "x")
+        self.refuse(2, "project-agents", "close", a)
+        self.report(b, "--state", "idle")
+        self.ok("project-agents", "close", a)
+        self.assertEqual(self.rec(a)["closed_reason"], "user")
+        close = self.calls("ctl", "tab", "close")
+        self.assertEqual(close, [["ctl", "tab", "close", str(self.rec(a)["terminal"]["tab_id"])]])
+
+    def test_force_closes_over_busy_descendant(self):
+        a, b = self.chain()
+        self.report(b, "--state", "working")
+        self.ok("project-agents", "close", a, "--force")
+        self.assertEqual(self.rec(a)["closed_reason"], "force")
+        self.assertEqual(self.rec(b)["state"], "working")
+
+    def test_self_close_from_another_tab_is_refused(self):
+        a = self.open(self.proj)["id"]
+        self.env["LUNETERM_TAB_ID"] = "999"
+        self.refuse(2, "project-agents", "close", a, "--self")
+        ra = self.rec(a)
+        self.assertEqual((ra["state"], ra["close_blocked"]["why"]), ("idle", "tab-mismatch"))
+        self.assertEqual(self.calls("ctl", "tab", "close"), [])
+        self.assertIn("close blocked: tab-mismatch", self.ok("project-agents", "status")[0])
+
+    def test_use_root_and_use_agent_add_no_owner(self):
+        a, b = self.chain()
+        sb = self.rec(b)["session_id"]
+        before = self.records()
+        self.assertEqual(self.open(self.main, caller=sb), {"use": "root", "session_id": MAIN})
+        self.assertEqual(self.open(self.proj, "--task", "other", caller=sb), {"use": "agent", "id": a})
+        self.assertEqual(self.records(), before)
+        self.assertEqual(len(self.calls("ctl", "tab", "new")), 2)
+
+    def test_own_repo_is_refused(self):
+        self.open(self.main, code=2)
+        a = self.open(self.proj)["id"]
+        self.open(self.proj, "--task", "x", caller=self.rec(a)["session_id"], code=2)
+
+    def test_two_keys_two_records_worktrees_branches(self):
+        x = self.open(self.proj, "--task", "x")["id"]
+        y = self.open(self.proj, "--task", "y")["id"]
+        self.assertNotEqual(x, y)
+        self.assertEqual(sorted(self.branches(self.proj)), ["pa/x", "pa/y"])
+        for key in ("x", "y"):
+            self.assertTrue(os.path.isdir(os.path.join(self.proj, ".claude", "worktrees", "pa-" + key)))
+        self.assertEqual(len(self.records()), 2)
+
+    def test_same_key_twice_is_shared(self):
+        first = self.open(self.proj, "--task", "x")
+        self.assertEqual(first["opened"], "new")
+        second = self.open(self.proj, "--task", "x", "--for", "do the thing", caller=OTHER_MAIN)
+        self.assertEqual(second, {"use": "agent", "id": first["id"]})
+        rec = self.rec(first["id"])
+        self.assertEqual([o["session_id"] for o in rec["owners"]], [MAIN, OTHER_MAIN])
+        self.assertEqual(len(self.records()), 1)
+        self.assertEqual(len(self.calls("ctl", "tab", "new")), 1)
+        with open(os.path.join(store.inbox_dir(rec["session_id"]), "1.json"), encoding="utf-8") as fh:
+            msg = json.load(fh)
+        self.assertEqual((msg["kind"], msg["text"], msg["from"]["session_id"]), ("task", "do the thing", OTHER_MAIN))
+        again = self.open(self.proj, "--task", "x")    # an owner already: not added twice
+        self.assertEqual(again["id"], first["id"])
+        self.assertEqual(len(self.rec(first["id"])["owners"]), 2)
+
+    def test_unmanaged_session_exits_4_and_new_opens(self):
+        facts = sessionfacts.Facts(sessionfacts.OK, (sessionfacts.Entry(4242, uid(50), self.proj, "busy one"),),
+                                   frozenset())
+        with mock.patch.object(sessionfacts, "read", return_value=facts):
+            got = self.open(self.proj, code=4)
+            self.assertEqual(got, {"unmanaged": [{"session_id": uid(50), "name": "busy one", "cwd": self.proj}]})
+            self.assertEqual(self.records(), {})
+            self.assertEqual(self.branches(self.proj), [])
+            self.assertEqual(self.open(self.proj, "--new")["opened"], "new")
+
+    def test_cap_refuses_and_notifies_every_root(self):
+        self.ok("setting", "set", "project_agents_max", "2")
+        a = self.open(self.proj)["id"]
+        self.open(self.lib)
+        self.open(self.proj, caller=OTHER_MAIN)    # shares A: A has two roots
+        third = self.make_repo("third")
+        rc, out, err = self.pa("open", third, "--caller", self.rec(a)["session_id"])
+        self.assertEqual(rc, 3)
+        self.assertIn("orch: project agent limit reached (2/2): ", err)
+        for root in (MAIN, OTHER_MAIN):
+            self.assertEqual([n["kind"] for n in store.read_notices(root)], ["limit"])
+        self.assertEqual(self.branches(third), [])
+        self.assertEqual(len(self.records()), 2)
+
+    def test_non_uuid_caller_writes_nothing(self):
+        for bad in ("not-a-uuid", "", "../x"):
+            rc, out, err = self.pa("open", self.proj, "--caller", bad)
+            self.assertEqual(rc, 2)
+        os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+        self.assertEqual(self.pa("open", self.proj)[0], 2)
+        self.assertFalse(os.path.exists(store.root()))
+        self.assertEqual(self.calls("ctl"), [])
+
+    def test_launch_argv_is_d2_prime(self):
+        got = self.open(self.proj, "--for", "SECRET TASK TEXT")
+        rec = self.rec(got["id"])
+        words = self.calls("ctl", "tab", "new")[0]
+        program = words[words.index("--") + 1:]
+        self.assertEqual(program, [sys.executable, "-I", pa.PA_EXEC, "--agent", rec["id"],
+                                   "--env", "ORCH_DIR=%s" % os.environ["ORCH_DIR"], "--", self.claude,
+                                   "--session-id", rec["session_id"], "-n", "proj: general"])
+        self.assertNotIn("SECRET TASK TEXT", " ".join(words))
+        with open(store.task_path(rec["id"]), encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "SECRET TASK TEXT")
+        out, _ = self.ok("project-agents", "take-task", "--session", rec["session_id"])
+        self.assertEqual(out, "SECRET TASK TEXT")
+        self.assertEqual(self.ok("project-agents", "take-task", "--session", rec["session_id"])[0], "")
+
+    def test_launch_argv_passes_only_the_variables_set(self):
+        self.assertEqual(pa.launch_argv("/py", "/claude", aid(1), ["-x"], env={"ORCH_DATA": "/d"}),
+                         ["/py", "-I", pa.PA_EXEC, "--agent", aid(1), "--env", "ORCH_DATA=/d", "--", "/claude", "-x"])
+        self.assertEqual(pa.launch_argv("/py", "/claude", aid(1), [], env={"ORCH_DIR": ""}),
+                         ["/py", "-I", pa.PA_EXEC, "--agent", aid(1), "--", "/claude"])
+
+    def test_data_root_without_orch_dir_passes_orch_data_only(self):
+        del self.env["ORCH_DIR"]    # run_orch lays self.env over os.environ
+        os.environ.pop("ORCH_DIR")
+        self.env["ORCH_DATA"] = os.environ["ORCH_DATA"] = os.path.join(self.tmp, "data")
+        self.ok("setting", "set", "project_agents", "auto")
+        self.open(self.proj)
+        words = self.calls("ctl", "tab", "new")[0]
+        self.assertIn("ORCH_DATA=%s" % os.environ["ORCH_DATA"], words)
+        self.assertFalse(any(w.startswith("ORCH_DIR=") for w in words))
+
+    def test_only_claude_cmd_on_windows_is_refused(self):
+        def which(name):
+            return "C:\\tools\\claude.cmd" if name in ("claude.cmd", "claude") else None
+        with mock.patch.object(pa.os, "name", "nt"), mock.patch.object(pa.paths, "which", side_effect=which):
+            rc, out, err = self.pa("open", self.proj, "--caller", MAIN)
+        self.assertEqual(rc, 2)
+        self.assertIn("a native Claude Code install (claude.exe) is needed", err)
+        self.assertFalse(os.path.exists(store.root()))
+        self.assertEqual(self.calls("ctl", "tab", "new"), [])
+
+    def test_ctl_failure_after_worktree_add_leaves_no_branch(self):
+        boom = terminal.TerminalError("failed", "tab new", "boom")
+        with mock.patch.object(terminal.Luneterm, "tab_new", side_effect=boom):
+            self.open(self.proj, "--for", "t", code=2)
+        self.assertEqual(self.branches(self.proj), [])
+        self.assertFalse(os.path.lexists(os.path.join(self.proj, ".claude", "worktrees", "pa-general")))
+        self.assertEqual(self.records(), {})
+        self.assertEqual([n for n in os.listdir(store.root()) if n.endswith(".task")], [])
+        self.assertEqual(self.open(self.proj)["opened"], "new")    # nothing left behind blocks the next open
+
+    def test_ctl_failure_with_a_kept_worktree_keeps_a_closed_record(self):
+        boom = terminal.TerminalError("failed", "tab new", "boom")
+        real_create = pa.pa_worktree.create
+
+        def create(repo, key, records=()):
+            made = real_create(repo, key, records)
+            with open(os.path.join(made["path"], "dirt.txt"), "w", encoding="utf-8") as fh:
+                fh.write("x")
+            return made
+        with mock.patch.object(pa.pa_worktree, "create", side_effect=create), \
+                mock.patch.object(terminal.Luneterm, "tab_new", side_effect=boom):
+            self.open(self.proj, code=2)
+        recs = list(self.records().values())
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["state"], "closed")
+        self.assertTrue(recs[0]["closed_reason"].startswith("open-failed: "))
+        self.assertEqual(self.branches(self.proj), ["pa/general"])    # owned by that record
+        os.unlink(os.path.join(recs[0]["cwd"], "dirt.txt"))
+        again = self.open(self.proj)    # an open-failed record starts with --session-id again
+        self.assertEqual((again["id"], again["opened"]), (recs[0]["id"], "reopened"))
+        words = self.calls("ctl", "tab", "new")[-1]
+        self.assertIn("--session-id", words)
+
+    def test_reopen_resumes_the_same_session(self):
+        a = self.open(self.proj, "--task", "x")["id"]
+        self.report(a, "--state", "idle")
+        self.ok("project-agents", "close", a)
+        sid = self.rec(a)["session_id"]
+        got = self.open(self.proj, "--task", "x")
+        self.assertEqual(got, {"use": "agent", "id": a, "opened": "reopened"})
+        ra = self.rec(a)
+        self.assertEqual((ra["session_id"], ra["state"], ra["closed_reason"]), (sid, "starting", None))
+        words = self.calls("ctl", "tab", "new")[-1]
+        self.assertEqual(words[-3:], [self.claude, "--resume", sid])
+        self.assertEqual(ra["terminal"]["tab_id"], max(t["id"] for t in self.tabs()))
+
+    def test_reopen_of_a_missing_folder_is_refused(self):
+        rec = record(5, repo_root=self.proj, task="gone", cwd=os.path.join(self.tmp, "nope"), state="closed")
+        with store.lock():
+            store.write_record(rec)
+        self.open(self.proj, "--task", "gone", code=2)
+        self.assertEqual(self.rec(aid(5))["state"], "closed")
+
+    def test_task_text_over_64_kib_is_refused(self):
+        path = os.path.join(self.tmp, "big.txt")
+        with open(path, "wb") as fh:
+            fh.write(b"x" * (64 * 1024 + 1))
+        self.open(self.proj, "--for-file", path, code=2)
+        with open(path, "wb") as fh:
+            fh.write(b"\xff")
+        self.open(self.proj, "--for-file", path, code=2)
+        self.assertFalse(os.path.exists(store.root()))
+
+    def test_off_refuses_open(self):
+        self.ok("setting", "set", "project_agents", "off")
+        err = self.open(self.proj, code=2)
+        self.assertIn("project agents are off", err)
+        self.assertFalse(os.path.exists(store.root()))
+
+    def test_bad_key_and_bad_repo(self):
+        self.open(self.proj, "--task", "Bad/Key", code=2)
+        self.open(os.path.join(self.tmp, "nowhere"), code=2)
+        plain = os.path.join(self.tmp, "plain")
+        os.makedirs(plain)
+        self.open(plain, code=2)
+
+    def test_terminal_control_off_is_refused(self):
+        os.environ["FAKE_LUNETERM_CONTROL"] = "off"
+        self.open(self.proj, code=2)
+        self.assertFalse(os.path.exists(store.root()))
+
+
+class TestClose(Env):
+    def put(self, rec, tab_origin="control", only=False):
+        tab = {"id": rec["terminal"]["tab_id"], "origin": tab_origin, "group": None, "title": "t", "cwd": self.tmp,
+               "active": False, "pid": 2, "input_idle_ms": None}
+        self.put_tabs([tab] if only else [self.tabs()[0], tab], next_id=50)
+        with store.lock():
+            store.write_record(rec)
+
+    def test_any_origin_exactly_when_not_by_orch(self):
+        adopted = record(1, origin="adopted", served_at="2026-03-01T10:00:00Z")
+        adopted["terminal"]["by_orch"] = False
+        self.put(adopted, tab_origin="user")
+        self.ok("project-agents", "close", aid(1))
+        self.assertEqual(self.calls("ctl", "tab", "close"), [["ctl", "tab", "close", "2", "--any-origin"]])
+        opened = record(2)
+        self.put(opened)
+        self.ok("project-agents", "close", aid(2))
+        self.assertEqual(self.calls("ctl", "tab", "close")[-1], ["ctl", "tab", "close", "3"])
+
+    def test_only_tab_is_never_closed(self):
+        self.put(record(1), only=True)
+        self.refuse(2, "project-agents", "close", aid(1))
+        rec = self.rec(aid(1))
+        self.assertEqual((rec["state"], rec["close_blocked"]["why"]), ("idle", "last-tab"))
+        self.assertEqual(self.calls("ctl", "tab", "close"), [])
+        self.assertEqual(len(self.tabs()), 1)
+        self.assertIn("close blocked: last-tab", self.ok("project-agents", "status", aid(1))[0])
+
+    def test_tab_gone_and_session_not_live_closes_without_ctl(self):
+        with store.lock():
+            store.write_record(record(1))    # tab 2 is not in the terminal
+        self.ok("project-agents", "close", aid(1))
+        self.assertEqual(self.rec(aid(1))["closed_reason"], "tab-gone")
+        self.assertEqual(self.calls("ctl", "tab", "close"), [])
+
+    def test_tab_gone_but_session_live_is_refused(self):
+        with store.lock():
+            store.write_record(record(1))
+        facts = sessionfacts.Facts(sessionfacts.OK, (sessionfacts.Entry(7, uid(1001), "/tmp/x", ""),), frozenset())
+        with mock.patch.object(sessionfacts, "read", return_value=facts):
+            self.refuse(2, "project-agents", "close", aid(1))
+        rec = self.rec(aid(1))
+        self.assertEqual((rec["state"], rec["close_blocked"]["why"]), ("idle", "tab-missing"))
+
+    def test_stalled_starting_record_closes_and_loses_its_task(self):
+        rec = record(1, state="starting", state_at="2026-01-01T00:00:00Z")
+        rec["terminal"]["tab_id"] = None
+        with store.lock():
+            store.write_record(rec)
+            store.write_task(aid(1), "t")
+        self.ok("project-agents", "close", aid(1))
+        self.assertEqual(self.rec(aid(1))["state"], "closed")
+        self.assertFalse(os.path.exists(store.task_path(aid(1))))
+
+    def test_adopted_unserved_does_not_close_itself(self):
+        rec = record(1, origin="adopted")
+        rec["terminal"]["by_orch"] = False
+        self.put(rec, tab_origin="user")
+        self.env["LUNETERM_TAB_ID"] = "2"
+        self.refuse(2, "project-agents", "close", aid(1), "--self")
+        self.assertEqual(self.rec(aid(1))["state"], "idle")
+
+    def test_focus(self):
+        self.put(record(1))
+        self.ok("project-agents", "focus", aid(1))
+        self.assertEqual(self.calls("ctl", "tab", "focus"), [["ctl", "tab", "focus", "2"]])
+        other = record(2)
+        other["terminal"]["instance"] = "another-instance-0002"
+        with store.lock():
+            store.write_record(other)
+        self.refuse(2, "project-agents", "focus", aid(2))
+        self.refuse(2, "project-agents", "focus", "nope")
+
+
+class TestForgetReportTask(Env):
+    def test_forget_removes_a_clean_merged_closed_agent(self):
+        a = self.open(self.proj)["id"]
+        self.refuse(2, "project-agents", "forget", a)    # not closed
+        ra = self.rec(a)
+        self.report(a, "--state", "question", "--question", "ask", "--text", "q")    # a message for main
+        self.report(a, "--state", "idle")
+        with store.lock():
+            store.queue_message(ra["session_id"], {"session_id": MAIN, "agent_id": None, "name": "m"}, "message", "hi")
+        self.ok("project-agents", "close", a)
+        self.ok("project-agents", "forget", a)
+        self.assertIsNone(self.rec(a))
+        self.assertFalse(os.path.lexists(store.record_path(a)))
+        self.assertFalse(os.path.lexists(store.inbox_dir(ra["session_id"])))
+        self.assertEqual(self.branches(self.proj), [])
+        self.assertFalse(os.path.lexists(ra["cwd"]))
+
+    def test_forget_refuses_a_dirty_worktree_and_keeps_everything(self):
+        a = self.open(self.proj)["id"]
+        self.ok("project-agents", "close", a)
+        with open(os.path.join(self.rec(a)["cwd"], "new.txt"), "w", encoding="utf-8") as fh:
+            fh.write("x")
+        err = self.refuse(2, "project-agents", "forget", a)
+        self.assertIn("not forgotten", err)
+        self.assertIsNotNone(self.rec(a))
+        self.assertEqual(self.branches(self.proj), ["pa/general"])
+
+    def test_forget_of_an_adopted_record_loses_only_files(self):
+        with store.lock():
+            store.write_record(record(1, origin="adopted", state="closed"))
+        self.ok("project-agents", "forget", aid(1))
+        self.assertIsNone(self.rec(aid(1)))
+
+    def test_report_rules(self):
+        with store.lock():
+            store.write_record(record(1, state="closed"))
+        sid = uid(1001)
+        self.refuse(2, "project-agents", "report", "--session", uid(77), "--state", "idle")
+        self.refuse(2, "project-agents", "report", "--session", "x", "--state", "idle")
+        self.refuse(2, "project-agents", "report", "--session", sid, "--state", "working")
+        self.refuse(2, "project-agents", "report", "--session", sid, "--user-input")
+        self.ok("project-agents", "report", "--session", sid, "--state", "closed", "--reason", "exit")
+        self.assertEqual(self.rec(aid(1))["closed_reason"], "exit")
+        with store.lock():
+            store.write_record(record(2))
+        s2 = uid(1002)
+        self.refuse(2, "project-agents", "report", "--session", s2)
+        self.refuse(2, "project-agents", "report", "--session", s2, "--state", "question")
+        self.refuse(2, "project-agents", "report", "--session", s2, "--state", "idle", "--reason", "r")
+        self.ok("project-agents", "report", "--session", s2, "--user-input", "--compacted")
+        rec = self.rec(aid(2))
+        self.assertIsNotNone(rec["user_input_at"])
+        self.assertIsNotNone(rec["compacted_at"])
+        self.ok("project-agents", "report", "--session", s2, "--state", "working")
+        self.assertEqual(self.rec(aid(2))["state"], "working")
+
+    def test_take_task_without_a_file_prints_nothing(self):
+        self.assertEqual(self.ok("project-agents", "take-task", "--session", uid(1001))[0], "")
+        self.refuse(2, "project-agents", "take-task", "--session", "../x")
+
+    def test_status_has_a_driver_line(self):
+        lines = self.ok("project-agents", "status")[0].splitlines()
+        self.assertEqual(lines[-1], "terminal: luneterm %s, protocol 1, control on, version 0.0-fake" % INSTANCE)
+
+
+if __name__ == "__main__":
+    unittest.main()

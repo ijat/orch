@@ -363,6 +363,16 @@ def read_notices(root_session_id):
     return [e for e in map(_notice, _notice_lines(notices_path(root_session_id))) if e is not None]
 
 
+def notice_roots(root_entries, kind, agent, name, text, dedupe=False):
+    """append_notice for every root in [{session_id, …}] (once per session id). Call it under lock()."""
+    seen = set()
+    for entry in root_entries:
+        sid = entry.get("session_id") if isinstance(entry, dict) else None
+        if is_uuid(sid) and sid not in seen:
+            seen.add(sid)
+            append_notice(sid, kind, agent, name, text, dedupe)
+
+
 def append_notice(root_session_id, kind, agent, name, text, dedupe=False):
     """Append a notice to the root's file, which keeps its last NOTICE_KEEP lines. Call it under lock(). With
     `dedupe`, nothing is written when a retained line has the same kind, agent and text. Returns the new notice,
@@ -383,3 +393,123 @@ def append_notice(root_session_id, kind, agent, name, text, dedupe=False):
     make_dir(os.path.dirname(path))
     write_atomic(path, b"".join(line + b"\n" for line in lines))
     return entry
+
+
+# -- task files, permission classes and the inbox ----------------------------------------------------------------
+
+TASK_LIMIT = 64 * 1024              # bytes of UTF-8, for a first task and a message alike
+MESSAGE_KINDS = ("message", "task", "adopted", "check", "check-result")
+CLASSES = {"default": "prompting", "acceptEdits": "prompting", "plan": "prompting", "auto": "prompting",
+           "bypassPermissions": "bypassing"}    # D11 as revised: anything else is unknown
+
+
+def check_text(text):
+    """`text` when it is at most TASK_LIMIT bytes of UTF-8, else OrchError 2 (nothing is ever truncated)."""
+    try:
+        size = len(text.encode("utf-8"))
+    except (AttributeError, UnicodeError):
+        raise OrchError("the text is not valid UTF-8", 2)
+    if size > TASK_LIMIT:
+        raise OrchError("the text is %d bytes; at most %d are allowed (nothing was cut or written)" % (size, TASK_LIMIT), 2)
+    return text
+
+
+def write_task(agent_id, text):
+    """Write the agent's first-task file. Call it under lock()."""
+    data = check_text(text).encode("utf-8")
+    make_dir(root())
+    write_atomic(task_path(agent_id), data)
+
+
+def remove_file(path):
+    """Delete one store file; a missing one is fine. Call it under lock()."""
+    require_write_allowed()
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def take_task(agent_id):
+    """The first-task text, read once and deleted; None when there is none. Call it under lock()."""
+    path = task_path(agent_id)
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return None
+        with open(path, "rb") as fh:
+            data = fh.read(TASK_LIMIT + 1)
+    except FileNotFoundError:
+        return None
+    remove_file(path)
+    try:
+        return data[:TASK_LIMIT].decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def remove_inbox(session_id):
+    """Delete the session's inbox dir and the messages in it. Call it under lock()."""
+    path = inbox_dir(session_id)
+    require_write_allowed()
+    if os.path.islink(path) or (os.path.lexists(path) and not os.path.isdir(path)):
+        os.unlink(path)
+        return
+    if not os.path.isdir(path):
+        return
+    for name in os.listdir(path):
+        full = os.path.join(path, name)
+        if os.path.isdir(full) and not os.path.islink(full):
+            raise OrchError("unexpected directory in %s; nothing more removed" % path, 3)
+        os.unlink(full)
+    os.rmdir(path)
+
+
+def session_class(session_id):
+    """`prompting` or `bypassing` from the session's mode file (pa_gate.note_mode), None when unknown."""
+    try:
+        with open(mode_path(session_id), "rb") as fh:
+            mode = fh.read(64).decode("ascii").strip()
+    except (OSError, UnicodeError, OrchError):
+        return None
+    return CLASSES.get(mode)
+
+
+def _next_seq(folder):
+    seq = 1
+    try:
+        with open(os.path.join(folder, ".next"), "rb") as fh:
+            text = fh.read(32).decode("ascii").strip()
+        if text.isdigit():
+            seq = int(text)
+    except (OSError, UnicodeError):
+        pass
+    try:
+        names = os.listdir(folder)
+    except FileNotFoundError:
+        names = []
+    for name in names:
+        stem = name[:-len(".json")] if name.endswith(".json") else ""
+        if stem.isdigit():
+            seq = max(seq, int(stem) + 1)
+    return seq
+
+
+def queue_message(receiver_session_id, sender, kind, text):
+    """Write `inbox/<receiver>/<seq>.json` (D9: `.next` holds the next seq, never reused). `sender` is
+    {session_id, agent_id, name}; its class is read from its mode file. Call it under lock(). Returns the message."""
+    folder = inbox_dir(receiver_session_id)
+    if kind not in MESSAGE_KINDS:
+        raise OrchError("unknown message kind %.40r" % (kind,), 3)
+    sid = _session(sender.get("session_id"))
+    agent = sender.get("agent_id")
+    if agent is not None:
+        _agent(agent)
+    check_text(text)
+    make_dir(folder)
+    seq = _next_seq(folder)
+    msg = {"v": 1, "seq": seq, "at": timestamp(), "kind": kind, "text": text,
+           "from": {"session_id": sid, "agent_id": agent, "name": clean_text(sender.get("name") or ""),
+                    "class": session_class(sid)}}
+    write_atomic(os.path.join(folder, "%d.json" % seq), (json.dumps(msg, sort_keys=True) + "\n").encode("utf-8"))
+    write_atomic(os.path.join(folder, ".next"), ("%d\n" % (seq + 1)).encode("ascii"))
+    return msg
