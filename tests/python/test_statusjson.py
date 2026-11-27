@@ -498,7 +498,8 @@ class TestQuestionsBlock(Base):
 
     def test_no_questions_file(self):
         q, _ = self.block()
-        self.assertEqual(q, {"counts": {"open": 0, "answered": 0, "assumed": 0, "withdrawn": 0}, "groups": [],
+        self.assertEqual(q, {"counts": {"open": 0, "answered": 0, "assumed": 0, "withdrawn": 0, "waiting": 0,
+                                        "not_needed": 0}, "groups": [],
                              "open_group": None, "open": [], "history": [], "history_total": 0})
 
     def seed(self):
@@ -515,11 +516,13 @@ class TestQuestionsBlock(Base):
     def test_counts_groups_open_group_and_history(self):
         self.seed()
         q, _ = self.block()
-        self.assertEqual(q["counts"], {"open": 3, "answered": 1, "assumed": 1, "withdrawn": 1})
+        self.assertEqual(q["counts"], {"open": 3, "answered": 1, "assumed": 1, "withdrawn": 1, "waiting": 0,
+                                       "not_needed": 0})
         self.assertEqual([(g["group"], g["label"], g["counts"]["open"]) for g in q["groups"]],
                          [("data", "data", 1), (None, "(ungrouped)", 1), ("look", "look", 1)])
-        self.assertEqual(q["groups"][0]["counts"], {"open": 1, "answered": 0, "assumed": 0, "withdrawn": 1})
-        self.assertEqual(q["groups"][2]["counts"], {"open": 1, "answered": 1, "assumed": 0, "withdrawn": 0})
+        none = {"waiting": 0, "not_needed": 0}
+        self.assertEqual(q["groups"][0]["counts"], dict(none, open=1, answered=0, assumed=0, withdrawn=1))
+        self.assertEqual(q["groups"][2]["counts"], dict(none, open=1, answered=1, assumed=0, withdrawn=0))
         # Q1 blocks 2; Q2 is answered; Q3 and Q4 block all and Q3 comes first, so its group is the one listed in full
         self.assertEqual(q["open_group"], "data")
         self.assertEqual([e["id"] for e in q["open"]], ["Q3"])

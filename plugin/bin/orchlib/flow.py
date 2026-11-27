@@ -590,8 +590,8 @@ def digest(task_dir, outcome, rounds, final):
             out.append("  %s (%s, reversible %s)" % (cli.clip(str(r.get("decision")), 70), r.get("role"), str(r.get("reversible")).lower()))
     else:
         out.append("assumed decisions: none")
-    opens = qs.open_ones(task_dir)
-    out.append("open questions: %d" % len(opens))
+    opens, waiting = qs.split_open(qs.load_questions(task_dir))
+    out.append(qs.count_line(len(opens), len(waiting)))
     for q in opens[:3]:
         out.append("  Q%d (blocks %s): %s" % (q.n, q.fields.get("blocks", "all"), cli.clip(q.text, 80)))
     sec = [r for r in journal if kind_of(r) == "auto_security"]

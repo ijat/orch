@@ -1,4 +1,5 @@
 """questions.md: ask, answer, checkpoint. One `## Q<n> — <text>` block per question, edited through the CLI."""
+import json
 import os
 import re
 import sys
@@ -25,6 +26,12 @@ TOPIC_MAX = 60
 LABEL_MAX = 200   # an answer is the label as written; status --json never clips one, so `orch ask` bounds it
 UNGROUPED = "(ungrouped)"                         # the name `orch status --json --question-group` gives questions with no group
 SHOW_MAX = 10                                     # `orch checkpoint --ask` lists the first 10 by sort_key, then the count left
+SHOW_IF = "show if"                               # the field `--show-if` writes: one line of JSON (D7)
+MAX_CONDITIONS = 5
+MAX_ANY = 10                                      # labels in one condition
+HOLD_ON = "Hold on"                               # pauses a question; never a condition
+SHOWN, HIDDEN, NOT_NEEDED = "shown", "hidden", "not_needed"
+ANSWER_RE = re.compile(r"^(.*?)\s*\((\d{4}-\d\d-\d\dT[0-9:]+Z?)\)$", re.S)   # a stored answer and its time
 Option = namedtuple("Option", "label text kind recommended")   # kind: explanation | reason | None (a bare, old option)
 
 
@@ -61,6 +68,34 @@ class Question(object):
         """[(label, recommended)]: labels only, whatever explanation or reason is stored."""
         return [(o.label, o.recommended) for o in self.option_details()]
 
+    @property
+    def answer(self):
+        """The answer text without its `(<UTC>)` suffix; "" when there is none."""
+        raw = self.fields.get("answer", "")
+        m = ANSWER_RE.match(raw)
+        return m.group(1) if m else raw
+
+    def conditions(self):
+        """[(parent n, [labels])] from `- show if:`, all of which must hold. [] when the line is absent or malformed
+        (D8): anything but a list of `{"q": <lower n>, "any": [<label>, ...]}` reads as no condition."""
+        try:
+            data = json.loads(self.fields.get(SHOW_IF) or "[]")
+        except (ValueError, RecursionError):
+            return []
+        if not isinstance(data, list):
+            return []
+        out = []
+        for item in data:
+            if not isinstance(item, dict):
+                return []
+            n, labels = item.get("q"), item.get("any")
+            if type(n) is not int or not 0 < n < self.n:
+                return []
+            if not isinstance(labels, list) or not labels or not all(isinstance(x, str) and x for x in labels):
+                return []
+            out.append((n, labels))
+        return out
+
 
 def questions_path(task_dir):
     return os.path.join(task_dir, "questions.md")
@@ -96,8 +131,64 @@ def load_questions(task_dir):
     return parse(read_lines(task_dir))
 
 
+def is_hold_on(text):
+    return text.strip().lower() == HOLD_ON.lower()
+
+
+def condition_state(parent, parent_state, labels):
+    """What one condition says about its child: SHOWN (it holds), HIDDEN (not decided yet) or NOT_NEEDED (it never
+    can: the parent is withdrawn, missing or itself not needed, or was answered otherwise)."""
+    if parent is None or parent.status == "withdrawn" or parent_state == NOT_NEEDED:
+        return NOT_NEEDED
+    if parent.status not in ("answered", "assumed") or is_hold_on(parent.answer):
+        return HIDDEN
+    chosen = [x.strip() for x in parent.answer.split(MULTI_SEP)] if parent.multi else [parent.answer]
+    return SHOWN if any(c in labels for c in chosen) else NOT_NEEDED
+
+
+def evaluate(questions):
+    """({n: state}, {n: parent n}): each question's visibility (D8) and, for one that is not shown, the parent that
+    decides it: the one a hidden question waits on, or the answered-otherwise (or withdrawn, or missing) one behind a
+    not-needed question, however far up the chain. Ascending ids, since a parent always has the lower one."""
+    by_n, states, causes = {}, {}, {}
+    for q in sorted(questions, key=lambda q: q.n):
+        state, cause = SHOWN, None
+        for n, labels in q.conditions():
+            verdict = condition_state(by_n.get(n), states.get(n), labels)
+            if verdict == NOT_NEEDED:
+                state, cause = NOT_NEEDED, causes[n] if states.get(n) == NOT_NEEDED else n
+                break
+            if verdict == HIDDEN and state == SHOWN:
+                state, cause = HIDDEN, n
+        by_n[q.n], states[q.n] = q, state
+        if cause is not None:
+            causes[q.n] = cause
+    return states, causes
+
+
+def visibility(questions):
+    """{n: "shown" | "hidden" | "not_needed"}, derived on every read and never stored."""
+    return evaluate(questions)[0]
+
+
+def split_open(questions):
+    """(shown, waiting): the open questions that can be answered now and those an earlier answer has yet to decide.
+    An open one that is not needed is in neither."""
+    states = visibility(questions)
+    opens = [q for q in questions if q.status == "open"]
+    return ([q for q in opens if states[q.n] == SHOWN], [q for q in opens if states[q.n] == HIDDEN])
+
+
 def open_ones(task_dir):
-    return [q for q in load_questions(task_dir) if q.status == "open"]
+    return split_open(load_questions(task_dir))[0]
+
+
+def waiting_ones(task_dir):
+    return split_open(load_questions(task_dir))[1]
+
+
+def count_line(shown, waiting):
+    return "open questions: %d%s" % (shown, " (%d waiting on earlier answers)" % waiting if waiting else "")
 
 
 def sort_key(q):
@@ -215,14 +306,68 @@ MULTI_SEP = "|"   # a multi-select answer is the chosen labels joined by `|` (a 
 
 def check_multi_answer(q, text):
     """A multi-select answer must be 1+ distinct option labels of the question, joined by `|`."""
-    if text.strip().lower() == "hold on":   # the pane's Hold on row pauses any question; it is not an option label
-        return "Hold on"
+    if is_hold_on(text):   # the pane's Hold on row pauses any question; it is not an option label
+        return HOLD_ON
     labels = [o.label for o in q.option_details()]
     chosen = [x.strip() for x in text.split(MULTI_SEP)]
     if any(not x for x in chosen) or any(x not in labels for x in chosen) or len(set(chosen)) != len(chosen):
         raise OrchError("Q%d takes several options: answer with distinct option labels joined by `%s` (%s)"
                         % (q.n, MULTI_SEP, " | ".join(labels)), 1)
     return MULTI_SEP.join(chosen)
+
+
+def parse_show_if(raw):
+    """(parent n, value) from one `--show-if "Q7=Label[,Label]"`."""
+    qid, sep, value = raw.partition("=")
+    value = cli.one_line(value)
+    if not sep or not value:
+        raise OrchError("--show-if takes Q<n>=<label>[,<label>], got %r" % raw, 1)
+    return parse_qid(qid), value
+
+
+def condition_labels(parent, value):
+    """The parent labels `value` names: the whole value when it is one of them, else every comma-separated piece.
+    Refused when neither reading fits, or both do (D7)."""
+    labels = [o.label for o in parent.option_details()]
+    pieces = [x.strip() for x in value.split(",")]
+    split = len(pieces) > 1 and all(x in labels for x in pieces)
+    if value in labels and split:
+        raise OrchError("--show-if %r is ambiguous: it is one of Q%d's labels and also several of them joined by `,`"
+                        % (value, parent.n), 1)
+    if value in labels:
+        chosen = [value]
+    elif all(x in labels for x in pieces):
+        chosen = list(dict.fromkeys(pieces))
+    else:
+        raise OrchError("--show-if %r: not an option label of Q%d (%s)" % (value, parent.n, " | ".join(labels)), 1)
+    if any(is_hold_on(x) for x in chosen):
+        raise OrchError("--show-if cannot name `%s`: that answer pauses the question, it decides nothing" % HOLD_ON, 1)
+    if len(chosen) > MAX_ANY:
+        raise OrchError("--show-if names %d labels of Q%d; at most %d" % (len(chosen), parent.n, MAX_ANY), 1)
+    return chosen
+
+
+def resolve_show_if(pairs, questions, group):
+    """([{"q": n, "any": labels}], the child's group) for the parsed `--show-if` pairs against the file's questions.
+    A dependent shares its parents' one group (D9)."""
+    by_n = dict((q.n, q) for q in questions)
+    conditions, groups = [], []
+    for n, value in pairs:
+        parent = by_n.get(n)
+        if parent is None:
+            raise OrchError("--show-if: no question Q%d" % n, 1)
+        if parent.status == "withdrawn":
+            raise OrchError("--show-if: Q%d is withdrawn" % n, 1)
+        if not parent.option_details():
+            raise OrchError("--show-if: Q%d has no options to depend on" % n, 1)
+        conditions.append({"q": n, "any": condition_labels(parent, value)})
+        groups.append(parent.fields.get("group") or None)
+    if len(set(groups)) > 1:
+        raise OrchError("--show-if: the parents are in different groups; a dependent shares one group with all of them", 1)
+    if group is not None and group != groups[0]:
+        raise OrchError("--group %r differs from the parent's group %s; leave --group out to use it"
+                        % (group, repr(groups[0]) if groups[0] else "(none)"), 1)
+    return conditions, groups[0]
 
 
 def cmd_ask(ns, extra):
@@ -264,6 +409,11 @@ def cmd_ask(ns, extra):
             raise OrchError("--assume needs --reversible yes (only a reversible decision may be assumed)", 1)
         if opts and assume not in labels:
             raise OrchError("--assume %r is not one of the option labels" % assume, 1)
+    show_if = [parse_show_if(x) for x in ns.show_if or []]
+    if len(show_if) > MAX_CONDITIONS:
+        raise OrchError("at most %d --show-if conditions" % MAX_CONDITIONS, 1)
+    if show_if and assume is not None:
+        raise OrchError("--show-if cannot be combined with --assume", 1)
     ts = now()
     log_role = role
     cli.log_line(ts, log_role, "x")  # validates the role name before anything is written
@@ -272,13 +422,15 @@ def cmd_ask(ns, extra):
     with TaskLock(task_dir):
         lines = read_lines(task_dir) if os.path.exists(questions_path(task_dir)) else new_file_lines(task_dir)
         n = max([q.n for q in parse(lines)] or [0]) + 1
+        conditions = []
+        if show_if:
+            conditions, group = resolve_show_if(show_if, parse(lines), group)
         if lines and not lines[-1].endswith("\n"):
             lines[-1] += "\n"
         if lines and lines[-1].strip():
             lines.append("\n")
         shown = ["%s%s %s %s" % (o.label, RECOMMENDED if o.recommended else "", "::" if o.kind == "explanation" else "!!",
                                  o.text) for o in opts]
-        open_now = sum(1 for q in parse(lines) if q.status == "open") + (0 if assume is not None else 1)
         block = ["## Q%d — %s\n" % (n, text),
                  "- status: %s\n" % ("assumed" if assume is not None else "open"),
                  "- asked by: %s at %s\n" % (role, ts),
@@ -291,6 +443,8 @@ def cmd_ask(ns, extra):
             block.append("- multi: yes\n")
         if shown:
             block.append("- options: %s\n" % " | ".join(shown))
+        if conditions:
+            block.append("- %s: %s\n" % (SHOW_IF, json.dumps(conditions, ensure_ascii=False)))
         if assume is not None:
             block.append("- answer: %s (%s)\n" % (assume, ts))
         data = None
@@ -305,17 +459,38 @@ def cmd_ask(ns, extra):
                 [("decision", "=", assume), ("reversible", ":=", "true"), ("role", "=", role),
                  ("question", "=", "Q%d: %s" % (n, text))], ts, repo, slug, program, auto_ms)
             data = jr.encode(rec_j)
+        after = parse(lines + block)
+        states, causes = evaluate(after)
+        open_now = sum(len(x) for x in split_open(after))
         what = ("Q%d assumed %s" % (n, assume)) if assume is not None else ("Q%d parked (blocks %s)" % (n, blocks))
         log = cli.log_line(ts, log_role, "question %s: %s" % (what, cli.clip(text, 100)))
         write_atomic(questions_path(task_dir), render_file(task_dir, lines + block), 0o644)
         if data is not None:
             jr.append(os.path.join(task_dir, "journal.jsonl"), data)
         cli.append_log(task_dir, log)
-    print("Q%d %s%s" % (n, "assumed " + assume if assume is not None else "open", "" if assume is not None else " (blocks %s)" % blocks))
+    if not conditions:
+        print("Q%d %s" % (n, "assumed " + assume if assume is not None else "open (blocks %s)" % blocks))
+    elif states[n] == SHOWN:
+        print("Q%d open (blocks %s; shown now)" % (n, blocks))
+    elif states[n] == HIDDEN:
+        print("Q%d waits on Q%d (blocks %s)" % (n, causes[n], blocks))
+    else:
+        print("Q%d not needed (Q%d was answered otherwise)" % (n, causes[n]))
     if open_now >= OPEN_WARN:
         sys.stderr.write("warning: %d open questions are parked; group them (--group), merge duplicates or ask in "
                          "text before parking more\n" % open_now)
     return 0
+
+
+def check_shown(lines, answered):
+    """Refuse an answer to a question that is not shown once all of this call's answers are in `lines`: nothing is
+    written unless every one of `answered` is shown (D8)."""
+    states, causes = evaluate(parse(lines))
+    for n in answered:
+        if states[n] == HIDDEN:
+            raise OrchError("Q%d waits on Q%d; nothing written" % (n, causes[n]), 1)
+        if states[n] == NOT_NEEDED:
+            raise OrchError("Q%d is not needed; nothing written" % n, 1)
 
 
 def cmd_answer(ns, extra):
@@ -349,6 +524,7 @@ def cmd_answer(ns, extra):
             set_field(lines, q, "status", "answered")
             q = [x for x in parse(lines) if x.n == n][0]
             set_field(lines, q, "answer", "%s (%s)" % (text, ts))
+            check_shown(lines, [n])
             log = cli.log_line(ts, "orchestrator", "question Q%d answered: %s" % (n, cli.clip(text, 100)))
         write_atomic(questions_path(task_dir), render_file(task_dir, lines), 0o644)
         cli.append_log(task_dir, log)
@@ -426,6 +602,7 @@ def cmd_answers(ns, extra):
                 journal.append(jr.encode(rec))
             else:
                 log += cli.log_line(ts, "orchestrator", "question Q%d answered: %s" % (n, cli.clip(text, 100)))
+        check_shown(lines, [n for n, _ in pairs])
         write_atomic(questions_path(task_dir), render_file(task_dir, lines), 0o644)
         for data in journal:
             jr.append(os.path.join(task_dir, "journal.jsonl"), data)
@@ -442,30 +619,37 @@ def cmd_checkpoint(ns, extra):
     schema = jr.load_schema()
     ts = now()
     with TaskLock(task_dir):
-        opens = sorted(open_ones(task_dir), key=sort_key)
-        shown = opens[:SHOW_MAX] if ns.ask else []
+        every = load_questions(task_dir)
+        opens, waiting = (sorted(part, key=sort_key) for part in split_open(every))
+        listed = opens[:SHOW_MAX] if ns.ask else []
         spath = cli.status_path(task_dir)
         status = st.Status.load(spath) if os.path.exists(spath) else None
         program, auto_ms = cli.program_info(status) if status else (False, None)
         rec, _ = jr.build_record(schema, "checkpoint",
-                                 [("questions", ":=", str(len(opens))), ("asked", ":=", "true" if shown else "false")],
+                                 [("questions", ":=", str(len(opens))), ("asked", ":=", "true" if listed else "false")],
                                  ts, repo, slug, program, auto_ms)
         jr.append(os.path.join(task_dir, "journal.jsonl"), jr.encode(rec))
     if not opens:
         print("checkpoint: 0 open questions")
-        return 0
-    if not ns.ask:
+    elif not ns.ask:
         print("checkpoint: %d open question%s" % (len(opens), "" if len(opens) == 1 else "s"))
         for q in opens[:8]:
             print("  Q%d (blocks %s): %s" % (q.n, q.fields.get("blocks", "all"), cli.clip(q.text, 100)))
-        return 0
-    print("checkpoint: %d open, %d shown in orch-pane. The panel is where the user answers: do not repeat the questions "
-          "or their options in text, and do not open a dialog; end the turn." % (len(opens), len(shown)))
-    for q in shown:
-        print("  Q%d (blocks %s%s): %s" % (q.n, q.fields.get("blocks", "all") or "all", ", multi" if q.multi else "",
-                                          q.fields.get("topic") or cli.clip(q.text, TOPIC_MAX)))
-    if len(opens) > len(shown):
-        print("%d more stay parked." % (len(opens) - len(shown)))
+    else:
+        print("checkpoint: %d open, %d shown in orch-pane. The panel is where the user answers: do not repeat the questions "
+              "or their options in text, and do not open a dialog; end the turn." % (len(opens), len(listed)))
+        for q in listed:
+            print("  Q%d (blocks %s%s): %s" % (q.n, q.fields.get("blocks", "all") or "all", ", multi" if q.multi else "",
+                                              q.fields.get("topic") or cli.clip(q.text, TOPIC_MAX)))
+        if len(opens) > len(listed):
+            print("%d more stay parked." % (len(opens) - len(listed)))
+    if ns.ask:
+        if waiting:
+            print("%d wait on earlier answers; their steps stay blocked." % len(waiting))
+    else:
+        causes = evaluate(every)[1]
+        for q in waiting[:8]:
+            print("  Q%d waits on Q%d (blocks %s)" % (q.n, causes[q.n], q.fields.get("blocks", "all")))
     return 0
 
 
@@ -482,6 +666,9 @@ def register(add):
     sp.add_argument("--reversible", default=None, help="yes | no | unknown (default)")
     sp.add_argument("--assume", default=None, help="take this option now (needs --reversible yes)")
     sp.add_argument("--multi", action="store_true", help="the user may pick several options; the answer is the labels joined by `|`")
+    sp.add_argument("--show-if", dest="show_if", action="append", default=None, metavar="Q<n>=<label>",
+                    help="ask this only when an earlier question was answered with that option (`Q7=A,B`: any of them); "
+                         "repeatable (all must hold); the question takes its parents' group")
     sp.add_argument("--as", dest="as_role", default=None)
 
     sp = add("answer", cmd_answer, "resolve a question")

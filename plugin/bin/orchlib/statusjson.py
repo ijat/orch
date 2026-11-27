@@ -34,8 +34,9 @@ QUESTIONS_BUDGET = 236000    # bytes of the printed questions block; the history
 TIGHT_ENTRY = 500            # the most bytes a history entry at its tightest clips takes in the printed JSON
 LABEL_SAFETY = 1000          # a read-side guard only: `orch ask` refuses a label over questions.LABEL_MAX
 QUESTION_STATUSES = ("open", "answered", "assumed", "withdrawn")
+COUNT_KEYS = QUESTION_STATUSES + ("waiting", "not_needed")   # `open` counts the shown ones; the others split off it
+OPEN_COUNT = {qs.SHOWN: "open", qs.HIDDEN: "waiting", qs.NOT_NEEDED: "not_needed"}
 ASKED_RE = re.compile(r"^(.*?)\s+at\s+(\S+)$")
-ANSWER_RE = re.compile(r"^(.*?)\s*\((\d{4}-\d\d-\d\dT[0-9:]+Z?)\)$", re.S)
 ALL_DONE_STATES = ("reviewing", "awaiting_merge")   # a review or the merge gate comes after the last step
 STEP_ID_RE = re.compile(r"^(\d+)(.*)$")
 MS_ROW_RE = re.compile(r"^M?(\d+)$")
@@ -371,11 +372,19 @@ def json_cell(value, limit):
     return "".join(kept).rstrip() + "\u2026"
 
 
-def question_entry(q, detail="full", tight=False, shrink=None):
-    """One question for the pane. `detail` shrinks an entry once the list's byte budget is spent: `full`; `compact`
-    (no options, clipped text and answer); `minimal` (id, status, a short text, group and blocks only); and, for the
-    answered history only, `history` (no options, reversible, blocks or asker, but the answer, its time and the topic: the
-    pane shows and searches them on every page). Every key is always present, so a consumer reads all four the same way.
+def show_if_entry(q):
+    """`show_if` for the pane: the same labels the parent's options carry, whatever the detail level (the pane
+    matches an answer or a draft against them), clamped to the limits `orch ask` enforces."""
+    return [{"id": "Q%d" % n, "any": [db.cell(x, LABEL_SAFETY) for x in labels[:qs.MAX_ANY]]}
+            for n, labels in q.conditions()[:qs.MAX_CONDITIONS]]
+
+
+def question_entry(q, state, detail="full", tight=False, shrink=None):
+    """One question for the pane, with its visibility `state` (questions.visibility). `detail` shrinks an entry once
+    the list's byte budget is spent: `full`; `compact` (no options, clipped text and answer); `minimal` (id, status, a
+    short text, group and blocks only); and, for the answered history only, `history` (no options, reversible, blocks or
+    asker, but the answer, its time and the topic: the pane shows and searches them on every page). Every key is always
+    present, so a consumer reads all four the same way.
     A label is never clipped (`orch ask` refuses one over LABEL_MAX, and an answer is the label as written); the text
     limits are generous, and `fit`'s byte budget bounds the payload. `tight` is a `history` entry the budget has no room
     for at the usual clips: answer, topic and text stay, shortened to a fixed number of printed bytes, and so does
@@ -390,15 +399,15 @@ def question_entry(q, detail="full", tight=False, shrink=None):
                 asked_by, asked = db.cell(m.group(1), 60), db.cell(m.group(2), 32)
         raw = q.fields.get("answer", "")
         if raw:
-            cut = (lambda v: json_cell(v, 48)) if tight else (lambda v: db.cell(v, {"full": 1000, "history": 160, "compact": 50}[detail]))
-            m = ANSWER_RE.match(raw)
+            cut = (lambda v: json_cell(v, 36)) if tight else (lambda v: db.cell(v, {"full": 1000, "history": 160, "compact": 50}[detail]))
+            m = qs.ANSWER_RE.match(raw)
             answer, answered = (cut(m.group(1)), db.cell(m.group(2), 32)) if m else (cut(raw), None)
     long_text = (lambda v: json_cell(v, shrink)) if shrink else (lambda v: db.cell(v, 2000))
     options = [{"label": db.cell(o.label, LABEL_SAFETY), "text": long_text(o.text), "kind": o.kind,
                 "recommended": o.recommended} for o in q.option_details()] if full else []
     text_max = {"full": 2000, "history": 80, "compact": 100, "minimal": 60}[detail]
     if tight:
-        text, topic, group = json_cell(q.text, 30), json_cell(q.fields.get("topic"), 24), json_cell(q.fields.get("group"), 16)
+        text, topic, group = json_cell(q.text, 18), json_cell(q.fields.get("topic"), 16), json_cell(q.fields.get("group"), 12)
     elif detail == "minimal":
         text, topic, group = json_cell(q.text, text_max), None, json_cell(q.fields.get("group"), 60)
     else:
@@ -409,7 +418,8 @@ def question_entry(q, detail="full", tight=False, shrink=None):
             "multi": q.multi,
             "blocks": (json_cell if detail == "minimal" else db.cell)(q.fields.get("blocks"), 60) if detail != "history" else None,
             "asked_by": asked_by, "asked": asked,
-            "options": options, "answer": answer, "answered": answered, "detail": detail}
+            "options": options, "answer": answer, "answered": answered, "detail": detail,
+            "show_if": show_if_entry(q), "visibility": state}
 
 
 def printed_size(value):
@@ -417,7 +427,13 @@ def printed_size(value):
     return len(text) + 6 * text.count("\n")   # an entry sits about six levels deep in the printed block
 
 
-def fit(questions, skip=0, tail=None, full_budget=FULL_BUDGET, total=None):
+def tight_size(q):
+    """The most a tight history entry takes: TIGHT_ENTRY, plus its `show_if`, which is never clipped further."""
+    cond = show_if_entry(q)
+    return TIGHT_ENTRY + (printed_size({"show_if": cond}) if cond else 0)
+
+
+def fit(questions, states, skip=0, tail=None, full_budget=FULL_BUDGET, total=None):
     """Entries in order: full while the list has spent under FULL_BUDGET bytes, compact up to COMPACT_BUDGET, then
     minimal. Nothing is dropped, so at 200 questions the list is still complete and bounded. A full entry that would
     pass the budget (a question with huge options) gives way to the next level, unless it is the first of the window.
@@ -426,23 +442,27 @@ def fit(questions, skip=0, tail=None, full_budget=FULL_BUDGET, total=None):
     an entry takes the tight clips once the list would otherwise pass `total` bytes with every later entry tight."""
     out, used = [], 0
     level = lambda: "full" if used < full_budget else tail or ("compact" if used < COMPACT_BUDGET else "minimal")   # noqa: E731
+    reserve = [tight_size(q) for q in questions] if tail and total is not None else []
+    later = sum(reserve)
     for i, q in enumerate(questions):
+        later -= reserve[i] if reserve else 0
+        state = states[q.n]
         if i < skip:
-            out.append(question_entry(q, "minimal"))
+            out.append(question_entry(q, state, "minimal"))
             continue
         detail = level()
-        entry = question_entry(q, detail)
+        entry = question_entry(q, state, detail)
         size = printed_size(entry)
         if detail == "full" and used > 0 and used + size > full_budget:
             used = full_budget
             detail = level()
-            entry = question_entry(q, detail)
+            entry = question_entry(q, state, detail)
             size = printed_size(entry)
         if detail == "full" and size > full_budget:      # the first of the window, whole but for its longest texts
-            entry = question_entry(q, "full", shrink=max(120, full_budget // (len(entry["options"]) + 1) // 2))
+            entry = question_entry(q, state, "full", shrink=max(120, full_budget // (len(entry["options"]) + 1) // 2))
             size = printed_size(entry)
-        if tail and total is not None and used + size + (len(questions) - i - 1) * TIGHT_ENTRY > total:
-            entry = question_entry(q, tail, tight=True)
+        if reserve and used + size + later > total:
+            entry = question_entry(q, state, tail, tight=True)
             size = printed_size(entry)
         used += size
         out.append(entry)
@@ -450,41 +470,44 @@ def fit(questions, skip=0, tail=None, full_budget=FULL_BUDGET, total=None):
 
 
 def empty_questions():
-    return {"counts": dict.fromkeys(QUESTION_STATUSES, 0), "groups": [], "open_group": None, "open": [],
+    return {"counts": dict.fromkeys(COUNT_KEYS, 0), "groups": [], "open_group": None, "open": [],
             "history": [], "history_total": 0}
 
 
 def questions_block(task_dir, group=None, skip=0):
-    """Counts by status and by group, the open questions of one group in full (the group of the first open question
-    by sort_key, or `group`; full from the `skip`-th on), and the newest HISTORY_MAX answered or assumed ones."""
+    """Counts by status and by group, the open questions of one group in full (the group of the first shown open
+    question by sort_key, or `group`; full from the `skip`-th on; hidden and not-needed ones are listed too, flagged by
+    `visibility`), and the newest HISTORY_MAX answered or assumed ones."""
     out = empty_questions()
     data = db.read_file(os.path.join(task_dir, "questions.md"))
     if data is None:
         return out
     every = qs.parse(st.split_lines(decode_text(data)))
     label = lambda q: q.fields.get("group") or qs.UNGROUPED   # noqa: E731
+    states = qs.visibility(every)
     opens = sorted((q for q in every if q.status == "open"), key=qs.sort_key)
     by_group = {}
     for q in every:
-        status = q.status or "unknown"
+        status = OPEN_COUNT[states[q.n]] if q.status == "open" else q.status or "unknown"
         out["counts"][status] = out["counts"].get(status, 0) + 1
-        by_group.setdefault(label(q), dict.fromkeys(QUESTION_STATUSES, 0))
+        by_group.setdefault(label(q), dict.fromkeys(COUNT_KEYS, 0))
         by_group[label(q)][status] = by_group[label(q)].get(status, 0) + 1
-    first = [label(q) for q in opens]
+    shown = [label(q) for q in opens if states[q.n] == qs.SHOWN]
+    first = shown + [label(q) for q in opens if states[q.n] == qs.HIDDEN]
     names = sorted(by_group, key=lambda g: (first.index(g) if g in first else len(first), g))
     out["groups"] = [{"group": None if g == qs.UNGROUPED else g, "label": g, "counts": by_group[g]} for g in names]
-    chosen = group if group is not None else (first[0] if first else None)
+    chosen = group if group is not None else (shown[0] if shown else None)
     out["open_group"] = chosen
     if chosen is not None:
-        out["open"] = fit([q for q in opens if label(q) == chosen], skip)
+        out["open"] = fit([q for q in opens if label(q) == chosen], states, skip)
     done = [q for q in every if q.status in ("answered", "assumed")]
     out["history_total"] = len(done)
 
     def when(q):
-        m = ANSWER_RE.match(q.fields.get("answer", "")) or ASKED_RE.match(q.fields.get("asked by", ""))
+        m = qs.ANSWER_RE.match(q.fields.get("answer", "")) or ASKED_RE.match(q.fields.get("asked by", ""))
         return (m.group(2) if m else "", q.n)
-    out["history"] = fit(sorted(done, key=when, reverse=True)[:HISTORY_MAX], tail="history", full_budget=HISTORY_FULL_BUDGET,
-                         total=max(0, QUESTIONS_BUDGET - printed_size(out)))
+    out["history"] = fit(sorted(done, key=when, reverse=True)[:HISTORY_MAX], states, tail="history",
+                         full_budget=HISTORY_FULL_BUDGET, total=max(0, QUESTIONS_BUDGET - printed_size(out)))
     return out
 
 
@@ -599,7 +622,7 @@ def register(add):
     sp = add("status", cmd_status, "read-only JSON of each active task's progress (for the orch-pane mod)")
     sp.add_argument("--json", dest="json_out", action="store_true")
     sp.add_argument("--question-group", default=None,
-                    help="return this group's open questions in full (default: the group of the first open question; "
+                    help="return this group's open questions in full (default: the group of the first shown open question; "
                          "%s names the ones with no group)" % qs.UNGROUPED)
     sp.add_argument("--question-skip", type=int, default=0, metavar="N",
                     help="in that group, the first N open questions come as minimal entries and the full ones start at "

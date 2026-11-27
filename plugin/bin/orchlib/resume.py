@@ -138,8 +138,8 @@ def packet(task_dir):
             roles.append("  %s | %s | %s | %s" % (role, row.get("state", ""), cli.clip(row.get("step", ""), 30), cli.clip(row.get("notes", ""), 60)))
     except OrchError as exc:
         roles = ["  unreadable (%s)" % str(exc).split(";")[0]]
-    opens = qs.open_ones(task_dir)
-    qlines = ["open questions: %d" % len(opens)]
+    opens, waiting = qs.split_open(qs.load_questions(task_dir))
+    qlines = [qs.count_line(len(opens), len(waiting))]
     for q in sorted(opens, key=qs.sort_key)[:4]:
         qlines.append("  Q%d (blocks %s): %s" % (q.n, q.fields.get("blocks", "all"), cli.clip(q.text, 90)))
     logs = ["log (last 8):"] + ["  " + cli.clip(l, 140) for l in cli.last_log_lines(task_dir, 8)]

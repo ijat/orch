@@ -373,19 +373,12 @@ def cmd_journal(ns, extra):
 
 
 def open_questions(task_dir):
-    path = os.path.join(task_dir, "questions.md")
-    if not os.path.exists(path):
+    """The open questions that can be answered now (`questions.open_ones`); 0 when they cannot be read."""
+    from . import questions  # here, not at the top: it imports this module
+    try:
+        return len(questions.open_ones(task_dir))
+    except Exception:
         return 0
-    count, in_q, opened = 0, False, False
-    with open(path, encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            if re.match(r"^## Q\d+\b", line):
-                if in_q and opened:
-                    count += 1
-                in_q, opened = True, False
-            elif in_q and re.match(r"^- status:\s*open\b", line):
-                opened = True
-    return count + (1 if in_q and opened else 0)
 
 
 def last_log_lines(task_dir, n):
