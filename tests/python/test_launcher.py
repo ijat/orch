@@ -169,5 +169,39 @@ class Launcher(unittest.TestCase):
         self.assertEqual(len(r.stdout.splitlines()), 3)
 
 
+@unittest.skipUnless(os.name == "nt", "Windows only: CreateProcess searches the current directory before PATH")
+class WindowsCwdLookup(unittest.TestCase):
+    """A cloned repository's git.exe / sh.bat at its root must never be run by orch (it runs with the repo as cwd)."""
+
+    def test_orch_never_runs_git_or_sh_from_the_current_directory(self):
+        tmp = tempfile.mkdtemp(prefix="orch-cwd-lookup-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        hostname = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "hostname.exe")
+        shutil.copyfile(hostname, os.path.join(tmp, "git.exe"))         # prints the host name, never "git version"
+        marker = os.path.join(tmp, "sh-ran")
+        with open(os.path.join(tmp, "sh.bat"), "w", newline="\r\n") as fh:
+            fh.write('@echo off\necho planted> "%s"\n' % marker)
+        code = ("import shutil, sys\nsys.path.insert(0, sys.argv[1])\nfrom orchlib import docs\n"
+                "print(docs.git(None, '--version').stdout.strip())\nprint(shutil.which('sh'))\n")
+        # the control: without orchlib's switch the same lookups do find the planted files (the plant works)
+        bare = subprocess.run([sys.executable, "-I", "-c", "import shutil, subprocess\nprint(shutil.which('sh'))\n"
+                               "print(subprocess.run(['git', '--version'], capture_output=True, text=True).stdout.strip())"],
+                              cwd=tmp, capture_output=True, encoding="utf-8", errors="replace", timeout=60,
+                              env={k: v for k, v in os.environ.items() if k != "NoDefaultCurrentDirectoryInExePath"})
+        self.assertIn("SH.BAT", bare.stdout.upper().replace("\\", "/"), "the plant is not found by a bare lookup: " + bare.stdout)
+        r = subprocess.run([sys.executable, "-I", "-c", code, BIN], cwd=tmp, capture_output=True, encoding="utf-8",
+                           errors="replace", timeout=60,
+                           env={k: v for k, v in os.environ.items() if k != "NoDefaultCurrentDirectoryInExePath"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        git_line, sh_line = r.stdout.splitlines()[:2]
+        self.assertTrue(git_line.startswith("git version"), git_line)
+        self.assertFalse(os.path.normcase(sh_line).startswith(os.path.normcase(tmp)), sh_line)
+        self.assertFalse(os.path.exists(marker))
+        v = subprocess.run(shexec.argv([os.path.join(BIN, "orch"), "--version"]), cwd=tmp, capture_output=True,
+                           encoding="utf-8", errors="replace", timeout=60)
+        self.assertEqual((v.returncode, v.stdout.split()[:1]), (0, ["orch"]), v.stderr)
+        self.assertFalse(os.path.exists(marker))
+
+
 if __name__ == "__main__":
     unittest.main()
