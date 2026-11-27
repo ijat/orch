@@ -1,0 +1,206 @@
+"""pa_worktree: a project agent's worktree and branch, made from the main checkout's branch and removed only by git's
+non-forcing rules (temp repos only)."""
+import os
+import unittest
+from unittest import mock
+
+import pa_testbase
+from pa_testbase import PABase
+
+from orchlib import pa_worktree
+from orchlib.paths import OrchError
+
+
+class WorktreeBase(PABase):
+    def setUp(self):
+        PABase.setUp(self)
+        self.repo = self.make_repo()
+        self.path = os.path.join(self.repo, ".claude", "worktrees", "pa-x")
+
+    def state(self):
+        """What a refusal must leave alone: the branch list, the worktree list and whether the path is there."""
+        return (self.git(self.repo, "branch", "--list"), self.git(self.repo, "worktree", "list", "--porcelain"),
+                os.path.lexists(self.path))
+
+    def rec(self, made, **fields):
+        rec = pa_testbase.record(1, repo_root=self.repo, task="x", worktree=made, cwd=made["path"], state="closed")
+        rec.update(fields)
+        return rec
+
+    def write(self, path, text):
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+
+
+class TestCreate(WorktreeBase):
+    def test_create_makes_path_and_branch_from_the_current_branch(self):
+        self.git(self.repo, "checkout", "-q", "-b", "dev")
+        made = pa_worktree.create(self.repo, "x")
+        self.assertEqual(made, {"path": self.path, "branch": "pa/x", "base": "dev"})
+        self.assertTrue(os.path.isfile(os.path.join(self.path, "a.txt")))
+        self.assertEqual(self.git(self.path, "symbolic-ref", "--short", "HEAD"), "pa/x")
+        self.assertEqual(self.git(self.repo, "rev-parse", "pa/x"), self.git(self.repo, "rev-parse", "dev"))
+
+    def test_existing_branch_without_record_is_refused(self):
+        self.git(self.repo, "branch", "pa/x")
+        before = self.state()
+        with self.assertRaises(OrchError) as cm:
+            pa_worktree.create(self.repo, "x")
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("no project agent owns it", str(cm.exception))
+        self.assertEqual(self.state(), before)
+
+    def test_existing_path_without_record_is_refused(self):
+        os.makedirs(self.path)
+        self.write(os.path.join(self.path, "keep"), "mine\n")
+        before = self.state()
+        with self.assertRaises(OrchError) as cm:
+            pa_worktree.plan(self.repo, "x")
+        self.assertEqual(cm.exception.code, 2)
+        with self.assertRaises(OrchError):
+            pa_worktree.create(self.repo, "x")
+        self.assertEqual(self.state(), before)
+        self.assertEqual(os.listdir(self.path), ["keep"])
+
+    def test_existing_ones_owned_by_a_record_are_named_not_refused(self):
+        made = pa_worktree.create(self.repo, "x")
+        p = pa_worktree.plan(self.repo, "x", [self.rec(made)])
+        self.assertEqual(p["owner"], pa_testbase.aid(1))
+        with self.assertRaises(OrchError) as cm:   # create never reuses one
+            pa_worktree.create(self.repo, "x", [self.rec(made)])
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_detached_head_is_refused(self):
+        self.git(self.repo, "checkout", "-q", "--detach")
+        before = self.state()
+        with self.assertRaises(OrchError) as cm:
+            pa_worktree.create(self.repo, "x")
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("no branch checked out", str(cm.exception))
+        self.assertEqual(self.state(), before)
+
+    def test_bad_key_is_refused_before_git(self):
+        with mock.patch.object(pa_worktree, "_git", side_effect=AssertionError("git ran")):
+            for key in ("../x", "X", "", "a/b"):
+                with self.assertRaises(OrchError) as cm:
+                    pa_worktree.plan(self.repo, key)
+                self.assertEqual(cm.exception.code, 2)
+
+    def test_docs_link_runs_only_when_agent_docs_is_on(self):
+        calls = []
+        with mock.patch.object(pa_worktree, "_docs_link", side_effect=lambda wt: calls.append(wt) or (True, "")):
+            pa_worktree.create(self.repo, "x")
+            self.assertEqual(calls, [])
+            self.ok("setting", "set", "agent_docs", "on")
+            pa_worktree.create(self.repo, "y")
+        self.assertEqual(calls, [os.path.join(self.repo, ".claude", "worktrees", "pa-y")])
+
+    def test_docs_link_failure_is_a_warning(self):
+        self.ok("setting", "set", "agent_docs", "on")
+        with mock.patch.object(pa_worktree, "_docs_link", return_value=(False, "boom")), \
+                mock.patch.object(pa_worktree, "warn_stderr") as warn:
+            made = pa_worktree.create(self.repo, "x")
+        self.assertTrue(os.path.isdir(made["path"]))
+        warn.assert_called_once()
+        self.assertIn("boom", warn.call_args[0][0])
+
+
+class TestForget(WorktreeBase):
+    def setUp(self):
+        WorktreeBase.setUp(self)
+        self.made = pa_worktree.create(self.repo, "x")
+
+    def refused(self, rec, expect):
+        before = self.state()
+        reason = pa_worktree.check_forget(rec) or pa_worktree.remove(rec)
+        self.assertIsNotNone(reason)
+        self.assertIn(expect, reason)
+        self.assertEqual(self.state(), before)
+        self.assertTrue(os.path.isdir(self.path))
+        self.assertIn("pa/x", self.git(self.repo, "branch", "--list", "pa/x"))
+
+    def test_dirty_tracked_file_is_refused(self):
+        self.write(os.path.join(self.path, "a.txt"), "changed\n")
+        self.refused(self.rec(self.made), "modified or untracked")
+
+    def test_untracked_file_is_refused(self):
+        self.write(os.path.join(self.path, "new.txt"), "new\n")
+        self.refused(self.rec(self.made), "modified or untracked")
+
+    def test_unmerged_branch_is_refused(self):
+        self.write(os.path.join(self.path, "b.txt"), "b\n")
+        self.git(self.path, "add", "b.txt")
+        self.git(self.path, "commit", "-q", "-m", "on pa/x")
+        with mock.patch.object(pa_worktree, "_git", wraps=pa_worktree._git) as git:
+            self.refused(self.rec(self.made), "not fully merged")
+        self.assertFalse(any(c.args[1:2] in (("worktree",), ("branch",)) for c in git.call_args_list))
+
+    def test_clean_merged_one_goes(self):
+        rec = self.rec(self.made)
+        self.assertIsNone(pa_worktree.check_forget(rec))
+        self.assertIsNone(pa_worktree.remove(rec))
+        self.assertFalse(os.path.lexists(self.path))
+        self.assertEqual(self.git(self.repo, "branch", "--list", "pa/x"), "")
+        self.assertEqual(self.git(self.repo, "branch", "--list", "main").strip("* "), "main")
+
+    def test_merged_after_a_commit_goes(self):
+        self.write(os.path.join(self.path, "b.txt"), "b\n")
+        self.git(self.path, "add", "b.txt")
+        self.git(self.path, "commit", "-q", "-m", "on pa/x")
+        self.git(self.repo, "merge", "-q", "--no-ff", "--no-edit", "pa/x")
+        rec = self.rec(self.made)
+        self.assertIsNone(pa_worktree.check_forget(rec))
+        self.assertIsNone(pa_worktree.remove(rec))
+        self.assertEqual(self.git(self.repo, "branch", "--list", "pa/x"), "")
+
+    def test_another_dir_is_refused_before_any_git_call(self):
+        other = dict(self.made, path=os.path.join(self.tmp, "elsewhere"))
+        for bad in (self.rec(other), self.rec(dict(self.made, branch="main")), self.rec(self.made, task="y")):
+            with mock.patch.object(pa_worktree, "_git", side_effect=AssertionError("git ran")):
+                self.assertIn("nothing removed", pa_worktree.check_forget(bad))
+                self.assertIn("nothing removed", pa_worktree.remove(bad))
+        self.assertTrue(os.path.isdir(self.path))
+
+    def test_missing_path_skips_worktree_remove(self):
+        rec = self.rec(self.made)
+        with mock.patch.object(pa_worktree.os.path, "lexists", return_value=False), \
+                mock.patch.object(pa_worktree, "_git", wraps=pa_worktree._git) as git:
+            reason = pa_worktree.remove(rec)
+        self.assertEqual([c.args[1:3] for c in git.call_args_list], [("branch", "-d")])
+        self.assertIsNotNone(reason)   # git still has the worktree checked out on pa/x: refused verbatim, not forced
+        self.assertTrue(os.path.isdir(self.path))
+
+    def test_no_forcing_argument_is_ever_passed(self):
+        rec = self.rec(self.made)
+        with mock.patch.object(pa_worktree, "_git", wraps=pa_worktree._git) as git:
+            pa_worktree.check_forget(rec)
+            pa_worktree.remove(rec)
+        for c in git.call_args_list:
+            for a in c.args[1:]:
+                self.assertNotIn(a, ("-D", "--force", "-f", "prune", "reset", "checkout", "clean"))
+
+
+class TestDocsLinkEndToEnd(WorktreeBase):
+    def test_create_links_claude_md_and_forget_still_removes(self):
+        store = os.path.join(self.tmp, "store")
+        entry = os.path.join(store, os.path.basename(self.repo))
+        os.makedirs(entry)
+        self.write(os.path.join(entry, "CLAUDE.md"), "rules\n")
+        self.write(os.path.join(entry, ".links"), "CLAUDE.md\n")
+        os.environ["AGENTDOCS_STORE"] = store
+        self.ok("setting", "set", "agent_docs", "on")
+        made = pa_worktree.create(self.repo, "x")
+        link = os.path.join(made["path"], "CLAUDE.md")
+        self.assertTrue(os.path.islink(link))
+        self.assertEqual(os.path.realpath(link), os.path.realpath(os.path.join(entry, "CLAUDE.md")))
+        self.assertEqual(self.git(made["path"], "status", "--porcelain"), "")
+        rec = self.rec(made)
+        self.assertIsNone(pa_worktree.check_forget(rec))
+        self.assertIsNone(pa_worktree.remove(rec))
+        self.assertFalse(os.path.lexists(made["path"]))
+        self.assertEqual(self.git(self.repo, "branch", "--list", "pa/x"), "")
+        self.assertTrue(os.path.isfile(os.path.join(entry, "CLAUDE.md")))
+
+
+if __name__ == "__main__":
+    unittest.main()
