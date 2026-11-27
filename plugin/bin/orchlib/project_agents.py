@@ -35,6 +35,7 @@ it across their bounded `ctl` calls. `poll` reads without it and takes it only t
 import json
 import os
 import re
+import secrets
 import sys
 import uuid
 
@@ -304,6 +305,12 @@ def _cap_check(records, roots, repo, key):
         raise OrchError(text, 3)
 
 
+def _reservation():
+    """The token of one open's reservation: written only by phase A, so phase C and the undo can tell their own
+    reservation from a later one, whatever state the agent has reported since."""
+    return secrets.token_hex(8)
+
+
 def _new_record(repo, key, caller, my_repo, me, root, instance, made):
     name = terminal.clean_name("%s: %s" % (os.path.basename(repo), key), terminal.TITLE_CAP)
     return {"v": 1, "id": pa_store.new_agent_id(), "repo_root": repo, "task": key, "session_id": str(uuid.uuid4()),
@@ -311,7 +318,7 @@ def _new_record(repo, key, caller, my_repo, me, root, instance, made):
             "worktree": {"path": made["path"], "branch": made["branch"], "base": made["base"]},
             "root": {"session_id": root["session_id"], "repo_root": root["repo_root"]},
             "terminal": {"kind": "luneterm", "instance": instance, "tab_id": None, "group": _group_name(root),
-                         "prev_group": None, "by_orch": True},
+                         "prev_group": None, "by_orch": True, "reservation": _reservation()},
             "owners": [_owner_entry(caller, my_repo, me)], "state": "starting", "state_at": pa_store.timestamp(),
             "question": None, "user_input_at": None, "served_at": None, "compacted_at": None, "closed_reason": None,
             "close_blocked": None}
@@ -365,7 +372,8 @@ def _phase_a(ns, caller, repo, key, text, drv, um_before, moves):
         root = rec["root"] or roots[0]
         rec["root"] = {"session_id": root["session_id"], "repo_root": root["repo_root"]}
         rec["terminal"] = {"kind": "luneterm", "instance": drv.instance, "tab_id": None,
-                           "group": _group_name(rec["root"]), "prev_group": None, "by_orch": True}
+                           "group": _group_name(rec["root"]), "prev_group": None, "by_orch": True,
+                           "reservation": _reservation()}
         _add_owner(rec, caller, my_repo, me)
         _set_state(rec, "starting")
         rec.update({"closed_reason": None, "close_blocked": None, "question": None})
@@ -387,34 +395,47 @@ def _phase_a(ns, caller, repo, key, text, drv, um_before, moves):
 
 
 def _ours(cur, rec):
-    """Whether `cur` (read again) is still the reservation `rec` this call made."""
-    return (cur is not None and cur["state"] == "starting" and cur["terminal"]["tab_id"] is None
-            and cur["state_at"] == rec["state_at"] and cur["session_id"] == rec["session_id"]
-            and cur["terminal"].get("instance") == rec["terminal"]["instance"])
+    """Whether `cur` (read again) is still the reservation `rec` this call made: not closed, no tab yet, and the same
+    session, instance and reservation token. Only what the agent cannot change is compared: its session may already
+    report `working` or `idle` (Luneterm starts `claude` before `ctl tab new` answers)."""
+    return (cur is not None and cur["state"] != "closed" and cur["terminal"]["tab_id"] is None
+            and cur["session_id"] == rec["session_id"]
+            and cur["terminal"].get("instance") == rec["terminal"]["instance"]
+            and cur["terminal"].get("reservation") is not None
+            and cur["terminal"].get("reservation") == rec["terminal"]["reservation"])
 
 
 def _branch_exists(repo, branch):
     return merge.git(repo, "show-ref", "--verify", "--quiet", "refs/heads/" + branch).rc == 0
 
 
-def _undo(rec, how, fresh, made_worktree, why):
-    """Phase B failed: take back what this call made (non-forcing), then drop or close the reservation."""
+def _undo(rec, how, fresh, git_ran, why, unsure=False):
+    """Phase B failed: take back what this call made (non-forcing), then drop or close the reservation.
+
+    `git_ran`: this call's `git worktree add` ran (it may have failed after making the branch); without it nothing in
+    git is this call's. `unsure`: `ctl tab new` gave no readable answer, so a tab may be running in the worktree; the
+    worktree stays and the reservation is closed with `open-failed`, never dropped."""
     why = pa_store.clean_text(why, 200)
     left = None
-    if how == "new":
+    if how == "new" and git_ran and not unsure:
         wt = rec["worktree"]
-        if made_worktree or os.path.lexists(wt["path"]) or _branch_exists(rec["repo_root"], wt["branch"]):
+        if os.path.lexists(wt["path"]) or _branch_exists(rec["repo_root"], wt["branch"]):
             left = pa_worktree.remove(rec)    # None when both went
     with pa_store.lock():
         cur = pa_store.load_record(rec["id"])
         if not _ours(cur, rec):
-            return
-        if how == "new" and left is None:
+            pass                                      # closed or reopened meanwhile: that call's record stands
+        elif how == "new" and left is None and not unsure:
             pa_store.remove_file(pa_store.record_path(rec["id"]))
             pa_store.remove_file(pa_store.task_path(rec["id"]))
-            return
-        prefix = "open-failed" if (how == "new" or fresh) else "reopen-failed"
-        _finish_close(cur, "%s: %s" % (prefix, why))
+        else:
+            prefix = "open-failed" if (how == "new" or fresh) else "reopen-failed"
+            _finish_close(cur, "%s: %s" % (prefix, why))
+    if unsure:
+        again = ("a reopen starts the same session id again, which Claude Code refuses (\"already in use\") if that "
+                 "session did start" if (how == "new" or fresh) else "a reopen resumes the same session")
+        sys.stderr.write("orch: a tab for %s may have opened in %s; close it by hand if it did. %s is closed; %s\n"
+                         % (rec["id"], rec["cwd"], rec["id"], again))
     if left is not None:
         sys.stderr.write("orch: %s keeps %s (%s); orch project-agents forget %s removes it once git allows\n"
                          % (rec["id"], rec["worktree"]["path"], pa_store.clean_text(left, 200), rec["id"]))
@@ -462,16 +483,23 @@ def cmd_open(ns):
     rec, how, fresh = reserved
 
     # phase B: no lock
-    made_worktree = False
+    git_ran = False
     try:
         if how == "new":
-            pa_worktree.create(repo, key)
-            made_worktree = True
+            try:
+                pa_worktree.create(repo, key)
+            except pa_worktree.NothingMade:
+                raise
+            except OrchError:
+                git_ran = True    # `git worktree add` ran and failed; it may have left the branch
+                raise
+            git_ran = True
         session = ["--session-id", rec["session_id"], "-n", rec["name"]] if fresh else ["--resume", rec["session_id"]]
         tab_id = drv.tab_new(rec["cwd"], rec["terminal"]["group"], rec["name"],
                              launch_argv(python, claude, rec["id"], session))
     except OrchError as exc:
-        _undo(rec, how, fresh, made_worktree, str(exc))
+        unsure = isinstance(exc, terminal.TerminalError) and exc.kind in ("timeout", "bad-output")
+        _undo(rec, how, fresh, git_ran, str(exc), unsure)
         raise OrchError("opening %s failed: %s" % (rec["id"], exc), 2)
 
     # phase C

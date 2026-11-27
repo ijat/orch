@@ -19,6 +19,10 @@ BIN = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # plugin/bin
 NOT_MERGED = "error: the branch '%s' is not fully merged"
 
 
+class NothingMade(OrchError):
+    """create() refused before `git worktree add` ran: no path or branch is this call's to take back."""
+
+
 def _git(repo, *args, **kw):
     """One git call as an argv list (merge.git: no shell, the repo-location variables dropped, forbidden arguments
     refused); returns merge.Res."""
@@ -82,10 +86,16 @@ def plan(repo, key, records=()):
 def create(repo, key, records=()):
     """Make the worktree and its branch from the main checkout's current branch; returns {"path","branch","base"}.
 
-    With `agent_docs` on, `orch docs link -C <worktree>` follows (a failure is one warning, not fatal)."""
-    p = plan(repo, key, records)
+    With `agent_docs` on, `orch docs link -C <worktree>` follows (a failure is one warning, not fatal). A refusal before
+    `git worktree add` runs is NothingMade; a failed `git worktree add` is a plain OrchError (it may have left the
+    branch)."""
+    try:
+        p = plan(repo, key, records)
+    except OrchError as exc:
+        raise NothingMade(str(exc), exc.code)
     if p["owner"] is not None:
-        raise OrchError("%s or %s already belongs to project agent %s; nothing made" % (p["path"], p["branch"], p["owner"]), 2)
+        raise NothingMade("%s or %s already belongs to project agent %s; nothing made"
+                          % (p["path"], p["branch"], p["owner"]), 2)
     rel = "/".join((".claude", "worktrees", "pa-" + key))
     res = _git(repo, "worktree", "add", rel, "-b", p["branch"], p["base"], timeout=ADD_TIMEOUT)
     if not res.ok:

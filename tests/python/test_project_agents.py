@@ -309,6 +309,120 @@ class TestOpen(Env):
         words = self.calls("ctl", "tab", "new")[-1]
         self.assertIn("--session-id", words)
 
+    # -- what happens to the reservation while its tab opens (F1, F8, F9, F11) ---------------------------------------
+
+    def while_tab_opens(self, change):
+        """Open proj with `change(record id)` run after the fake made the tab and before `tab new` returns."""
+        real = terminal.Luneterm.tab_new
+
+        def tab_new(drv, *args, **kw):
+            tab_id = real(drv, *args, **kw)
+            (agent_id,) = self.records()
+            change(agent_id)
+            return tab_id
+        with mock.patch.object(terminal.Luneterm, "tab_new", autospec=True, side_effect=tab_new):
+            rc, out, err = self.pa("open", self.proj, "--caller", MAIN)
+        return rc, out, err
+
+    def test_a_report_before_the_tab_id_is_stored_keeps_the_agent(self):
+        """F1: Luneterm starts claude before `tab new` answers, so its first report can come before phase C."""
+        for state in ("working", "idle"):
+            with self.subTest(state=state):
+                closes = len(self.calls("ctl", "tab", "close"))
+                rc, out, err = self.while_tab_opens(lambda i: self.report(i, "--state", state))
+                self.assertEqual(rc, 0, out + err)
+                rec = self.rec(json.loads(out)["id"])
+                self.assertEqual(rec["state"], state)
+                self.assertEqual(rec["terminal"]["tab_id"], max(t["id"] for t in self.tabs()))
+                self.assertEqual(len(self.calls("ctl", "tab", "close")), closes)    # its tab was not closed
+                self.ok("project-agents", "close", rec["id"], "--force")
+                self.ok("project-agents", "forget", rec["id"])
+
+    def close_by_hand(self, agent_id):
+        with store.lock():
+            cur = store.load_record(agent_id)
+            pa._finish_close(cur, "user")
+
+    def test_a_reservation_closed_while_its_tab_opens_gets_that_tab_closed(self):
+        """F9: the stale branch of phase C closes the tab it opened, and says so."""
+        rc, _out, err = self.while_tab_opens(self.close_by_hand)
+        self.assertEqual(rc, 2, err)
+        self.assertIn("was closed or changed while its tab opened; the new tab was closed", err)
+        (new,) = self.calls("ctl", "tab", "new")
+        self.assertEqual(self.calls("ctl", "tab", "close"), [["ctl", "tab", "close", "2"]])
+        self.assertEqual([t["id"] for t in self.tabs()], [1])    # the new tab (2) is gone, the user's stays
+        (rec,) = self.records().values()
+        self.assertEqual((rec["state"], rec["closed_reason"], rec["terminal"]["tab_id"]), ("closed", "user", None))
+
+    def test_a_reservation_taken_by_a_later_open_is_stale_too(self):
+        """Closed and reopened meanwhile (the same session, instance and no tab): only the token tells them apart."""
+        def reopened(agent_id):
+            with store.lock():
+                cur = store.load_record(agent_id)
+                cur["terminal"]["reservation"] = "0" * 16
+                store.write_record(cur)
+        rc, _out, err = self.while_tab_opens(reopened)
+        self.assertEqual(rc, 2, err)
+        self.assertEqual(len(self.calls("ctl", "tab", "close")), 1)
+        (rec,) = self.records().values()
+        self.assertIsNone(rec["terminal"]["tab_id"])
+
+    def test_a_stray_tab_that_is_the_only_one_is_not_closed(self):
+        def alone(agent_id):    # the user's tab went meanwhile: the new tab is the window's last one
+            self.put_tabs([t for t in self.tabs() if t["id"] != 1], next_id=3)
+            self.close_by_hand(agent_id)
+        rc, _out, err = self.while_tab_opens(alone)
+        self.assertEqual(rc, 2, err)
+        self.assertEqual(self.calls("ctl", "tab", "close"), [])
+        self.assertEqual(len(self.tabs()), 1)
+
+    def test_a_tab_new_without_a_readable_answer_keeps_the_worktree(self):
+        """F8: after a timeout or an unreadable answer a tab may be running there; the worktree stays and the record
+        is closed `open-failed`, so a reopen starts the session id again."""
+        for n, kind in enumerate(("timeout", "bad-output")):
+            with self.subTest(kind=kind):
+                key = "k%d" % n
+                boom = terminal.TerminalError(kind, "tab new", "no answer")
+                with mock.patch.object(terminal.Luneterm, "tab_new", side_effect=boom):
+                    rc, _out, err = self.pa("open", self.proj, "--task", key, "--for", "t", "--caller", MAIN)
+                self.assertEqual(rc, 2, err)
+                self.assertIn("may have opened", err)
+                self.assertIn("already in use", err)
+                (rec,) = [r for r in self.records().values() if r["task"] == key]
+                self.assertEqual(rec["state"], "closed")
+                self.assertTrue(rec["closed_reason"].startswith("open-failed: "), rec["closed_reason"])
+                self.assertTrue(os.path.isdir(rec["cwd"]))
+                self.assertIn("pa/" + key, self.branches(self.proj))
+                again = self.open(self.proj, "--task", key)
+                self.assertEqual((again["id"], again["opened"]), (rec["id"], "reopened"))
+                self.assertIn("--session-id", self.calls("ctl", "tab", "new")[-1])
+
+    def test_a_worktree_made_by_someone_else_after_the_reservation_stays(self):
+        """F11: the path or branch appears between phase A and `git worktree add`; the undo leaves it alone."""
+        real_create = pa.pa_worktree.create
+        path = os.path.join(self.proj, ".claude", "worktrees", "pa-general")
+
+        def with_branch(repo, key, records=()):
+            self.git(self.proj, "branch", "pa/general")
+            return real_create(repo, key, records)
+
+        def with_worktree(repo, key, records=()):
+            self.git(self.proj, "worktree", "add", "-q", path, "-b", "pa/general", "main")
+            return real_create(repo, key, records)
+        for create, branch_only in ((with_branch, True), (with_worktree, False)):
+            with self.subTest(branch_only=branch_only):
+                with mock.patch.object(pa.pa_worktree, "create", side_effect=create):
+                    rc, _out, err = self.pa("open", self.proj, "--caller", MAIN)
+                self.assertEqual(rc, 2, err)
+                self.assertIn("no project agent owns it", err)
+                self.assertEqual(self.branches(self.proj), ["pa/general"])
+                self.assertEqual(os.path.isdir(path), not branch_only)
+                self.assertEqual(self.records(), {})
+                self.assertEqual(self.calls("ctl", "tab", "new"), [])
+                if not branch_only:
+                    self.git(self.proj, "worktree", "remove", path)
+                self.git(self.proj, "branch", "-d", "pa/general")
+
     def test_reopen_resumes_the_same_session(self):
         a = self.open(self.proj, "--task", "x")["id"]
         self.report(a, "--state", "idle")
