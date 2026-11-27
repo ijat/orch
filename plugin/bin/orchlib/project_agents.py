@@ -3,6 +3,10 @@
     orch project-agents status [ID]                 one line per record, then the terminal
     orch project-agents list --json                 every record, with what is derived from it
     orch project-agents open REPO [--task KEY] [--for TEXT | --for-file PATH] [--new] [--caller SID]
+    orch project-agents adopt SID [--task KEY] [--caller SID]
+    orch project-agents adopt --confirm --session SID
+    orch project-agents adopt --self [--task KEY]
+    orch project-agents release ID (--owner SID | --all)
     orch project-agents close ID [--self | --force]
     orch project-agents focus ID
     orch project-agents forget ID
@@ -14,12 +18,17 @@
 live or not (null when unknown) and `twin` or not, and "unmanaged" lists the live sessions that are no agent's.
 Neither `list` nor `status`'s records call a terminal.
 
+`adopt SID` asks for a session the user opened: it stays `adopting` until that session runs `adopt --confirm` in its
+own tab (`adopt --self` does both). `release --all` gives it back: nothing of it is closed.
+
 Locking (D4): every read-modify-write runs under pa_store.lock(), which is never held across `git worktree add`,
 `docs link` or `ctl tab new`. `open` reserves under the lock (phase A), makes the worktree and the tab without it
-(phase B), then finishes or undoes under it (phase C). `close` and `focus` hold it across their bounded `ctl` calls.
+(phase B), then finishes or undoes under it (phase C). `close`, `focus`, `adopt --confirm` and `release --all` hold
+it across their bounded `ctl` calls.
 """
 import json
 import os
+import re
 import sys
 import uuid
 
@@ -30,6 +39,7 @@ DEFAULT_KEY = "general"
 BIN = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # plugin/bin
 PA_EXEC = os.path.join(BIN, "orch-pa-exec")
 DATA_ROOT_VARS = ("ORCH_DIR", "ORCH_DATA")
+TAB_ID_RE = re.compile(r"0|[1-9][0-9]{0,19}")    # the plain decimal Luneterm gives a tab
 OFF_MESSAGE = "project agents are off: orch setting set project_agents auto"
 
 
@@ -232,7 +242,7 @@ def _driver():
     """A Luneterm that answers protocol 1 with control on, for this instance; else exit 2."""
     drv = terminal.driver(os.environ)
     if not drv.available:
-        raise OrchError("no terminal to open a tab in: %s" % drv.reason, 2)
+        raise OrchError("no usable terminal: %s" % drv.reason, 2)
     st = drv.status()
     if st["protocol"] != 1:
         raise OrchError("Luneterm speaks control protocol %d; orch needs 1" % st["protocol"], 2)
@@ -265,6 +275,16 @@ def _add_owner(rec, caller, my_repo, me):
         rec["owners"].append(_owner_entry(caller, my_repo, me))
 
 
+def _chain(records, caller):
+    """(the caller's record, None for a main session; the caller's repo; the roots of its chain)."""
+    me = _by_session(records, caller)
+    my_repo = me["repo_root"] if me else _own_repo()
+    roots = pa_store.roots(records, me) if me else []
+    if not roots:    # a main session, or an agent adopted with --self that nobody shares yet: its own chain
+        roots = [{"session_id": caller, "repo_root": my_repo}]
+    return me, my_repo, roots
+
+
 def _cap_check(records, roots, repo, key):
     limit = settings.get("project_agents_max")
     counted = sorted(i for i, r in records.items() if r["state"] != "closed" and r["terminal"]["by_orch"])
@@ -287,15 +307,12 @@ def _new_record(repo, key, caller, my_repo, me, root, instance, made):
             "close_blocked": None}
 
 
-def _phase_a(ns, caller, repo, key, text, drv, um_before):
+def _phase_a(ns, caller, repo, key, text, drv, um_before, moves):
     """Under the lock: C2's (1)-(7). Returns (printed result, None) when nothing is to be opened, else
-    (None, (record reserved, how: "new"|"reopened", fresh session id or not))."""
+    (None, (record reserved, how: "new"|"reopened", fresh session id or not)). A tab to move into a chain's group is
+    appended to `moves` as (tab id, group), for the caller to do without the lock."""
     records = pa_store.load_records()[0]
-    me = _by_session(records, caller)
-    my_repo = me["repo_root"] if me else _own_repo()
-    roots = pa_store.roots(records, me) if me else [{"session_id": caller, "repo_root": my_repo}]
-    if not roots:    # an agent adopted with --self that nobody shares yet: it stands for its own chain
-        roots = [{"session_id": caller, "repo_root": my_repo}]
+    me, my_repo, roots = _chain(records, caller)
     if repo == my_repo:                                                                  # (1)
         raise OrchError("%s is the caller's own repo" % repo, 2)
     for root in roots:                                                                   # (2)
@@ -309,9 +326,17 @@ def _phase_a(ns, caller, repo, key, text, drv, um_before):
     if live:                                                                             # (4)
         rec = live[0]
         _add_owner(rec, caller, my_repo, me)
-        if rec["root"] is None:
+        regroup = None
+        if rec["root"] is None:    # adopted with --self: its first share names the chain, and its tab joins the group
             rec["root"] = {"session_id": roots[0]["session_id"], "repo_root": roots[0]["repo_root"]}
+            if isinstance(rec["root"]["repo_root"], str):    # else write_record refuses it
+                term = rec["terminal"]
+                term["group"] = _group_name(rec["root"])
+                if term["tab_id"] is not None and term.get("instance") == drv.instance:
+                    regroup = (term["tab_id"], term["group"])
         pa_store.write_record(rec)
+        if regroup:
+            moves.append(regroup)
         if text:
             pa_store.queue_message(rec["session_id"], _sender(records, caller), "task", text)
         return {"use": "agent", "id": rec["id"]}, None
@@ -411,8 +436,14 @@ def cmd_open(ns):
         if um_before is None:
             sys.stderr.write("orch: Claude Code's session files cannot be read; skipped the unmanaged-session check\n")
 
+    moves = []
     with pa_store.lock():
-        result, reserved = _phase_a(ns, caller, repo, key, text, drv, um_before)
+        result, reserved = _phase_a(ns, caller, repo, key, text, drv, um_before, moves)
+    for tab_id, group in moves:
+        try:
+            drv.tab_group(tab_id, group)
+        except terminal.TerminalError as exc:    # the share stands; only the tab stays where it was
+            sys.stderr.write("orch: could not move tab %d into %s: %s\n" % (tab_id, group, exc.reason))
     if result is not None:
         print(json.dumps(result, separators=(",", ":")))
         return 0
@@ -444,6 +475,237 @@ def cmd_open(ns):
         _close_stray_tab(drv, tab_id)
         raise OrchError("%s was closed or changed while its tab opened; the new tab was closed" % rec["id"], 2)
     print(json.dumps({"use": "agent", "id": rec["id"], "opened": how}, separators=(",", ":")))
+    return 0
+
+
+# -- adopt and release -------------------------------------------------------------------------------------------
+
+def _own_tab_id():
+    """This process's tab, from the variables Luneterm sets in it; else exit 2."""
+    instance, tab = os.environ.get("LUNETERM_INSTANCE", ""), os.environ.get("LUNETERM_TAB_ID", "")
+    if not (terminal.INSTANCE_RE.fullmatch(instance) and TAB_ID_RE.fullmatch(tab) and int(tab) < 2 ** 64):
+        raise OrchError("this session is in no Luneterm tab: LUNETERM_INSTANCE and LUNETERM_TAB_ID are needed", 2)
+    return int(tab)
+
+
+def _shown_tab(drv, tab_id):
+    """The tab as `tab list` shows it now; exit 2 when it is not there or its entry cannot be read."""
+    for tab in drv.tab_list():
+        if tab.id == tab_id and tab.known:
+            return tab
+    raise OrchError("tab %d is not in this terminal" % tab_id, 2)
+
+
+def _live_session(session_id):
+    """(cwd, main checkout) of a live session, from Claude Code's session files; else exit 2."""
+    facts = sessionfacts.read()
+    if facts.state != sessionfacts.OK:
+        raise OrchError("Claude Code's session files cannot be read; nothing adopted", 2)
+    cwds = {e.cwd for e in facts.live if e.session_id == session_id}
+    if not cwds:
+        raise OrchError("no live session has the id %s" % session_id, 2)
+    if len(cwds) > 1:    # which folder, and so which repo, cannot be told
+        raise OrchError("live processes in different folders share the session id %s; nothing adopted" % session_id, 2)
+    cwd = cwds.pop()
+    repo = _main_checkout(cwd)
+    if merge.git(cwd, "rev-parse", "--is-inside-work-tree").text != "true":
+        raise OrchError("%s is not in a git work tree" % cwd, 2)
+    return cwd, repo
+
+
+def _check_unnamed(records, session_id):
+    """Exit 2 when any record, closed ones too, names the session: as its own, as an owner or as its root. Such a
+    session is already part of a chain."""
+    for agent_id in sorted(records):
+        rec = records[agent_id]
+        named = [rec["session_id"]] + [o["session_id"] for o in rec["owners"]]
+        if rec["root"]:
+            named.append(rec["root"]["session_id"])
+        if session_id in named:
+            raise OrchError("session %s is already named by project agent %s" % (session_id, agent_id), 2)
+
+
+def _check_pair_free(records, repo, key):
+    for agent_id in sorted(records):
+        rec = records[agent_id]
+        if rec["repo_root"] == repo and rec["task"] == key and rec["state"] != "closed":
+            raise OrchError("project agent %s already has %s: %s" % (agent_id, repo, key), 2)
+
+
+def _adopted_record(repo, key, session_id, cwd):
+    """A record of a session the user opened, in no tab, chain or group yet."""
+    return {"v": 1, "id": pa_store.new_agent_id(), "repo_root": repo, "task": key, "session_id": session_id,
+            "name": terminal.clean_name("%s: %s" % (os.path.basename(repo), key), terminal.TITLE_CAP),
+            "origin": "adopted", "cwd": cwd, "worktree": None, "root": None,
+            "terminal": {"kind": "luneterm", "instance": None, "tab_id": None, "group": None, "prev_group": None,
+                         "by_orch": False},
+            "owners": [], "state": "adopting", "state_at": pa_store.timestamp(), "question": None,
+            "user_input_at": None, "served_at": None, "compacted_at": None, "closed_reason": None,
+            "close_blocked": None}
+
+
+def _adopt_other(caller, session_id, key):
+    if not pa_store.is_uuid(session_id):
+        raise OrchError("not a session id (a UUID): %.80r" % (session_id,), 2)
+    if session_id == caller:
+        raise OrchError("that is the caller's own session; use adopt --self", 2)
+    cwd, repo = _live_session(session_id)    # outside the lock: it runs `ps` and git
+    with pa_store.lock():
+        records = pa_store.load_records()[0]
+        _check_unnamed(records, session_id)
+        me, my_repo, roots = _chain(records, caller)
+        above = pa_store.ancestors(records, me) if me else []
+        if repo == my_repo:
+            raise OrchError("%s is the caller's own repo" % repo, 2)
+        if any(root.get("repo_root") == repo for root in roots):
+            raise OrchError("%s is the repo of the main session of the caller's chain" % repo, 2)
+        if any(rec["repo_root"] == repo for rec in above):
+            raise OrchError("%s is the repo of an agent above the caller" % repo, 2)
+        _check_pair_free(records, repo, key)
+        root = roots[0]
+        if not isinstance(root.get("repo_root"), str):
+            raise OrchError("the caller's chain has no root repo; nothing adopted", 2)
+        rec = _adopted_record(repo, key, session_id, cwd)
+        rec["root"] = {"session_id": root["session_id"], "repo_root": root["repo_root"]}
+        rec["terminal"]["group"] = _group_name(rec["root"])
+        rec["owners"] = [_owner_entry(caller, my_repo, me)]
+        pa_store.write_record(rec)
+        sender = _sender(records, caller)
+        told = "%s (session %s) adopted this session as project agent %s." % (pa_store.clean_text(sender["name"]),
+                                                                             caller, rec["id"])
+        pa_store.queue_message(session_id, sender, "adopted", told)
+    print(json.dumps({"id": rec["id"], "state": rec["state"]}, separators=(",", ":")))
+    return 0
+
+
+def _adopt_self(caller, key):
+    tab_id = _own_tab_id()
+    drv = _driver()
+    cwd, repo = _live_session(caller)
+    tab = _shown_tab(drv, tab_id)
+    with pa_store.lock():
+        records = pa_store.load_records()[0]
+        _check_unnamed(records, caller)
+        _check_pair_free(records, repo, key)
+        rec = _adopted_record(repo, key, caller, cwd)    # no owner, root or group move until a first share
+        rec["terminal"].update({"instance": drv.instance, "tab_id": tab_id, "prev_group": tab.group})
+        rec["state"] = "idle"
+        pa_store.write_record(rec)
+    print(json.dumps({"id": rec["id"], "state": rec["state"]}, separators=(",", ":")))
+    return 0
+
+
+def _adopt_confirm(session_id):
+    """Run by the adopted session itself, in its tab: store the tab, move it into the chain's group, go `idle`."""
+    if not pa_store.is_uuid(session_id):
+        raise OrchError("not a session id (a UUID): %.80r" % (session_id,), 2)
+    tab_id = _own_tab_id()
+    drv = _driver()
+    with pa_store.lock():
+        rec = _by_session(pa_store.load_records()[0], session_id)
+        if rec is None or rec["state"] != "adopting":
+            raise OrchError("no project agent with session %s is waiting to be adopted" % session_id, 2)
+        tab = _shown_tab(drv, tab_id)
+        rec["terminal"].update({"kind": "luneterm", "instance": drv.instance, "tab_id": tab_id,
+                                "prev_group": tab.group, "by_orch": False})
+        if rec["root"]:
+            rec["terminal"]["group"] = _group_name(rec["root"])
+            drv.tab_group(tab_id, rec["terminal"]["group"])    # a failure leaves the record as it was
+        _set_state(rec, "idle")
+        pa_store.write_record(rec)
+    return 0
+
+
+def cmd_adopt(ns):
+    if ns.confirm:
+        if ns.session is None or any(v is not None for v in (ns.session_id, ns.task, ns.caller)):
+            raise OrchError("adopt --confirm takes --session SID and nothing else", 2)
+        _require_on()
+        return _adopt_confirm(ns.session)
+    if ns.session is not None:
+        raise OrchError("--session goes with --confirm", 2)
+    if ns.self == (ns.session_id is not None):
+        raise OrchError("adopt takes a session id, or --self", 2)
+    caller = _caller(ns)
+    _require_on()
+    key = DEFAULT_KEY if ns.task is None else ns.task
+    if not pa_store.is_key(key):
+        raise OrchError("not a task key ([a-z0-9][a-z0-9-]{0,47}): %.80r" % (key,), 2)
+    return _adopt_self(caller, key) if ns.self else _adopt_other(caller, ns.session_id, key)
+
+
+def _restore_group(drv, rec):
+    """Put a listed tab back in the group it had before adoption. A tab that is not listed is left alone; a listed one
+    that cannot be moved raises (exit 2)."""
+    term = rec["terminal"]
+    tab_id = term["tab_id"]
+    if tab_id is None:
+        return
+    if not drv.available or drv.instance != term.get("instance"):
+        sys.stderr.write("orch: %s's tab is not in this terminal; its group was not changed\n" % rec["id"])
+        return
+    found = [t for t in drv.tab_list() if t.id == tab_id]
+    if not found:
+        return
+    previous = term.get("prev_group")
+    if not found[0].known or not (previous is None or isinstance(previous, str)):
+        raise OrchError("tab %d cannot be moved back to its group; nothing changed" % tab_id, 2)
+    if previous is None:
+        drv.tab_ungroup(tab_id)
+    else:
+        drv.tab_group(tab_id, previous)    # exactly as `tab list` gave it
+
+
+def _undelivered(session_id):
+    """{sender session id: the seq of its first queued message} for the messages still in the session's inbox."""
+    folder = pa_store.inbox_dir(session_id)
+    try:
+        names = os.listdir(folder)
+    except (FileNotFoundError, NotADirectoryError):
+        return {}
+    first = {}
+    for name in names:
+        path = os.path.join(folder, name)
+        if name.startswith(".") or not name.endswith(".json") or not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "rb") as fh:
+                msg = pa_store.strict_json(fh.read())
+            sender, seq = msg["from"]["session_id"], msg["seq"]
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            continue
+        if pa_store.is_uuid(sender) and sender != session_id and type(seq) is int:
+            first[sender] = min(seq, first.get(sender, seq))
+    return first
+
+
+def cmd_release(ns):
+    if ns.owner is not None and not pa_store.is_uuid(ns.owner):
+        raise OrchError("not a session id (a UUID): %.80r" % (ns.owner,), 2)
+    drv = terminal.driver(os.environ)
+    with pa_store.lock():
+        rec = _load(ns.id)
+        if ns.owner is not None:
+            kept = [o for o in rec["owners"] if o["session_id"] != ns.owner]
+            if len(kept) == len(rec["owners"]):
+                raise OrchError("%s is not an owner of %s" % (ns.owner, rec["id"]), 2)
+            rec["owners"] = kept
+            pa_store.write_record(rec)
+            return 0
+        if rec["origin"] != "adopted":
+            raise OrchError("%s was not adopted; --all releases adopted agents only (close it instead)" % rec["id"], 2)
+        _restore_group(drv, rec)    # first: when it fails, nothing has changed
+        undelivered = _undelivered(rec["session_id"])
+        pa_store.remove_inbox(rec["session_id"])
+        pa_store.remove_file(pa_store.task_path(rec["id"]))
+        pa_store.remove_file(pa_store.record_path(rec["id"]))
+        name = rec.get("name")
+        name = pa_store.clean_text(name) if isinstance(name, str) else rec["id"]
+        # from orch, under the released session's id: its permission class goes with it, so no class is bridged
+        sender = {"session_id": rec["session_id"], "agent_id": None, "name": "orch"}
+        for receiver, seq in sorted(undelivered.items()):
+            pa_store.queue_message(receiver, sender, "message",
+                                   "%s was released; your message %d was not delivered" % (name, seq))
     return 0
 
 
@@ -615,7 +877,8 @@ def cmd_project_agents(ns, extra):
 
 def register(add):
     sp = add("project-agents", cmd_project_agents,
-             "sessions orch runs in other repos: status | list | open | close | focus | forget | report | take-task")
+             "sessions orch runs in other repos: status | list | open | adopt | release | close | focus | forget | "
+             "report | take-task")
     verbs = sp.add_subparsers(dest="verb", metavar="VERB", parser_class=type(sp))
     verbs.required = True
 
@@ -641,6 +904,21 @@ def register(add):
     how = p.add_mutually_exclusive_group()
     how.add_argument("--self", action="store_true")
     how.add_argument("--force", action="store_true")
+
+    p = verb("adopt", cmd_adopt, "manage a session the user opened")
+    p.add_argument("session_id", nargs="?", default=None, metavar="SESSION_ID")
+    how = p.add_mutually_exclusive_group()
+    how.add_argument("--confirm", action="store_true")
+    how.add_argument("--self", action="store_true")
+    p.add_argument("--session", default=None, metavar="SESSION_ID")
+    p.add_argument("--task", default=None, metavar="KEY")
+    p.add_argument("--caller", default=None, metavar="SESSION_ID")
+
+    p = verb("release", cmd_release, "drop one owner of an agent, or give an adopted session back")
+    p.add_argument("id", metavar="ID")
+    what = p.add_mutually_exclusive_group(required=True)
+    what.add_argument("--owner", default=None, metavar="SESSION_ID")
+    what.add_argument("--all", action="store_true")
 
     verb("focus", cmd_focus, "bring an agent's tab to the front").add_argument("id", metavar="ID")
     verb("forget", cmd_forget, "remove a closed agent's record, worktree and branch").add_argument("id", metavar="ID")
