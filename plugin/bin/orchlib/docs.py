@@ -603,8 +603,18 @@ def cmd_check(ctx):
 
 # -- git hooks -----------------------------------------------------------------------------------
 
-HOOK_NAMES = ("pre-commit", "pre-push", "post-checkout")
+CHECK_HOOKS = ("pre-commit", "pre-push", "post-checkout")      # inside Claude Code these run the orch check
+# Every other client-side hook git runs often enough to matter: a global core.hooksPath would hide the repo's own, so
+# a pure-sh forwarder chains to it. Not reference-transaction, post-index-change, fsmonitor-watchman (nearly every
+# git command fires them).
+FORWARD_HOOKS = ("applypatch-msg", "pre-applypatch", "post-applypatch", "pre-merge-commit", "prepare-commit-msg",
+                 "commit-msg", "post-commit", "pre-rebase", "post-merge", "post-rewrite", "push-to-checkout",
+                 "pre-auto-gc", "sendemail-validate")
+HOOK_NAMES = CHECK_HOOKS + FORWARD_HOOKS
 SHIM_MARKER = "# orch docs hook"
+CHAIN_ENV = "ORCH_HOOK_CHAIN"     # outside Claude Code only: "<name>:<common dir>" while <name>.pre-orch runs,
+                                  # "!<name>:<common dir>" while the repo's own hook runs; the Python path never reads it
+MISSING_ORCH = "orch docs hook: orch not found; private-docs check skipped"
 
 
 def default_orch_bin():
@@ -612,21 +622,59 @@ def default_orch_bin():
     return os.path.join(pointer_path(), "bin", "orch")
 
 
+def chain_sh(name):
+    """The pure-sh chain every shim ends with: <name>.pre-orch beside the shim, else the repo's own hook under the git
+    common dir, with the arguments and stdin git gave (exec). Never the shim itself. CHAIN_ENV marks the run: a shim
+    that finds "<name>:<this repo>" was called again from <name>.pre-orch (a hook that finds the repo's hook with
+    `git rev-parse --git-path`) and runs only the repo's own hook; one that finds "!<name>:<this repo>" was called again
+    by the repo's own hook and refuses instead of looping. A nested commit in another repo has another key."""
+    refuse_unrunnable = (
+        '    if [ -e "$T" ] || [ -L "$T" ]; then echo "pre-push: $T exists but can\'t run (dangling link or not '
+        'executable); refusing the push" >&2; exit 1; fi\n') if name == "pre-push" else ""
+    return (
+        'C=$(git rev-parse --git-common-dir 2>/dev/null) && C=$(cd "$C" 2>/dev/null && pwd -P) || C=\n'
+        'D=$(cd "$(dirname "$0")" 2>/dev/null && pwd -P) || D=\n'
+        'K="%(n)s:$C"\n'
+        'case "${%(env)s:-}" in\n'
+        '"!$K") echo "orch docs hook: %(n)s: the repo\'s own hook calls this hook again; refusing instead of looping" >&2\n'
+        '    exit 1 ;;\n'
+        '"$K") T="$C/hooks/%(n)s" N="!$K" ;;\n'
+        '*) T="$D/%(n)s.pre-orch" N="$K"\n'
+        '    if [ ! -e "$T" ] && [ ! -L "$T" ]; then T="$C/hooks/%(n)s" N="!$K"; fi ;;\n'
+        'esac\n'
+        '[ -n "$C" ] || [ "$N" = "$K" ] || exit 0\n'
+        'if [ ! -f "$T" ] || [ ! -x "$T" ]; then\n'
+        '%(refuse)s'
+        '    exit 0\n'
+        'fi\n'
+        '[ "$N" != "$K" ] && [ "$(cd "$C/hooks" 2>/dev/null && pwd -P)" = "$D" ] && exit 0    # the repo hook is this shim\n'
+        '%(env)s=$N\n'
+        'export %(env)s\n'
+        'exec "$T" "$@"\n') % {"n": name, "env": CHAIN_ENV, "refuse": refuse_unrunnable}
+
+
 def shim_text(name, orch_bin, private):
-    """The hook shim. The launcher and the private-list directory are written into it at install time: nothing in the
-    environment of whoever runs `git commit` or `git push` can name another program or another list (the shim sets
-    ORCH_DOCS_PRIVATE itself and drops PYTHON* variables). AGENTDOCS_ALLOW=1 stays the human escape."""
-    fail = "exit 0" if name == "post-checkout" else (
-        'echo "orch docs hook: orch is not installed (fix: claude plugin update orch@orch; for one commit or push: '
-        'AGENTDOCS_ALLOW=1)" >&2\nexit 1')
-    allow = "" if name == "post-checkout" else '[ "${AGENTDOCS_ALLOW:-0}" = 1 ] && exit 0\n'
+    """The hook shim. A checking hook (CHECK_HOOKS) runs the orch check only inside Claude Code (CLAUDECODE=1): the
+    launcher and the private-list directory are written into it at install time, so nothing in the environment of
+    whoever runs `git commit` or `git push` can name another program or another list (the shim sets ORCH_DOCS_PRIVATE
+    itself and drops PYTHON* variables); orch chains on from there. When orch is not there, one line on stderr and the
+    commit goes on. Outside Claude Code, and in every forwarder, the shim only chains, in sh: plain git never starts
+    Python."""
+    claude = ""
+    if name in CHECK_HOOKS:
+        claude = ('if [ "${CLAUDECODE:-}" = 1 ]; then\n'
+                  "    unset PYTHONPATH PYTHONHOME PYTHONSTARTUP\n"
+                  "    ORCH=%s\n"
+                  '    [ -x "$ORCH" ] || ORCH="$(command -v orch 2>/dev/null)"\n'
+                  '    if [ -n "$ORCH" ] && [ -x "$ORCH" ]; then ORCH_DOCS_PRIVATE=%s exec "$ORCH" docs hook %s "$@"; fi\n'
+                  '    echo "%s" >&2\n'
+                  "fi\n") % (shlex.quote(orch_bin), shlex.quote(private), name, MISSING_ORCH)
+        what = "inside Claude Code runs the orch check (which chains on); elsewhere chains"
+    else:
+        what = "chains"
     return ("#!/bin/sh\n%s\n"
-            "# Written by `orch docs install-hooks`: runs the orch check, then chains to %s.pre-orch or the repo's own hook.\n"
-            "unset PYTHONPATH PYTHONHOME PYTHONSTARTUP\n"
-            "ORCH=%s\n"
-            '[ -x "$ORCH" ] || ORCH="$(command -v orch 2>/dev/null)"\n'
-            'if [ -x "$ORCH" ]; then ORCH_DOCS_PRIVATE=%s exec "$ORCH" docs hook %s "$@"; fi\n'
-            "%s%s\n") % (SHIM_MARKER, name, shlex.quote(orch_bin), shlex.quote(private), name, allow, fail)
+            "# Written by `orch docs install-hooks`: %s to %s.pre-orch or the repo's own hook.\n"
+            "%s%s") % (SHIM_MARKER, what, name, claude, chain_sh(name))
 
 
 def is_shim(path):
@@ -662,18 +710,20 @@ def warn_line(msg):
     sys.stderr.write("%s: warning: %s\n" % (PREFIX, msg))
 
 
-def install_hooks(hooks_dir, chain_existing=False, dry_run=False, record=None, orch_bin=None, warn=None):
-    """Write the three shims into hooks_dir. A foreign hook of the same name is refused, or with chain_existing
+def install_hooks(hooks_dir, chain_existing=False, dry_run=False, record=None, orch_bin=None, warn=None, names=HOOK_NAMES):
+    """Write the shims for names (default: the checking hooks and the forwarders) into hooks_dir; an older shim (by its
+    marker) is rewritten in place. A foreign hook of the same name is refused, or with chain_existing
     renamed to <name>.pre-orch. Returns the changes: [("wrote", path) | ("renamed", from, to)]. Nothing is changed
     when anything has to be refused. With dry_run nothing is changed at all; record(change) is called right after
     each change is made, so a caller can keep a record that survives a failure half way. orch_bin is the launcher
     written into the shims (default: the plugin link under the data root). warn(message) is called once for each
     hook that is kept as <name>.pre-orch and finds the repo's hook with `git rev-parse --git-path hooks` (it will run
-    the shim again: outer_runs() and the depth limit handle that); default: a line on stderr."""
+    the shim again: outside Claude Code the shim's chain marker handles that, inside it outer_runs(), which Windows
+    lacks: there such a commit is refused); default: a line on stderr."""
     orch_bin = os.path.abspath(orch_bin) if orch_bin else default_orch_bin()
     private = private_dir_effective()
     plan = []
-    for name in HOOK_NAMES:
+    for name in names:
         path = os.path.join(hooks_dir, name)
         pre = path + ".pre-orch"
         if not os.path.lexists(path) or is_shim(path):
@@ -699,7 +749,8 @@ def install_hooks(hooks_dir, chain_existing=False, dry_run=False, record=None, o
         if pre:
             if GIT_PATH_RE.search(read_text(path) or ""):
                 warn("%s finds the repo's hook with `git rev-parse --git-path hooks`, which leads back to the orch "
-                     "hook; orch runs the check once and then only the repo's own hook" % pre)
+                     "hook; orch then runs only the repo's own hook, except inside Claude Code on Windows, where the "
+                     "commit is refused (fix: find the repo's hook under `git rev-parse --git-common-dir`)" % pre)
             if not dry_run:
                 os.rename(path, pre)
             made(("renamed", path, pre))
@@ -711,8 +762,10 @@ def install_hooks(hooks_dir, chain_existing=False, dry_run=False, record=None, o
 
 
 def cmd_install_hooks(ctx):
-    hooks_dir = os.path.abspath(ctx.hooks_dir) if ctx.hooks_dir else os.path.join(common_dir(ctx.cwd), "hooks")
-    changes = install_hooks(hooks_dir, ctx.chain_existing, orch_bin=ctx.orch_bin)
+    own = os.path.join(common_dir(ctx.cwd), "hooks") if not ctx.hooks_dir else None
+    hooks_dir = os.path.abspath(ctx.hooks_dir) if ctx.hooks_dir else own
+    # the repo's own hooks dir needs no forwarders: git runs the repo's hooks from there already
+    changes = install_hooks(hooks_dir, ctx.chain_existing, orch_bin=ctx.orch_bin, names=CHECK_HOOKS if own else HOOK_NAMES)
     if not changes:
         say("hooks already installed in %s" % hooks_dir)
     for ch in changes:
@@ -883,12 +936,23 @@ def chain_hook(name, args, cwd, stdin_data=None, reentry=False, depth=None):
     env = dict(os.environ)
     if depth is not None:
         env[DEPTH_ENV] = "%d:%s" % (depth, depth_key(name, cwd))
+    argv = [target] + list(args)
+    if os.name == "nt":     # CreateProcess cannot run a script: git runs hooks through its sh, and so does this
+        argv = [shutil.which("sh") or "sh"] + argv
     try:
-        return subprocess.run([target] + list(args), input=stdin_data, encoding="utf-8", errors="replace",
+        return subprocess.run(argv, input=stdin_data, encoding="utf-8", errors="replace",
                               env=env).returncode
     except OSError as exc:
         sys.stderr.write("%s hook: cannot run %s: %s\n" % (PREFIX, target, exc))
         return 1
+
+
+def re_entering_pre_orch(name, cwd):
+    """The <name>.pre-orch beside the shim when it finds the repo's hook with `git rev-parse --git-path hooks`, else
+    None (for the refusal message only)."""
+    hooks = git(cwd, "rev-parse", "--git-path", "hooks").stdout.strip()
+    pre = os.path.join(os.path.abspath(hooks), name + ".pre-orch") if hooks else None
+    return pre if pre and GIT_PATH_RE.search(read_text(pre) or "") else None
 
 
 def hook_pre_push(args, cwd, reentry, depth):
@@ -917,7 +981,7 @@ def hook_pre_push(args, cwd, reentry, depth):
 
 
 def cmd_hook(ctx):
-    if not ctx.paths or ctx.paths[0] not in HOOK_NAMES:
+    if not ctx.paths or ctx.paths[0] not in CHECK_HOOKS:
         raise OrchError("usage: orch docs hook pre-commit | pre-push <remote> <url> | post-checkout <old> <new> <flag>", 2)
     name, args = ctx.paths[0], ctx.paths[1:]
     # Re-entry first: DEPTH_ENV bounds only runs that found no orch run above them; a recognised run is bounded by
@@ -933,6 +997,10 @@ def cmd_hook(ctx):
         sys.stderr.write("%s hook: %s was called %d hooks deep (a hook behind the shim calls the shim again and the "
                          "outer orch run could not be found among its processes); refusing instead of looping\n"
                          % (PREFIX, name, depth))
+        pre = re_entering_pre_orch(name, ctx.cwd)
+        if pre:
+            sys.stderr.write("  %s finds the repo's hook with `git rev-parse --git-path hooks/%s`, which is this shim "
+                             "again; fix: find it as \"$(git rev-parse --git-common-dir)/hooks/%s\"\n" % (pre, name, name))
         return 1
     if name == "pre-push":
         return hook_pre_push(args, ctx.cwd, outer > 0, depth)
@@ -1046,7 +1114,7 @@ def cmd_enable(ctx):
     def record(change):
         if change[0] == "renamed":
             rec["renamed"].append({"from": change[1], "to": change[2]})
-        else:
+        elif change[1] not in rec["wrote"]:     # an upgrade rewrites a shim it already wrote
             rec["wrote"].append(change[1])
         save_record(rec)
 
@@ -1216,8 +1284,9 @@ def register(add):
                          " worktree) | status: links, broken links, private paths still tracked | list: every repo in the"
                          " store | commit: commit the store | migrated: drop agentdocs.mode so the hooks block again | check: the path"
                          " and content check (staged; range -- <rev args>; tree [rev]) | hook: what a git hook shim runs"
-                         " (pre-commit, pre-push, post-checkout) | install-hooks: write the shims into the repo's hooks dir | enable:"
-                         " the one switch on (setting, CLAUDE.md block, global git hooks) | disable: undo exactly what enable recorded")
+                         " (pre-commit, pre-push, post-checkout; inside Claude Code only) | install-hooks: write the shims into the"
+                         " repo's hooks dir (--dir: also forwarders for every other client-side hook) | enable:"
+                         " the one switch on (setting, CLAUDE.md block, global git hooks; run it again to upgrade them) | disable: undo exactly what enable recorded")
     sp.add_argument("paths", nargs="*", metavar="PATH")
     sp.add_argument("--name", default=None, help="init: the store entry name (default: from .agent, origin, or the directory)")
     sp.add_argument("-m", dest="message", default=None, help="commit: the store commit message")

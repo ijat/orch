@@ -93,6 +93,9 @@ BLOCKED = [   # the shell guard's own cases
     'env --unset=CLAUDECODE git commit -m x',
     'unset CLAUDECODE; git commit -m x',
     'export CLAUDECODE=0 && git commit -m x',
+    # the sh chain's re-entry marker (outside Claude Code it picks which hook runs)
+    'ORCH_HOOK_CHAIN=pre-commit:/x/.git git commit -m x',
+    'env -u ORCH_HOOK_CHAIN git push',
     # the agent-docs switch
     'orch docs disable',
     '/opt/orch/bin/orch docs disable',

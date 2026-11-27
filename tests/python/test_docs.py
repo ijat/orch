@@ -31,7 +31,7 @@ class Base(unittest.TestCase):
         self.data = os.path.join(self.tmp, "data")
         self.env = {"HOME": os.path.join(self.tmp, "home"), "GIT_CONFIG_GLOBAL": gitconfig, "GIT_CONFIG_NOSYSTEM": "1",
                     "AGENTDOCS_STORE": self.store, "ORCH_NO_INDEX": "1", "ORCH_DATA": self.data,
-                    "AGENTDOCS_ALLOW": "0"}
+                    "AGENTDOCS_ALLOW": "0", "CLAUDECODE": "1"}   # the hooks check inside Claude Code; a case outside sets None
         os.makedirs(self.env["HOME"])
 
     def private(self, name, *lines):
@@ -43,10 +43,12 @@ class Base(unittest.TestCase):
         return path
 
     def sh(self, cwd, *argv, env=None, stdin=None, timeout=None):
-        """Run a command with the isolated env; returns the CompletedProcess (no assertion)."""
+        """Run a command with the isolated env (a None value unsets that variable); returns the CompletedProcess (no
+        assertion)."""
         e = dict(os.environ)
         e.update(self.env)
         e.update(env or {})
+        e = {k: v for k, v in e.items() if v is not None}
         return subprocess.run(shexec.argv(argv), cwd=cwd, capture_output=True, encoding="utf-8", errors="replace", env=e, input=stdin, timeout=timeout)
 
     def git(self, cwd, *args):
@@ -321,6 +323,11 @@ class TestStore(Base):
 PRIV = "zqprivatezq"     # a synthetic private string; the real list is never read by tests
 
 
+def shq(path):
+    """A path as one sh word; `/` on Windows (Git's sh reads C:/x)."""
+    return shlex.quote(path.replace("\\", "/") if os.name == "nt" else path)
+
+
 def slurp(path):
     with open(path, encoding="utf-8") as fh:
         return fh.read()
@@ -554,7 +561,9 @@ class TestHooks(Base):
         hooks = os.path.join(r, ".git", "hooks")
         res = self.install(r)
         self.assertEqual(res.returncode, 0, res.stderr)
-        for name in docs.HOOK_NAMES:
+        for name in docs.FORWARD_HOOKS:     # the repo's own dir needs no forwarders
+            self.assertFalse(os.path.lexists(os.path.join(hooks, name)), name)
+        for name in docs.CHECK_HOOKS:
             path = os.path.join(hooks, name)
             self.assertTrue(os.access(path, os.X_OK))
             with open(path, encoding="utf-8") as fh:
@@ -566,10 +575,10 @@ class TestHooks(Base):
             self.assertNotIn("ORCH_BIN", text)
             if name != "post-checkout":
                 self.assertIn("ORCH_DOCS_PRIVATE=%s exec" % shlex.quote(os.path.join(self.data, "private")), text)
-        before = {n: slurp(os.path.join(hooks, n)) for n in docs.HOOK_NAMES}
+        before = {n: slurp(os.path.join(hooks, n)) for n in docs.CHECK_HOOKS}
         res = self.install(r)
         self.assertIn("already installed", res.stdout)
-        self.assertEqual(before, {n: slurp(os.path.join(hooks, n)) for n in docs.HOOK_NAMES})
+        self.assertEqual(before, {n: slurp(os.path.join(hooks, n)) for n in docs.CHECK_HOOKS})
 
         r2 = self.repo("ih2")
         own = os.path.join(r2, ".git", "hooks", "pre-push")
@@ -592,6 +601,11 @@ class TestHooks(Base):
         res = self.sh(self.tmp, LAUNCHER, "docs", "install-hooks", "--orch-bin", LAUNCHER, "--dir", custom)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(sorted(os.listdir(custom)), sorted(docs.HOOK_NAMES))
+        for name in docs.FORWARD_HOOKS:     # a forwarder never starts orch
+            text = slurp(os.path.join(custom, name))
+            self.assertEqual(text.split("\n")[:2], ["#!/bin/sh", "# orch docs hook"])
+            self.assertNotIn("ORCH", text.replace("ORCH_HOOK_CHAIN", ""))
+            self.assertNotIn("CLAUDECODE", text)
 
     def test_commit_is_blocked_by_the_pre_commit_shim(self):
         r = self.repo("pc")
@@ -731,23 +745,25 @@ class TestHooks(Base):
         self.assertEqual(shexec.readlink(os.path.join(far, ".agent")), entry)
         self.assertTrue(os.path.islink(os.path.join(far, "docs", "STATE.md")))
 
-    def test_shim_without_orch_fails_closed_for_commit_and_open_for_checkout(self):
+    def test_shim_without_orch_warns_and_allows_inside_and_outside_claude(self):
         r = self.repo("no")
         self.assertEqual(self.install(r, orch_bin=os.path.join(self.tmp, "missing")).returncode, 0)
         gitdir = os.path.dirname(shutil.which("git"))
         env = {"PATH": gitdir + os.pathsep + "/usr/bin:/bin"}
         self.assertIsNone(shutil.which("orch", path=env["PATH"]))
-        with open(os.path.join(r, "ok.txt"), "w", encoding="utf-8", newline="\n") as fh:
-            fh.write("ok\n")
-        self.git(r, "add", "ok.txt")
-        res = self.sh(r, "git", "commit", "-q", "-m", "y", env=env)
-        self.assertNotEqual(res.returncode, 0)
-        self.assertIn("claude plugin update orch@orch", res.stderr)
-        env["AGENTDOCS_ALLOW"] = "1"
-        self.assertEqual(self.sh(r, "git", "commit", "-q", "-m", "y", env=env).returncode, 0)
-        env["AGENTDOCS_ALLOW"] = "0"
-        res = self.sh(r, "git", "checkout", "-q", "-b", "other", env=env)
-        self.assertEqual(res.returncode, 0, res.stderr)
+        for claude in ("1", None):     # a CLAUDE.md the check would refuse goes in: orch is not there to run it
+            with open(os.path.join(r, "CLAUDE.md"), "w", encoding="utf-8", newline="\n") as fh:
+                fh.write("rules %s\n" % claude)
+            self.git(r, "add", "CLAUDE.md")
+            env["CLAUDECODE"] = claude
+            res = self.sh(r, "git", "commit", "-q", "-m", "y", env=env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stderr.count(docs.MISSING_ORCH), 1 if claude else 0, res.stderr)
+            res = self.sh(r, "git", "checkout", "-q", "-b", "other-%s" % claude, env=env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.git(r, "checkout", "-q", "main")
+            self.git(r, "commit", "-q", "--allow-empty", "-m", "next")
+        self.assertEqual(self.git(r, "rev-list", "--count", "HEAD").strip(), "5")
 
     def global_hooks(self, name="gh"):
         """A global hooks dir (core.hooksPath in the temp global config) holding orch shims, as `orch docs enable` leaves it."""
@@ -786,6 +802,14 @@ class TestHooks(Base):
         with open(os.path.join(r, "CLAUDE.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("rules\n")
         self.git(r, "add", "-f", "CLAUDE.md")
+        if os.name == "nt":     # no process table: the re-entry is refused at the depth limit, naming the fix
+            res = self.sh(r, "git", "commit", "-q", "-m", "x", timeout=60)
+            self.assertNotEqual(res.returncode, 0, res.stderr)
+            self.assertIn("pre-commit.pre-orch finds the repo's hook with `git rev-parse --git-path hooks/pre-commit`",
+                          res.stderr)
+            self.assertIn('"$(git rev-parse --git-common-dir)/hooks/pre-commit"', res.stderr)
+            self.assertEqual(self.git(r, "rev-list", "--count", "HEAD").strip(), "1")
+            return
         before = self.hook_temp_files()
         res = self.sh(r, "git", "commit", "-q", "-m", "x", timeout=60)
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -885,7 +909,7 @@ class TestHooks(Base):
             if refused:
                 self.assertIn("hooks deep", res.stderr)
 
-    def nested_commits(self, with_pre_orch):
+    def nested_commits(self, with_pre_orch, claude="1"):
         """F9: four repos under the global shims; each repo's own pre-commit commits in the next one (a clean
         environment for that repo, as a real hook must), so the commit in the first runs the hooks four levels deep."""
         hooks = self.global_hooks()
@@ -908,10 +932,14 @@ class TestHooks(Base):
             os.chmod(own, 0o755)
         if os.path.exists(log):
             os.unlink(log)
-        res = self.sh(repos[0], "git", "commit", "-q", "-m", "x", timeout=120)
+        res = self.sh(repos[0], "git", "commit", "-q", "-m", "x", env={"CLAUDECODE": claude}, timeout=120)
+        if with_pre_orch and claude and os.name == "nt":    # no process table: the --git-path shape is refused there
+            self.assertNotEqual(res.returncode, 0, res.stderr)
+            self.assertIn("git-common-dir", res.stderr)
+            return
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertNotIn("refusing instead of looping", res.stderr)
-        self.assertEqual(res.stderr.count("would enter this repo"), len(repos), res.stderr)    # each repo checked once
+        self.assertEqual(res.stderr.count("would enter this repo"), len(repos) if claude else 0, res.stderr)  # each once
         ran = slurp(log).split()
         self.assertEqual([w for w in ran if w.startswith("repo-hook")], ["repo-hook-%d" % i for i in range(4)])
         self.assertEqual(ran.count("pre-orch"), len(repos) if with_pre_orch else 0)
@@ -1002,8 +1030,171 @@ class TestHooks(Base):
         res = self.sh(self.tmp, LAUNCHER, "docs", "install-hooks", "--orch-bin", LAUNCHER, "--dir", d)
         self.assertEqual(res.returncode, 0, res.stderr)
         for n in docs.HOOK_NAMES:
-            self.assertIn('docs hook %s "$@"' % n, slurp(os.path.join(d, n)))
+            self.assertIn('docs hook %s "$@"' % n if n in docs.CHECK_HOOKS else 'exec "$T" "$@"', slurp(os.path.join(d, n)))
             self.assertNotIn("older body", slurp(os.path.join(d, n)))
+
+
+    # -- outside Claude Code (CLAUDECODE unset) the shims only chain, in sh ---------------------------
+
+    def python_trap(self):
+        """An env outside Claude Code whose PATH starts with python3, python and py scripts that record being run;
+        returns (env, log). Checked once first: sh finds the trap, not a real interpreter."""
+        bindir = os.path.join(self.tmp, "trap")
+        os.makedirs(bindir)
+        log = os.path.join(self.tmp, "python-ran.log")
+        for n in ("python3", "python", "py"):
+            p = os.path.join(bindir, n)
+            with open(p, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write('#!/bin/sh\necho "%s $*" >> %s\nexit 127\n' % (n, shq(log)))
+            os.chmod(p, 0o755)
+        env = {"PATH": bindir + os.pathsep + os.environ.get("PATH", ""), "CLAUDECODE": None}
+        self.sh(self.tmp, "sh", "-c", "python3 -V; python -V; py -3 -V", env=env)
+        self.assertEqual([ln.split()[0] for ln in slurp(log).split("\n") if ln], ["python3", "python", "py"])
+        os.unlink(log)
+        return env, log
+
+    def logging_hooks(self, repo, names, log, exit_code=0):
+        for n in names:
+            p = os.path.join(repo, ".git", "hooks", n)
+            with open(p, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write("#!/bin/sh\n%secho %s >> %s\nexit %d\n"
+                         % ("cat > /dev/null\n" if n == "pre-push" else "", n, shq(log), exit_code))
+            os.chmod(p, 0o755)
+
+    def test_outside_claude_plain_git_never_starts_python_and_runs_each_repo_hook_once(self):
+        self.global_hooks()
+        env, pylog = self.python_trap()
+        log = os.path.join(self.tmp, "hooks.log")
+        bare = os.path.join(self.tmp, "plain-remote.git")
+        self.git(self.tmp, "init", "-q", "--bare", "-b", "main", bare)
+        r = self.repo("plain")
+        self.git(r, "remote", "add", "origin", bare)
+        self.logging_hooks(r, ("pre-commit", "prepare-commit-msg", "commit-msg", "post-commit", "pre-merge-commit",
+                               "post-merge", "pre-rebase", "post-rewrite", "post-checkout", "pre-push"), log)
+
+        def run(*argv, cwd=r):
+            if os.path.exists(log):
+                os.unlink(log)
+            res = self.sh(cwd, *argv, env=env, timeout=60)
+            self.assertEqual(res.returncode, 0, (argv, res.stderr))
+            self.assertEqual(res.stderr, "", argv)
+            return slurp(log).split() if os.path.exists(log) else []
+
+        commit_hooks = ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit"]
+        self.assertEqual(run("git", "commit", "-q", "--allow-empty", "-m", "c1"), commit_hooks)
+        self.assertEqual(run("git", "push", "-q", "origin", "main"), ["pre-push"])
+        self.assertEqual(run("git", "checkout", "-q", "-b", "feature"), ["post-checkout"])
+        self.assertEqual(run("git", "commit", "-q", "--allow-empty", "-m", "f1"), commit_hooks)
+        self.assertEqual(run("git", "checkout", "-q", "main"), ["post-checkout"])
+        run("git", "commit", "-q", "--allow-empty", "-m", "c2")
+        self.assertEqual(sorted(run("git", "merge", "-q", "--no-ff", "-m", "m", "feature")),
+                         sorted(["pre-merge-commit", "prepare-commit-msg", "commit-msg", "post-merge"]))
+        self.assertEqual(run("git", "push", "-q", "origin", "main"), ["pre-push"])
+        run("git", "checkout", "-q", "-b", "topic", "main~1")
+        run("git", "commit", "-q", "--allow-empty", "-m", "t1")
+        ran = run("git", "rebase", "-q", "main")
+        self.assertEqual(len(ran), len(set(ran)), ran)                         # no hook twice
+        self.assertLessEqual({"pre-rebase", "post-rewrite"}, set(ran), ran)
+        run("git", "checkout", "-q", "main")
+        other = os.path.join(self.tmp, "plain-other")
+        self.git(self.tmp, "clone", "-q", bare, other)
+        self.git(other, "commit", "-q", "--allow-empty", "-m", "o1")
+        self.git(other, "push", "-q", "origin", "main")
+        self.assertEqual(run("git", "pull", "-q", "--no-rebase", "origin", "main"), ["post-merge"])
+        self.assertFalse(os.path.exists(pylog), slurp(pylog) if os.path.exists(pylog) else "")
+
+    def test_a_failing_hook_still_fails_the_git_command_inside_and_outside_claude(self):
+        self.global_hooks()
+        log = os.path.join(self.tmp, "hooks.log")
+        for claude in ("1", None):
+            for name in ("pre-commit", "commit-msg"):
+                with self.subTest(claude=claude, name=name):
+                    r = self.repo("fail-%s-%s" % (name, claude))
+                    self.logging_hooks(r, (name,), log, exit_code=1)
+                    res = self.sh(r, "git", "commit", "-q", "--allow-empty", "-m", "x", env={"CLAUDECODE": claude})
+                    self.assertNotEqual(res.returncode, 0, res.stderr)
+                    self.assertEqual(self.git(r, "rev-list", "--count", "HEAD").strip(), "1")
+
+    def test_inside_claude_the_check_refuses_as_before_and_outside_it_does_not_run(self):
+        self.global_hooks()
+        home = "/home/zqhomezq"       # a synthetic home path on the private list
+        self.private("agent-docs-deny-content.txt", home)
+        r = self.repo("st")
+        p = os.path.join(r, "docs", "STATE.md")
+        os.makedirs(os.path.dirname(p))
+        with open(p, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("see %s/x\n" % home)
+        self.git(r, "add", "-f", "docs/STATE.md")
+        res = self.sh(r, "git", "commit", "-q", "-m", "x", env={"CLAUDECODE": "1"})
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("    docs/STATE.md\n", res.stderr)
+        self.assertIn("    docs/STATE.md:see %s/x" % home, res.stderr)
+        self.assertEqual(self.git(r, "rev-list", "--count", "HEAD").strip(), "1")
+        for value in ("0", "", None):      # not inside Claude Code: no check (git-guard refuses changing it there)
+            res = self.sh(r, "git", "commit", "-q", "-m", "x", env={"CLAUDECODE": value})
+            self.assertEqual(res.returncode, 0, (value, res.stderr))
+            self.assertEqual(res.stderr, "", value)
+            self.git(r, "reset", "-q", "--soft", "HEAD~1")
+
+    def common_dir_pre_orch(self, hooks, log):
+        """The user's real global hook with gitleaks left out: bash, set -euo pipefail, the repo's hook found under
+        `git rev-parse --git-common-dir`, compared with itself."""
+        path = os.path.join(hooks, "pre-commit.pre-orch")
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write('#!/usr/bin/env bash\nset -euo pipefail\necho pre-orch >> %s\n'
+                     'common_dir="$(git rev-parse --git-common-dir)"\n'
+                     'repo_hook="$(cd "$common_dir" 2>/dev/null && pwd -P || true)/hooks/pre-commit"\n'
+                     'this_hook="${BASH_SOURCE[0]}"\n'
+                     'if [ -x "$repo_hook" ] && [ "$(cd "$(dirname "$repo_hook")" && pwd)/$(basename "$repo_hook")" != '
+                     '"$(cd "$(dirname "$this_hook")" && pwd)/$(basename "$this_hook")" ]; then\n'
+                     '  exec "$repo_hook" "$@"\nfi\n' % shq(log))
+        os.chmod(path, 0o755)
+
+    def test_a_pre_orch_hook_runs_the_repo_hook_once_inside_and_outside_claude(self):
+        for shape in ("git-path", "common-dir"):
+            for claude in ("1", None):
+                if shape == "git-path" and claude:
+                    continue    # test_a_pre_orch_hook_that_calls_the_shim_again_neither_loops_nor_checks_twice
+                with self.subTest(shape=shape, claude=claude):
+                    self.setUp()
+                    hooks = self.global_hooks()
+                    log = os.path.join(self.tmp, "ran.log")
+                    (self.looping_pre_orch if shape == "git-path" else self.common_dir_pre_orch)(hooks, log)
+                    r = self.repo("po")
+                    self.logging_hooks(r, ("pre-commit",), log)
+                    if os.path.exists(log):
+                        os.unlink(log)
+                    self.git(r, "config", "agentdocs.mode", "warn")   # the finding is reported on each check run
+                    with open(os.path.join(r, "CLAUDE.md"), "w", encoding="utf-8", newline="\n") as fh:
+                        fh.write("rules\n")
+                    self.git(r, "add", "-f", "CLAUDE.md")
+                    res = self.sh(r, "git", "commit", "-q", "-m", "x", env={"CLAUDECODE": claude}, timeout=60)
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertEqual(res.stderr.count("would enter this repo"), 1 if claude else 0, res.stderr)
+                    self.assertEqual(slurp(log).split(), ["pre-orch", "pre-commit"])
+                    self.assertEqual(self.git(r, "rev-list", "--count", "HEAD").strip(), "2")
+
+    def test_outside_claude_a_repo_hook_that_calls_the_shim_again_is_refused_not_looped(self):
+        hooks = self.global_hooks()
+        log = os.path.join(self.tmp, "ran.log")
+        r = self.repo("ro")
+        own = os.path.join(r, ".git", "hooks", "pre-commit")
+        with open(own, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write('#!/bin/sh\necho repo-hook >> %s\nexec %s "$@"\n' % (shq(log), shq(os.path.join(hooks, "pre-commit"))))
+        os.chmod(own, 0o755)
+        res = self.sh(r, "git", "commit", "-q", "--allow-empty", "-m", "x", env={"CLAUDECODE": None}, timeout=60)
+        self.assertNotEqual(res.returncode, 0, res.stderr)
+        self.assertIn("refusing instead of looping", res.stderr)
+        self.assertEqual(slurp(log).split(), ["repo-hook"])
+        # a chain value names its hook and repository: one for another repository changes nothing here
+        os.unlink(own)
+        for value in ("pre-commit:" + self.tmp, "!pre-commit:" + self.tmp, "x"):
+            res = self.sh(r, "git", "commit", "-q", "--allow-empty", "-m", "x",
+                          env={"CLAUDECODE": None, docs.CHAIN_ENV: value}, timeout=60)
+            self.assertEqual(res.returncode, 0, (value, res.stderr))
+
+    def test_outside_claude_a_repo_hook_committing_in_other_repos_under_a_re_entering_pre_orch(self):
+        self.nested_commits(with_pre_orch=True, claude=None)
 
 
 def tree_state(root):
@@ -1066,7 +1257,7 @@ class TestEnable(Base):
         for n in docs.HOOK_NAMES:
             self.assertTrue(docs.is_shim(os.path.join(hooks, n)), n)
         self.assertEqual(slurp(os.path.join(hooks, "pre-commit.pre-orch")), "#!/bin/sh\necho gitleaks-ish\n")
-        self.assertEqual(slurp(os.path.join(hooks, "commit-msg")), "#!/bin/sh\nexit 0\n")     # other hooks left alone
+        self.assertEqual(slurp(os.path.join(hooks, "commit-msg.pre-orch")), "#!/bin/sh\nexit 0\n")  # kept behind its forwarder
         self.assertIn("## Agent docs stay out of repos", slurp(self.cm))
         self.assertTrue(out.strip().split("\n")[-1].startswith("orch docs: enable: done"), out)
         state_on = (tree_state(hooks), slurp(self.gitconfig), slurp(self.cm), slurp(self.settings_file))
@@ -1084,6 +1275,48 @@ class TestEnable(Base):
         self.assertTrue(cm.startswith("# Mine\n") and "orch:begin" in cm)
         self.assertNotIn("Agent docs stay out of repos", cm)
         self.assertEqual(self.cmd("disable")[1].strip().split("\n")[-1], "orch docs: disable: nothing to do")
+
+    def test_enable_upgrades_an_older_install_in_place_and_disable_restores_the_first_state(self):
+        """An install from before the forwarders: three checking shims with an older body, pre-commit kept as
+        .pre-orch, a foreign commit-msg left alone. enable rewrites the shims, adds the forwarders (keeping the
+        foreign commit-msg behind its own), a second enable does nothing, disable restores the state before the first."""
+        hooks = self.foreign_hooks()
+        self.sh(self.tmp, "git", "config", "--global", "core.hooksPath", hooks)
+        hooks0, cfg0 = tree_state(hooks), slurp(self.gitconfig)
+        pc = os.path.join(hooks, "pre-commit")
+        os.rename(pc, pc + ".pre-orch")
+        old = [os.path.join(hooks, n) for n in docs.CHECK_HOOKS]
+        for p in old:
+            with open(p, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write("#!/bin/sh\n# orch docs hook\n# an older body\nexit 0\n")
+            os.chmod(p, 0o755)
+        rec = {"dir": hooks, "prev": hooks, "set_hooks_path": False, "created_dir": False,
+               "renamed": [{"from": pc, "to": pc + ".pre-orch"}], "wrote": old, "complete": True}
+        with mock.patch.dict(os.environ, self.env):
+            from orchlib import settings
+            settings.update({"agent_docs": "on", docs.RECORD_KEY: rec})
+        rc, out, err = self.cmd("enable")
+        self.assertEqual(rc, 0, err)
+        for n in docs.HOOK_NAMES:
+            self.assertIn("wrote %s\n" % os.path.join(hooks, n), out)
+            self.assertTrue(docs.is_shim(os.path.join(hooks, n)), n)
+            self.assertNotIn("older body", slurp(os.path.join(hooks, n)))
+        cm = os.path.join(hooks, "commit-msg")
+        self.assertIn("renamed %s -> %s.pre-orch" % (cm, cm), out)
+        self.assertEqual(slurp(cm + ".pre-orch"), "#!/bin/sh\nexit 0\n")
+        self.assertEqual(slurp(pc + ".pre-orch"), "#!/bin/sh\necho gitleaks-ish\n")
+        with mock.patch.dict(os.environ, self.env):
+            rec = docs.hooks_record()
+        self.assertEqual(sorted(rec["wrote"]), sorted(os.path.join(hooks, n) for n in docs.HOOK_NAMES))   # once each
+        state_on = (tree_state(hooks), slurp(self.settings_file))
+        rc, out, err = self.cmd("enable")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out.strip().split("\n")[-1], "orch docs: enable: nothing to do")
+        self.assertEqual((tree_state(hooks), slurp(self.settings_file)), state_on)
+        rc, out, err = self.cmd("disable")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(tree_state(hooks), hooks0)
+        self.assertEqual(slurp(self.gitconfig), cfg0)
 
     def test_round_trip_with_no_hooks_path_set(self):
         cfg0 = slurp(self.gitconfig)

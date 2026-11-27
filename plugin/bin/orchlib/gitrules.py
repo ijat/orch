@@ -17,10 +17,10 @@ import shlex
 ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=")
 # Names that move git's configuration (the hooks directory and the hook settings live there), or the programs and data
 # the hooks run from; AGENTDOCS_ALLOW is the hooks' own override; CLAUDECODE is the switch that makes the git hooks run
-# orch's check at all. A word that assigns, names (unset, export -n, env -u) or `-u`/`--unset=`-names one of them is
-# risky on a git line.
+# orch's check at all; ORCH_HOOK_CHAIN picks the hook the shims' sh chain runs. A word that assigns, names (unset,
+# export -n, env -u) or `-u`/`--unset=`-names one of them is risky on a git line.
 GUARDED_WORD = re.compile(r"^(?:-u|--unset=)?(HOME|XDG_CONFIG_HOME|GIT_CONFIG\w*|GIT_EXEC_PATH|PATH|PYTHON\w*|ORCH_BIN|"
-                          r"ORCH_DATA|ORCH_DIR|ORCH_DOCS_PRIVATE|AGENTDOCS_ALLOW|CLAUDECODE)(?:\+?=.*)?$", re.S)
+                          r"ORCH_DATA|ORCH_DIR|ORCH_DOCS_PRIVATE|ORCH_HOOK_CHAIN|AGENTDOCS_ALLOW|CLAUDECODE)(?:\+?=.*)?$", re.S)
 ALLOW_ASSIGN = re.compile(r"^AGENTDOCS_ALLOW\+?=")
 SHORT_N = re.compile(r"^-[a-zA-Z]*n[a-zA-Z]*$")
 NO_VERIFY_SUB = re.compile(r"--no-v(?:e(?:r(?:i(?:fy?)?)?)?)?(?![\w-])")
