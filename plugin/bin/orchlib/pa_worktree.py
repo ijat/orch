@@ -2,9 +2,9 @@
 current branch, and taken away again only by git's own non-forcing rules.
 
 orch never edits, resets or removes a checkout or branch it did not create: every git call here names only `pa/<key>` or
-`.claude/worktrees/pa-<key>` (and reads HEAD or the branch's upstream). Never `prune`, never `--force`, never `-D`.
-A worktree is made, opened and removed only inside the repo's own `.claude/worktrees`, with no link or junction on
-the way (place_problem).
+`.claude/worktrees/pa-<key>` (and reads HEAD, the branch's upstream, the worktree list and which refs hold a commit).
+Never `prune`, never `--force`, never `-D`. A worktree is made, opened and removed only inside the repo's own
+`.claude/worktrees`, with no link or junction on the way (place_problem), and forget never leaves a commit on no ref.
 The runners (_git, _docs_link) are module-level so tests can replace them.
 """
 import os
@@ -165,12 +165,73 @@ def _stored(rec):
     return repo, path, branch
 
 
+def _entries(out):
+    """`git worktree list --porcelain -z` as [{"worktree": path, "HEAD": sha, "branch": ref, "detached": "", …}]."""
+    entries, cur = [], None
+    for field in out.split("\0"):
+        if field.startswith("worktree "):
+            cur = {"worktree": field[len("worktree "):]}
+            entries.append(cur)
+        elif cur is not None and field:
+            name, _, value = field.partition(" ")
+            cur[name] = value
+    return entries
+
+
+def _same_place(listed, path):
+    """Whether git's listed worktree path and `path` name one folder: the same real path (case-folded where the OS folds
+    case), or one folder on disk (a case-insensitive disk keeps the case it was given)."""
+    if os.path.normcase(os.path.realpath(listed)) == os.path.normcase(os.path.realpath(path)):
+        return True
+    try:
+        return os.path.samefile(listed, path)
+    except (OSError, ValueError):
+        return False
+
+
+def _refs_holding(repo, commit):
+    """Up to two refs whose history holds `commit` (a sha or a full ref name), None when git cannot tell."""
+    res = _git(repo, "for-each-ref", "--contains", commit, "--count=2", "--format=%(refname)")
+    if not res.ok:
+        return None
+    return [line for line in res.out.split("\n") if line]
+
+
+def _head_problem(repo, path):
+    """Why removing the worktree at `path` would lose a commit or cannot be judged, else None (F16).
+
+    `git worktree remove` drops a clean worktree whatever its HEAD is, so a HEAD detached at a commit that no branch,
+    tag or other ref holds would be left on no ref. Read from the main checkout: git's worktree list and the refs that
+    hold the commit; no git runs inside the worktree."""
+    res = _git(repo, "worktree", "list", "--porcelain", "-z")
+    if not res.ok:
+        return "cannot read git's worktree list in %s: %s" % (repo, merge.first_lines(res, 2))
+    mine = [e for e in _entries(res.out) if _same_place(e["worktree"], path)]
+    if not mine:
+        return "git lists no worktree at %s" % path if os.path.lexists(path) else None
+    if "detached" not in mine[0]:
+        return None
+    sha = mine[0].get("HEAD", "")
+    if not merge.HEX_RE.match(sha):
+        return "cannot read which commit the worktree %s is on" % path
+    held = _refs_holding(repo, sha)
+    if held is None:
+        return "cannot tell which refs hold commit %s in %s" % (sha, repo)
+    if not held:
+        return ("the worktree %s is on no branch (HEAD detached at %s) and no branch, tag or other ref holds that "
+                "commit, so removing the worktree would lose it; keep it first (git -C %s branch <name> %s)"
+                % (path, sha[:12], repo, sha))
+    return None
+
+
 def check_forget(rec):
     """None when forget may remove this record's worktree and branch, else the reason (git's, for an unmerged branch).
 
-    The path and branch must be the recomputed ones, in a safe place (_place_problem), both checked before any git call,
-    and the branch merged by `git branch -d`'s rule: into its upstream when one is set and resolves, else into the main
-    checkout's HEAD."""
+    Before any git call: the path and branch must be the recomputed ones, in a safe place (_place_problem). Then forget
+    must leave no commit on no ref: a worktree git lists there with a detached HEAD needs a ref that holds that commit
+    (_head_problem), and the branch must be merged by `git branch -d`'s rule (into its upstream when one is set and
+    resolves, else into the main checkout's HEAD) and its tip held by some other ref too, which a detached main
+    checkout's HEAD is not."""
     try:
         got = _stored(rec)
     except OrchError as exc:
@@ -178,7 +239,7 @@ def check_forget(rec):
     if got is None:
         return None
     repo, path, branch = got
-    problem = _place_problem(repo, path)
+    problem = _place_problem(repo, path) or _head_problem(repo, path)
     if problem is not None:
         return "%s; nothing removed" % problem
     ref = "refs/heads/" + branch
@@ -196,6 +257,13 @@ def check_forget(rec):
         return NOT_MERGED % branch
     if not merged.ok:
         return merge.first_lines(merged, 2)
+    held = _refs_holding(repo, ref)
+    if held is None:
+        return "cannot tell which refs hold %s in %s; nothing removed" % (branch, repo)
+    if not [r for r in held if r != ref]:
+        return ("no branch, tag or other ref but %s holds its tip (it is merged only into the main checkout's "
+                "detached HEAD), so deleting it would leave that commit on no ref; check out a branch in %s first; "
+                "nothing removed" % (branch, repo))
     return None
 
 

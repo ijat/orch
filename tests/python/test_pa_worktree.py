@@ -1,6 +1,7 @@
 """pa_worktree: a project agent's worktree and branch, made from the main checkout's branch and removed only by git's
 non-forcing rules (temp repos only)."""
 import os
+import shutil
 import unittest
 from unittest import mock
 
@@ -9,6 +10,8 @@ from pa_testbase import PABase
 
 from orchlib import merge, pa_worktree, paths
 from orchlib.paths import OrchError
+
+REMOVALS = (("worktree", "remove"), ("branch", "-d"))    # the two git calls that take something away
 
 
 class WorktreeBase(PABase):
@@ -133,7 +136,7 @@ class TestForget(WorktreeBase):
         self.git(self.path, "commit", "-q", "-m", "on pa/x")
         with mock.patch.object(pa_worktree, "_git", wraps=pa_worktree._git) as git:
             self.refused(self.rec(self.made), "not fully merged")
-        self.assertFalse(any(c.args[1:2] in (("worktree",), ("branch",)) for c in git.call_args_list))
+        self.assertFalse(any(c.args[1:3] in REMOVALS for c in git.call_args_list))
 
     def test_clean_merged_one_goes(self):
         rec = self.rec(self.made)
@@ -178,7 +181,7 @@ class TestForget(WorktreeBase):
         with mock.patch.object(pa_worktree, "_git", wraps=pa_worktree._git) as git:
             self.assertIsNone(pa_worktree.check_forget(rec))
             self.assertIsNone(pa_worktree.remove(rec))
-        self.assertEqual({c.args[1] for c in git.call_args_list}, {"show-ref"})
+        self.assertEqual({c.args[1:3] for c in git.call_args_list}, {("show-ref", "--verify"), ("worktree", "list")})
 
     def test_a_missing_branch_with_the_worktree_still_there(self):
         """Only the branch is gone (the worktree is detached): the worktree still goes by git's non-forcing rule."""
@@ -197,6 +200,70 @@ class TestForget(WorktreeBase):
         for c in git.call_args_list:
             for a in c.args[1:]:
                 self.assertNotIn(a, ("-D", "--force", "-f", "prune", "reset", "checkout", "clean"))
+
+    # -- forget never leaves a commit on no ref (F16) -----------------------------------------------------------
+
+    def detached_commit(self):
+        """An agent's `git checkout --detach` and a commit there: pa/x stays at main's tip, so it is merged."""
+        self.git(self.path, "checkout", "-q", "--detach")
+        self.write(os.path.join(self.path, "d.txt"), "d\n")
+        self.git(self.path, "add", "d.txt")
+        self.git(self.path, "commit", "-q", "-m", "detached")
+        return self.git(self.path, "rev-parse", "HEAD")
+
+    def kept(self, sha):
+        """forget refuses, naming the commit, and runs nothing that takes anything away."""
+        with mock.patch.object(pa_worktree, "_git", wraps=pa_worktree._git) as git:
+            reason = pa_worktree.check_forget(self.rec(self.made))
+        self.assertIn("no branch, tag or other ref holds that commit", reason or "")
+        self.assertIn(sha[:12], reason)
+        self.assertFalse(any(c.args[1:3] in REMOVALS for c in git.call_args_list))
+
+    def test_a_detached_commit_on_no_ref_is_refused_while_the_branch_is_merged(self):
+        sha = self.detached_commit()
+        self.kept(sha)
+        self.assertEqual(self.git(self.path, "rev-parse", "HEAD"), sha)
+        self.assertIn("pa/x", self.git(self.repo, "branch", "--list", "pa/x"))
+
+    def test_a_detached_commit_on_no_ref_is_refused_when_the_branch_is_gone(self):
+        sha = self.detached_commit()
+        self.git(self.repo, "branch", "-d", "pa/x")    # git allows it: pa/x itself is merged
+        self.kept(sha)
+        self.assertEqual(self.git(self.path, "rev-parse", "HEAD"), sha)
+
+    def test_a_detached_commit_another_ref_holds_goes(self):
+        sha = self.detached_commit()
+        self.git(self.repo, "tag", "keep", sha)
+        rec = self.rec(self.made)
+        self.assertIsNone(pa_worktree.check_forget(rec))
+        self.assertIsNone(pa_worktree.remove(rec))
+        self.assertFalse(os.path.lexists(self.path))
+        self.assertEqual(self.git(self.repo, "rev-parse", "keep^{commit}"), sha)
+
+    def test_a_worktree_folder_deleted_by_hand_still_keeps_its_detached_commit(self):
+        """git still lists it (prunable): its HEAD is all that holds the commit until git prunes it."""
+        sha = self.detached_commit()
+        shutil.rmtree(self.path)
+        self.kept(sha)
+        self.assertIn(sha, self.git(self.repo, "worktree", "list", "--porcelain"))
+
+    def test_a_folder_git_lists_no_worktree_at_is_refused(self):
+        self.git(self.repo, "worktree", "remove", self.path)
+        os.makedirs(self.path)
+        self.assertIn("git lists no worktree at", pa_worktree.check_forget(self.rec(self.made)) or "")
+        self.assertTrue(os.path.isdir(self.path))
+
+    def test_a_branch_merged_only_into_a_detached_main_head_is_refused(self):
+        """git branch -d would delete pa/x (merged into HEAD), and then no ref would hold its commit."""
+        self.write(os.path.join(self.path, "b.txt"), "b\n")
+        self.git(self.path, "add", "b.txt")
+        self.git(self.path, "commit", "-q", "-m", "on pa/x")
+        tip = self.git(self.repo, "rev-parse", "pa/x")
+        self.git(self.repo, "checkout", "-q", "--detach")
+        self.git(self.repo, "merge", "-q", "--no-ff", "--no-edit", "pa/x")
+        self.git(self.repo, "merge-base", "--is-ancestor", "pa/x", "HEAD")    # merged by git's own rule
+        self.refused(self.rec(self.made), "merged only into the main checkout's detached HEAD")
+        self.assertEqual(self.git(self.repo, "rev-parse", "pa/x"), tip)
 
 
 class TestPlace(WorktreeBase):
