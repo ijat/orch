@@ -150,6 +150,10 @@ class NoImplicitEncoding(unittest.TestCase):
                         bad.append("%s: text open without encoding" % where)
                     if any(c in str(mode) for c in "wax") and "newline" not in kws:
                         bad.append("%s: text write without newline" % where)
+                if name == "open" and owner == "os":
+                    # a bare os.open fd is a text-mode CRT fd on Windows: os.write on it turns "\n" into "\r\n"
+                    if "O_BINARY" not in ast.dump(node):
+                        bad.append("%s: os.open without O_BINARY" % where)
                 if owner == "subprocess":
                     for k in node.keywords:
                         if k.arg in ("text", "universal_newlines") and getattr(k.value, "value", None) is True:

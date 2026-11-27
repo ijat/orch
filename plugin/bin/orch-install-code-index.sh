@@ -203,7 +203,7 @@ if info.file_size == 0:
 if info.file_size > limit:
     die("binary larger than %d bytes" % limit)
 fd = os.open(os.path.join(out, "orch-index"),
-             os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o700)
+             os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o700)
 total = 0
 with zf.open(info) as src, os.fdopen(fd, "wb") as dst:
     while True:
@@ -280,7 +280,7 @@ src = tf.extractfile(found)
 if src is None:
     die("unreadable binary member")
 fd = os.open(os.path.join(out, "orch-index"),
-             os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o700)
+             os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o700)
 total = 0
 with os.fdopen(fd, "wb") as dst:
     while True:

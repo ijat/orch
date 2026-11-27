@@ -385,7 +385,7 @@ class TaskLock(object):
         self.fd = None
 
     def __enter__(self):
-        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o644)
         if os.name == "nt":
             # LK_LOCK gives up after 10 tries a second apart; keep trying, as flock would block.
             while True:
@@ -435,8 +435,9 @@ def write_atomic(path, data, mode=None):
 
 
 def append_bytes(path, data):
-    """Append with one os.write; O_APPEND keeps concurrent writers from interleaving."""
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    """Append with one os.write; O_APPEND keeps concurrent writers from interleaving. O_BINARY: a bare os.open fd on
+    Windows is a text-mode CRT fd, and os.write on it turns every "\n" into "\r\n"."""
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o644)
     try:
         written = os.write(fd, data)
         if written != len(data):
