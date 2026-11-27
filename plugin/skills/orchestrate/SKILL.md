@@ -452,6 +452,21 @@ never filler such as "n/a" or "obvious"); the recommended option and every optio
 explained, never given a reason. There is no cap on options or questions; `orch ask` warns at 20 open questions and still
 parks, so group related ones and merge duplicates. `orch status --json` carries each task's questions for orch-pane.
 
+**Dependent questions.** A question that matters only for one answer of an earlier one is parked after it with
+`--show-if "Q<n>=<label>"` (`orch ask --show-if`; repeatable, all must hold; `Q<n>=A,B`: any of those). It names only
+questions already parked (a lower id) and their option labels, never Hold on; it takes their group; `--assume` does not
+combine with it. It waits until the earlier answers call for it, and its `--blocks` steps stay blocked meanwhile. Once an
+earlier answer goes another way it is not needed: it is not asked and blocks nothing. `orch answer` and `orch answers`
+refuse a question that is not shown.
+
+**Changed answers.** The user can change a sent answer in orch-pane; when they ask you to, run `orch answer <qid>
+"<answer>" --change` (never with `--via pane`, which is the pane's). The old answer is kept, and a later answer the new one
+no longer calls for is taken back. On a change wake (`orch-pane: the user changed the answer to Q<n>…`) or a `changed:`
+line from `orch checkpoint`, first tell the user what was already done on the old answer and what you will redo. Work that
+cannot be undone (a merge, a push, a deletion, a message sent) is reported to the user, never silently redone. A role still
+running on the old answer is stopped or its result redone: say which. A dependent question the change removed is not
+asked; one asked again shows its earlier answer.
+
 **Panel questions are mandatory, and only there.** With this skill loaded, every question for the user (a role's, a skill's
 such as the `orch:init` skill's, the plan gate's or your own) is parked with `orch ask` and answered in orch-pane. Never ask it in
 text, never with `AskUserQuestion` (an orch hook refuses it while a subagent of this task is running: a pop-up holds
