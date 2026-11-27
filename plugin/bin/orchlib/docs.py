@@ -20,7 +20,7 @@ import subprocess
 import sys
 import types
 
-from .paths import is_link, link_dir, native, readlink, remove_link
+from .paths import is_link, link_dir, native, readlink, remove_link, which
 from .paths import expanduser
 from .paths import OrchError, docs_store, pointer_path, private_dir
 
@@ -950,7 +950,7 @@ def chain_hook(name, args, cwd, stdin_data=None, reentry=False, depth=None):
         env[DEPTH_ENV] = "%d:%s" % (depth, depth_key(name, cwd))
     argv = [target] + list(args)
     if os.name == "nt":     # CreateProcess cannot run a script: sh execs it, which honours its `#!` line (python, node, an
-        argv = [shutil.which("sh") or "sh", "-c", 'exec "$0" "$@"'] + argv     # .exe) as git does, and runs a bare sh script
+        argv = [which("sh") or "sh", "-c", 'exec "$0" "$@"'] + argv     # .exe) as git does, and runs a bare sh script
     try:
         return subprocess.run(argv, input=stdin_data, encoding="utf-8", errors="replace",
                               env=env).returncode

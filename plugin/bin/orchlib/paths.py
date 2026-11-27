@@ -46,6 +46,49 @@ def native(path):
     return path.replace("/", os.sep) if os.sep != "/" else path
 
 
+def exec_path_dirs():
+    """The PATH directories a bare program name may be found in. On Windows: absolute entries only, never the current
+    directory (an empty, `.` or relative entry, or one naming the cwd): orch runs with a cloned repository as its cwd,
+    and a git.exe or sh.bat at that repository's root must never run as orch's git or sh. Elsewhere PATH as it is."""
+    dirs = [d for d in os.environ.get("PATH", os.defpath).split(os.pathsep)]
+    if os.name != "nt":
+        return dirs
+    try:
+        cwd = os.path.normcase(os.path.abspath(os.getcwd()))
+    except OSError:
+        cwd = None
+    out, seen = [], set()
+    for d in dirs:
+        d = d.strip().strip('"')
+        if not d or not os.path.isabs(d):
+            continue
+        key = os.path.normcase(os.path.abspath(d))
+        if key == cwd or key in seen:
+            continue
+        seen.add(key)
+        out.append(d)
+    return out
+
+
+def which(name):
+    """shutil.which for a bare program name, never answered from the current directory on Windows. Python 3.9-3.11's
+    which() puts the cwd first on win32 whatever the environment says (only 3.12 reads NoDefaultCurrentDirectoryInExePath),
+    so on Windows orch walks exec_path_dirs() itself, with PATHEXT as which() uses it. Returns an absolute path or None."""
+    if os.name != "nt":
+        return shutil.which(name)
+    exts = [e for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if e]
+    if any(name.lower().endswith(e.lower()) for e in exts):
+        names = [name]
+    else:
+        names = [name + e for e in exts]
+    for d in exec_path_dirs():
+        for n in names:
+            p = os.path.join(d, n)
+            if os.path.isfile(p):
+                return os.path.abspath(p)
+    return None
+
+
 def readlink(path):
     """os.readlink without the `\\\\?\\` prefix Windows puts on an absolute target (`\\\\?\\C:\\x` -> `C:\\x`)."""
     target = os.readlink(path)
@@ -559,7 +602,7 @@ def refresh_index(warn):
     argv = [script]
     if os.name == "nt":
         # Windows can't exec a .sh; Claude Code there runs on Git Bash, which provides bash.
-        bash = shutil.which("bash")
+        bash = which("bash")
         if not bash:
             warn("index not refreshed: no bash on PATH")
             return

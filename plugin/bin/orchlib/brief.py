@@ -5,7 +5,6 @@ import glob
 import os
 import re
 import shlex
-import shutil
 import sys
 
 from . import cli
@@ -20,7 +19,7 @@ from . import policy as pol
 from . import questions as qs
 from . import status as st
 from . import tiers
-from .paths import expanduser, native, user_home
+from .paths import exec_path_dirs, expanduser, native, user_home, which
 from .paths import BIN_DIR, OrchError, TaskLock, decode_text, orch_root, require_write_allowed, task_names, write_atomic
 
 SUPERSEDE_RE = re.compile(r"restat|replaces|replaced|supersed|\bnew block\b", re.I)
@@ -128,11 +127,11 @@ def to_worktree(c, path):
 def which_orch():
     """The `orch` a shell would run. Windows: the extensionless launcher on PATH too (shutil.which wants an extension)."""
     if os.name == "nt":
-        for d in os.environ.get("PATH", "").split(os.pathsep):
-            p = os.path.join(d.strip('"'), "orch")
-            if d and os.path.isfile(p):
+        for d in exec_path_dirs():      # never the current directory (exec_path_dirs)
+            p = os.path.join(d, "orch")
+            if os.path.isfile(p):
                 return p
-    return shutil.which("orch")
+    return which("orch")
 
 
 def orch_cli():

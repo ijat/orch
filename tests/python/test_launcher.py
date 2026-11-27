@@ -195,40 +195,94 @@ class Launcher(unittest.TestCase):
         self.assertEqual(len(r.stdout.splitlines()), 3)
 
 
-@unittest.skipUnless(os.name == "nt", "Windows only: CreateProcess searches the current directory before PATH")
+# Run in the planted directory by WindowsCwdLookup: every lookup orch makes by a bare program name, printed one per line.
+# Python 3.9-3.11's shutil.which() searches the cwd first on win32 whatever NoDefaultCurrentDirectoryInExePath says (3.12
+# reads it, in shutil._win_path_needs_curdir); forcing that function to say yes gives the same lookup on 3.12+, so the
+# test fails without orch's own which() on every accepted Python, not only on an old one.
+CWD_LOOKUP_CODE = r"""
+import os, shutil, subprocess, sys
+sys.path.insert(0, sys.argv[1])
+from orchlib import brief, docs, doctor, paths
+if hasattr(shutil, "_win_path_needs_curdir"):
+    shutil._win_path_needs_curdir = lambda cmd, mode: True
+print("control " + "|".join(str(shutil.which(n)) for n in ("sh", "bash", "git", "orch")))
+print("git " + docs.git(None, "--version").stdout.strip())
+print("which " + "|".join(str(paths.which(n)) for n in ("sh", "bash", "git")))
+print("windows_bash " + str(doctor.windows_bash()))
+print("which_orch " + str(brief.which_orch()))
+real_run, ran = subprocess.run, []
+def record(argv, *a, **k):
+    ran.append(argv[0])
+    return subprocess.CompletedProcess(argv, 0, b"", b"")
+subprocess.run = record
+try:
+    paths.refresh_index(lambda m: print("warn " + m))
+finally:
+    subprocess.run = real_run
+print("refresh_index " + ran[0])
+print("chain_hook %d" % docs.chain_hook("pre-commit", [], os.getcwd()))
+"""
+
+
+@unittest.skipUnless(os.name == "nt", "Windows only: CreateProcess and shutil.which search the current directory first")
 class WindowsCwdLookup(unittest.TestCase):
-    """A cloned repository's git.exe / sh.bat at its root must never be run by orch (it runs with the repo as cwd)."""
+    """A cloned repository's git.exe / bash.exe / sh.bat / bash.bat / orch.bat at its root must never be run (or named)
+    by orch, which runs with the repo as cwd: through CreateProcess (docs.git) and through every which() call site
+    (chain_hook's sh, refresh_index's bash, doctor's git and the bash beside it, brief's orch)."""
 
     def test_orch_never_runs_git_or_sh_from_the_current_directory(self):
         def without_switch():     # os.environ keys are upper-cased on Windows, and orchlib (imported by other tests) sets it
             return {k: v for k, v in os.environ.items() if k.upper() != "NODEFAULTCURRENTDIRECTORYINEXEPATH"}
         tmp = tempfile.mkdtemp(prefix="orch-cwd-lookup-")
         self.addCleanup(shutil.rmtree, tmp, True)
+        real_git = shutil.which("git")
+        self.assertEqual(subprocess.run([real_git, "init", "-q", tmp], capture_output=True).returncode, 0)
         hostname = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "hostname.exe")
-        shutil.copyfile(hostname, os.path.join(tmp, "git.exe"))         # prints the host name, never "git version"
-        marker = os.path.join(tmp, "sh-ran")
-        with open(os.path.join(tmp, "sh.bat"), "w", encoding="utf-8", newline="\r\n") as fh:
-            fh.write('@echo off\necho planted> "%s"\n' % marker)
-        code = ("import shutil, sys\nsys.path.insert(0, sys.argv[1])\nfrom orchlib import docs\n"
-                "print(docs.git(None, '--version').stdout.strip())\nprint(shutil.which('sh'))\n")
-        # the control: without orchlib's switch the same lookups do find the planted files (the plant works)
+        for exe in ("git.exe", "bash.exe"):          # print the host name, never "git version"
+            shutil.copyfile(hostname, os.path.join(tmp, exe))
+        markers = {}
+        for name in ("sh", "bash", "orch"):
+            markers[name] = os.path.join(tmp, name + "-ran")
+            with open(os.path.join(tmp, name + ".bat"), "w", encoding="utf-8", newline="\r\n") as fh:
+                fh.write('@echo off\necho planted> "%s"\n' % markers[name])
+        hook_ran = os.path.join(tmp, "hook-ran")
+        with open(os.path.join(tmp, ".git", "hooks", "pre-commit.pre-orch"), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("#!/bin/sh\necho ran > '%s'\n" % hook_ran.replace("\\", "/"))
+        # the control: without orchlib's switch a bare lookup does find the planted files (the plant works)
         bare = subprocess.run([sys.executable, "-I", "-c", "import shutil, subprocess\nprint(shutil.which('sh'))\n"
                                "print(subprocess.run(['git', '--version'], capture_output=True, text=True).stdout.strip())"],
                               cwd=tmp, capture_output=True, encoding="utf-8", errors="replace", timeout=60,
                               env=without_switch())
-        self.assertIn("SH.BAT", bare.stdout.upper().replace("\\", "/"), "the plant is not found by a bare lookup: " + bare.stdout)
-        r = subprocess.run([sys.executable, "-I", "-c", code, BIN], cwd=tmp, capture_output=True, encoding="utf-8",
-                           errors="replace", timeout=60,
-                           env=without_switch())
+        self.assertIn("SH.BAT", bare.stdout.upper(), "the plant is not found by a bare lookup: " + bare.stdout)
+        self.assertNotIn("git version", bare.stdout, "CreateProcess did not pick the planted git.exe: " + bare.stdout)
+        r = subprocess.run([sys.executable, "-I", "-c", CWD_LOOKUP_CODE, BIN], cwd=tmp, capture_output=True,
+                           encoding="utf-8", errors="replace", timeout=120,
+                           env=dict(without_switch(), ORCH_NO_INDEX=""))
         self.assertEqual(r.returncode, 0, r.stderr)
-        git_line, sh_line = r.stdout.splitlines()[:2]
-        self.assertTrue(git_line.startswith("git version"), git_line)
-        self.assertFalse(os.path.normcase(sh_line).startswith(os.path.normcase(tmp)), sh_line)
-        self.assertFalse(os.path.exists(marker))
+        lines = dict(line.split(" ", 1) for line in r.stdout.splitlines() if " " in line)
+        control = lines["control"].upper()
+        for planted in ("SH.BAT", "BASH.BAT", "GIT.EXE"):    # which() without orch's helper finds every plant here
+            self.assertIn(planted, control, lines["control"])
+
+        def outside(path):
+            path = os.path.normcase(os.path.abspath(path))
+            return os.path.dirname(path) != os.path.normcase(os.path.abspath(tmp))
+
+        self.assertTrue(lines["git"].startswith("git version"), lines["git"])
+        for path in lines["which"].split("|") + [lines["refresh_index"]]:
+            self.assertTrue(os.path.isabs(path) and outside(path), (path, r.stdout))
+        if lines["windows_bash"] != "None":
+            self.assertTrue(outside(lines["windows_bash"]), lines["windows_bash"])
+        if lines["which_orch"] != "None":
+            self.assertTrue(outside(lines["which_orch"]), lines["which_orch"])
+        self.assertEqual(lines["chain_hook"], "0", r.stdout + r.stderr)
+        self.assertTrue(os.path.exists(hook_ran), "chain_hook did not run the hook through a real sh: " + r.stdout)
+        self.assertNotIn("warn", lines, r.stdout)
         v = subprocess.run(shexec.argv([os.path.join(BIN, "orch"), "--version"]), cwd=tmp, capture_output=True,
                            encoding="utf-8", errors="replace", timeout=60)
         self.assertEqual((v.returncode, v.stdout.split()[:1]), (0, ["orch"]), v.stderr)
-        self.assertFalse(os.path.exists(marker))
+        for name, marker in markers.items():
+            self.assertFalse(os.path.exists(marker), "the planted %s.bat ran" % name)
 
 
 if __name__ == "__main__":

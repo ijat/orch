@@ -914,14 +914,14 @@ class TestFix(DoctorBase):
         gitdir = os.path.join(self.tmp, "Git", "cmd")
         make_exec(os.path.join(gitdir, "git.exe"))
         bash = make_exec(os.path.join(self.tmp, "Git", "bin", "bash.exe"))
-        with mock.patch.object(shutil, "which", return_value=os.path.join(gitdir, "git.exe")):
+        with mock.patch.object(doctor.paths, "which", return_value=os.path.join(gitdir, "git.exe")):
             self.assertEqual(doctor.windows_bash(), os.path.realpath(bash))
 
     def test_windows_bash_is_found_from_the_mingw64_git_a_git_bash_session_finds_first(self):
         gitdir = os.path.join(self.tmp, "Git", "mingw64", "bin")
         make_exec(os.path.join(gitdir, "git.exe"))
         bash = make_exec(os.path.join(self.tmp, "Git", "bin", "bash.exe"))
-        with mock.patch.object(shutil, "which", return_value=os.path.join(gitdir, "git.exe")):
+        with mock.patch.object(doctor.paths, "which", return_value=os.path.join(gitdir, "git.exe")):
             self.assertEqual(doctor.windows_bash(), os.path.realpath(bash))
 
     def test_a_dead_marker_is_removed(self):
