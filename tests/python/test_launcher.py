@@ -260,14 +260,13 @@ class WindowsCwdLookup(unittest.TestCase):
                            env=dict(without_switch(), ORCH_NO_INDEX=""))
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = dict(line.split(" ", 1) for line in r.stdout.splitlines() if " " in line)
-        control = lines["control"].upper()
-        for planted in ("SH.BAT", "BASH.BAT", "GIT.EXE"):    # which() without orch's helper finds every plant here
-            self.assertIn(planted, control, lines["control"])
 
-        def outside(path):
-            path = os.path.normcase(os.path.abspath(path))
+        def outside(path):      # a relative answer is relative to the child's cwd, tmp
+            path = os.path.normcase(os.path.abspath(os.path.join(tmp, path)))
             return os.path.dirname(path) != os.path.normcase(os.path.abspath(tmp))
 
+        for found in lines["control"].split("|")[:3]:     # which() without orch's helper finds sh, bash, git planted here
+            self.assertFalse(found == "None" or outside(found), lines["control"])
         self.assertTrue(lines["git"].startswith("git version"), lines["git"])
         for path in lines["which"].split("|") + [lines["refresh_index"]]:
             self.assertTrue(os.path.isabs(path) and outside(path), (path, r.stdout))
