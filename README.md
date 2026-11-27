@@ -196,6 +196,10 @@ The plugin's own CLI does the bookkeeping, one call per change:
   (`auto-off`, `auto-on`, `status`) Claude's auto-memory. Auto-memory decides nothing in a task. The `/orch:memory`
   skill walks a project's memory with you and asks before every change; the pane's More tab has two rows for it
   ("Move memory to orch lessons", "Auto-memory off for this project").
+- **Project agents:** `orch project-agents` runs Claude sessions in your other repos, each one it opens in its own
+  Luneterm tab and git worktree. Nothing opens until a Luneterm with the `ctl` command is installed and
+  `project_agents` is on (`orch setting set project_agents auto`; it is off by default). In a project agent's
+  session, Claude asks you before it runs a `git push`.
 
 Agents use path-free commands that work out which task they are in by themselves: `orch plan --step 3`,
 `orch diff`, `orch append notes`, `orch write review`, `orch findings`. `orch --help` lists everything.
