@@ -803,6 +803,25 @@ class TestHooks(Base):
             self.assertEqual(slurp(log).split(), ["own"], "the chained hook runs once, %s" % claude)
         self.assertEqual(slurp(os.path.join(self.tmp, "stub.log")).split(), [docs.LAUNCHER_PROBE])    # asked once, never run
 
+    def test_a_launcher_older_than_the_probe_still_runs_the_check_inside_claude(self):
+        """F8: only the probe's 127 means "no Python". A launcher that predates the probe starts Python and rejects the
+        flag (1 or 2): the shim runs the check through it, as before, instead of skipping it with the no-Python line."""
+        for rc in (1, 2):
+            r = self.repo("old%d" % rc)
+            stub, log = os.path.join(self.tmp, "old-orch-%d" % rc), os.path.join(self.tmp, "old-%d.log" % rc)
+            with open(stub, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write('#!/bin/sh\necho "$1" >> %s\n[ "$1" = %s ] && exit %d\nexec %s "$@"\n'
+                         % (shq(log), docs.LAUNCHER_PROBE, rc, shq(LAUNCHER)))
+            os.chmod(stub, 0o755)
+            self.assertEqual(self.install(r, orch_bin=stub).returncode, 0)
+            with open(os.path.join(r, "CLAUDE.md"), "w", encoding="utf-8", newline="\n") as fh:
+                fh.write("rules\n")
+            self.git(r, "add", "CLAUDE.md")
+            res = self.sh(r, "git", "commit", "-q", "-m", "x", env={"CLAUDECODE": "1"})
+            self.assertNotEqual(res.returncode, 0, res.stderr)        # the check ran and refused the agent file
+            self.assertNotIn(docs.UNRUNNABLE_ORCH, res.stderr)
+            self.assertEqual(slurp(log).split(), [docs.LAUNCHER_PROBE, "docs"], rc)
+
     def test_a_chained_hook_with_another_shebang_runs_that_interpreter_inside_claude(self):
         """F2: on Windows the Python path ran the hook as `sh <hook>`, which ignores its `#!` line (a Python hook was read
         as shell commands). The hook runs through its own interpreter, with the arguments git gave."""

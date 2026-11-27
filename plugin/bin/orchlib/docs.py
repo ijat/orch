@@ -617,6 +617,7 @@ CHAIN_ENV = "ORCH_HOOK_CHAIN"     # outside Claude Code only: "<name>:<common di
 MISSING_ORCH = "orch docs hook: orch not found; private-docs check skipped"
 UNRUNNABLE_ORCH = "orch docs hook: orch cannot start (no working Python 3.9+); private-docs check skipped"
 LAUNCHER_PROBE = "--orch-launcher-probe"    # bin/orch: exit 0 when a Python would start, 127 when not; nothing else runs
+                                            # (the shims read only 127 as "cannot start": an older launcher answers 1 or 2)
 
 
 def default_orch_bin():
@@ -668,7 +669,8 @@ def shim_text(name, orch_bin, private):
     whoever runs `git commit` or `git push` can name another program or another list (the shim sets ORCH_DOCS_PRIVATE
     itself and drops PYTHON* variables); orch chains on from there. When orch is not there, or its launcher
     finds no Python (asked with LAUNCHER_PROBE before the exec, so a chained hook's own 127 is never mistaken for it),
-    one line on stderr and the commit goes on. Outside Claude Code, and in every forwarder, the shim only chains, in sh: plain git never starts
+    one line on stderr and the commit goes on. Only the probe's 127 means that: any other answer runs the check (a
+    launcher older than the probe starts Python and rejects the flag with 1 or 2; it still checks). Outside Claude Code, and in every forwarder, the shim only chains, in sh: plain git never starts
     Python."""
     claude = ""
     if name in CHECK_HOOKS:
@@ -677,7 +679,8 @@ def shim_text(name, orch_bin, private):
                   "    ORCH=%s\n"
                   '    [ -x "$ORCH" ] || ORCH="$(command -v orch 2>/dev/null)"\n'
                   '    if [ -n "$ORCH" ] && [ -x "$ORCH" ]; then\n'
-                  '        if "$ORCH" %s >/dev/null 2>&1; then ORCH_DOCS_PRIVATE=%s exec "$ORCH" docs hook %s "$@"; fi\n'
+                  '        "$ORCH" %s >/dev/null 2>&1\n'
+                  '        if [ $? -ne 127 ]; then ORCH_DOCS_PRIVATE=%s exec "$ORCH" docs hook %s "$@"; fi\n'
                   '        echo "%s" >&2\n'
                   '    else echo "%s" >&2; fi\n'
                   "fi\n") % (shlex.quote(orch_bin), LAUNCHER_PROBE, shlex.quote(private), name, UNRUNNABLE_ORCH, MISSING_ORCH)
