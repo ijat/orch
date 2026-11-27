@@ -16,10 +16,11 @@ import shlex
 
 ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=")
 # Names that move git's configuration (the hooks directory and the hook settings live there), or the programs and data
-# the hooks run from; AGENTDOCS_ALLOW is the hooks' own override. A word that assigns, names (unset, export -n, env -u)
-# or `-u`/`--unset=`-names one of them is risky on a git line.
+# the hooks run from; AGENTDOCS_ALLOW is the hooks' own override; CLAUDECODE is the switch that makes the git hooks run
+# orch's check at all; ORCH_HOOK_CHAIN picks the hook the shims' sh chain runs. A word that assigns, names (unset,
+# export -n, env -u) or `-u`/`--unset=`-names one of them is risky on a git line.
 GUARDED_WORD = re.compile(r"^(?:-u|--unset=)?(HOME|XDG_CONFIG_HOME|GIT_CONFIG\w*|GIT_EXEC_PATH|PATH|PYTHON\w*|ORCH_BIN|"
-                          r"ORCH_DATA|ORCH_DIR|ORCH_DOCS_PRIVATE|AGENTDOCS_ALLOW)(?:\+?=.*)?$", re.S)
+                          r"ORCH_DATA|ORCH_DIR|ORCH_DOCS_PRIVATE|ORCH_HOOK_CHAIN|AGENTDOCS_ALLOW|CLAUDECODE)(?:\+?=.*)?$", re.S)
 ALLOW_ASSIGN = re.compile(r"^AGENTDOCS_ALLOW\+?=")
 SHORT_N = re.compile(r"^-[a-zA-Z]*n[a-zA-Z]*$")
 NO_VERIFY_SUB = re.compile(r"--no-v(?:e(?:r(?:i(?:fy?)?)?)?)?(?![\w-])")
@@ -193,24 +194,46 @@ def _config_read_keys(w):
 
 
 def _env_reasons(w):
-    """`env -i` / `env -` (a clean environment drops HOME and PATH) and `env -S` (a string the guard does not read)."""
+    """The forms that start a command with a cleaned environment (HOME, PATH, CLAUDECODE and GIT_CONFIG* are gone, so
+    git reads no global config and no hooks path): `env -i` / `env -`, `env -S` (a string the guard does not read),
+    bash's `exec -c` (also `-cl`, `-lc`, `-a NAME -c`), `sudo -i` / `--login` and `setpriv --reset-env`; and a plain
+    `sudo` that runs git (its default env_reset drops the same names)."""
     bad = []
     for k, a in enumerate(w):
-        if _base(a) != "env":
-            continue
-        j = k + 1
-        while j < len(w):
-            o = w[j]
-            if o in ("-", "--ignore-environment") or (re.match(r"^-[a-zA-Z]+$", o) and o[1] not in "uCS" and "i" in o):
-                bad.append("env -i")
-            if o.startswith(("-S", "--split-string")):
-                bad.append("env -S")
-            if o in ("-u", "-C", "-S", "--unset", "--chdir", "--split-string"):
-                j += 2
-            elif o.startswith("-") or ASSIGN_RE.match(o):
-                j += 1
-            else:
-                break
+        base = _base(a)
+        if base == "env":
+            j = k + 1
+            while j < len(w):
+                o = w[j]
+                if o in ("-", "--ignore-environment") or (re.match(r"^-[a-zA-Z]+$", o) and o[1] not in "uCS" and "i" in o):
+                    bad.append("env -i")
+                if o.startswith(("-S", "--split-string")):
+                    bad.append("env -S")
+                if o in ("-u", "-C", "-S", "--unset", "--chdir", "--split-string"):
+                    j += 2
+                elif o.startswith("-") or ASSIGN_RE.match(o):
+                    j += 1
+                else:
+                    break
+        elif base == "exec":      # exec [-cl] [-a name] command: -c runs it with an empty environment
+            j = k + 1
+            while j < len(w) and re.match(r"^-[a-zA-Z]+$", w[j]):
+                if "c" in w[j][1:]:
+                    bad.append("exec -c")
+                j += 2 if w[j].endswith("a") else 1     # -a takes the next word as the program's name
+        elif base == "sudo":      # sudo's own options end at its first other word (the command it runs)
+            j, login = k + 1, False
+            while j < len(w) and w[j].startswith("-") and w[j] != "--":
+                o = w[j]
+                if o == "--login" or re.match(r"^-[a-zA-Z]*i[a-zA-Z]*$", o):
+                    login = True
+                j += 2 if re.match(r"^-[a-zA-Z]*[CDgpRrtTUu]$", o) else 1    # -u USER, -g GROUP, ...: a value follows
+            if login:
+                bad.append("sudo -i")
+            elif any(_is_git(x) for a in w[j:] for x in re.split(r"[\s;&|()`'\"]+", a) if x):
+                bad.append("sudo")      # env_reset, sudo's default, drops CLAUDECODE and GIT_CONFIG* as -i does
+        elif base == "setpriv" and "--reset-env" in w[k + 1:]:
+            bad.append("setpriv --reset-env")
     return bad
 
 

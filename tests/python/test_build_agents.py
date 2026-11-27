@@ -25,7 +25,7 @@ class TestRenderChecks(unittest.TestCase):
 
     def check(self):
         p = subprocess.run([sys.executable, SCRIPT, self.roles, self.agents, "--check"], stdout=subprocess.PIPE,
-                           stderr=subprocess.STDOUT, universal_newlines=True)
+                           stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
         return p.returncode, p.stdout
 
     def test_the_repo_as_committed_passes(self):
@@ -39,7 +39,7 @@ class TestRenderChecks(unittest.TestCase):
         self.assertNotIn("variants:", head)
 
     def test_a_stale_variant_fails(self):
-        with open(os.path.join(self.agents, VARIANT), "a", encoding="utf-8") as fh:
+        with open(os.path.join(self.agents, VARIANT), "a", encoding="utf-8", newline="\n") as fh:
             fh.write("extra\n")
         rc, out = self.check()
         self.assertEqual(rc, 1, out)
@@ -62,7 +62,7 @@ class TestRenderChecks(unittest.TestCase):
         with open(path, encoding="utf-8") as fh:
             text = fh.read()
         for bad in ("mythos=claude-mythos-5-2", "mythos=/high", "=m/high", "mythos=m/high,", "a=m/high, a=n/low", "Mythos=m/high"):
-            with open(path, "w", encoding="utf-8") as fh:
+            with open(path, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(text.replace("variants: mythos=claude-mythos-5-2/high", "variants: " + bad))
             rc, out = self.check()
             self.assertEqual(rc, 1, (bad, out))
@@ -72,7 +72,7 @@ class TestRenderChecks(unittest.TestCase):
         path = os.path.join(self.roles, "security-reviewer.md")
         with open(path, encoding="utf-8") as fh:
             text = fh.read()
-        with open(path, "w", encoding="utf-8") as fh:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text.replace("variants: mythos=claude-mythos-5-2/high\n", ""))
         rc, out = self.check()
         self.assertEqual(rc, 1, out)                       # the variant file is now an orphan, the role itself still matches

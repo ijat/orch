@@ -118,7 +118,7 @@ class TestAppendNotes(NotesBase):
 
     def test_existing_file_without_a_final_newline_gets_one(self):
         self.init()
-        with open(self.notes, "w", encoding="utf-8") as fh:
+        with open(self.notes, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("# Notes: add-login\nlast line, no newline")
         rc, out, err = self.append("more", "--as", "implementer", "-t", "myapp/add-login")
         self.assertEqual(rc, 0, err)

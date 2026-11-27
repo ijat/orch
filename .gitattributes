@@ -1,0 +1,5 @@
+# Git for Windows defaults to core.autocrlf=true; a CRLF in a #! line breaks the launcher and every shell script.
+plugin/bin/** text eol=lf
+*.sh text eol=lf
+plugin/bin/vendor/** binary
+githooks/** text eol=lf

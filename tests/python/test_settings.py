@@ -25,12 +25,12 @@ class TestSetting(core.Base):
     def test_set_get_round_trip_and_the_file_keeps_other_keys(self):
         self.ok("setting", "set", "mythos_review", "on")
         self.assertEqual(self.ok("setting", "get", "mythos_review")[0], "on\n")
-        with open(self.file()) as fh:
+        with open(self.file(), encoding="utf-8") as fh:
             self.assertEqual(json.load(fh), {"mythos_review": "on"})
-        with open(self.file(), "w") as fh:
+        with open(self.file(), "w", encoding="utf-8", newline="\n") as fh:
             json.dump({"mythos_review": "on", "other": [1]}, fh)
         self.ok("setting", "set", "mythos_review", "off")
-        with open(self.file()) as fh:
+        with open(self.file(), encoding="utf-8") as fh:
             self.assertEqual(json.load(fh), {"mythos_review": "off", "other": [1]})
         self.assertEqual(self.ok("setting", "get", "mythos_review")[0], "off\n")
 
@@ -69,7 +69,7 @@ class TestSetting(core.Base):
         self.ok("setting", "set", "memory_global_offered", "yes")
         self.assertEqual(self.ok("setting", "get", "memory_global_offered")[0], "yes\n")
         self.assertIn("must be one of", self.refuse(1, "setting", "set", "memory_global_offered", "maybe"))
-        with open(self.file()) as fh:
+        with open(self.file(), encoding="utf-8") as fh:
             self.assertEqual(json.load(fh), {"memory_global_offered": "yes"})
 
     def test_unknown_name_and_bad_values_exit_1(self):
@@ -82,12 +82,12 @@ class TestSetting(core.Base):
 
     def test_a_malformed_file_is_the_default_with_one_warning(self):
         for body in ("not json", "[1, 2]", '{"mythos_review": 3}', '{"mythos_review": "yes"}', ""):
-            with open(self.file(), "w") as fh:
+            with open(self.file(), "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(body)
             rc, out, err = self.run_orch("setting", "get", "mythos_review")
             self.assertEqual((rc, out), (0, "off\n"), body)
             self.assertLessEqual(len(err.strip().splitlines()), 1, body)
-        with open(self.file(), "w") as fh:
+        with open(self.file(), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("not json")
         _, _, err = self.run_orch("setting", "get", "mythos_review")
         self.assertIn("using the defaults", err)

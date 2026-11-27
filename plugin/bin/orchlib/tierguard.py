@@ -88,7 +88,7 @@ def _log(code, payload, role, tool_input, decision="deny", extra=None):
                "session_id": payload.get("session_id")}
         if extra:
             rec.update(extra)
-        with open(os.path.join(root, "tier-guard.jsonl"), "a") as f:
+        with open(os.path.join(root, "tier-guard.jsonl"), "a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(rec, sort_keys=True) + "\n")
     except Exception:
         pass

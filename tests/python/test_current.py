@@ -19,7 +19,7 @@ LAUNCHER = os.path.join(BIN, "orch")
 def run(args, cwd, orch_dir):
     env = dict(os.environ, ORCH_DIR=orch_dir)
     return subprocess.run([sys.executable, LAUNCHER] + args, cwd=cwd, env=env, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, universal_newlines=True)
+                          stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
 
 
 def git(cwd, *args):
@@ -47,7 +47,7 @@ class Current(Base):
         d = os.path.join(self.orch, repo_name, slug)
         os.makedirs(d)
         p = os.path.join(d, "status.md")
-        with open(p, "w") as fh:
+        with open(p, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("# Status: %s\n\n- task_state: %s\n- repo: %s\n- worktree: %s\n" % (slug, state, repo_path, worktree))
         then = time.time() - age_days * 86400
         os.utime(p, (then, then))
@@ -129,8 +129,8 @@ class Current(Base):
 
     def record_root(self, folder, repo=None):
         root = subprocess.run(["git", "-C", repo or self.repo, "rev-list", "--max-parents=0", "HEAD"], check=True,
-                              stdout=subprocess.PIPE, universal_newlines=True).stdout.split()[0]
-        with open(os.path.join(self.orch, folder, "repo.json"), "w") as fh:
+                              stdout=subprocess.PIPE, encoding="utf-8", errors="replace").stdout.split()[0]
+        with open(os.path.join(self.orch, folder, "repo.json"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write('{"root_commit": "%s"}\n' % root)
 
     def test_moved_repo_with_recorded_root_resumes(self):
@@ -144,7 +144,7 @@ class Current(Base):
         self.task("proj", "a", os.path.join(self.tmp, "gone", "proj"))
         self.record_root("proj")  # the root recorded before the import
         branch = subprocess.run(["git", "-C", self.repo, "symbolic-ref", "--short", "HEAD"], check=True,
-                                stdout=subprocess.PIPE, universal_newlines=True).stdout.strip()
+                                stdout=subprocess.PIPE, encoding="utf-8", errors="replace").stdout.strip()
         git(self.repo, "checkout", "-q", "--orphan", "vendored")
         old = "2001-01-01T00:00:00Z"
         subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-C", self.repo, "commit", "-q",
@@ -153,7 +153,7 @@ class Current(Base):
         git(self.repo, "checkout", "-q", "-f", branch)
         git(self.repo, "merge", "-q", "--allow-unrelated-histories", "-m", "import", "vendored")
         roots = subprocess.run(["git", "-C", self.repo, "rev-list", "--max-parents=0", "HEAD"], check=True,
-                               stdout=subprocess.PIPE, universal_newlines=True).stdout.split()
+                               stdout=subprocess.PIPE, encoding="utf-8", errors="replace").stdout.split()
         self.assertEqual(len(roots), 2)
         action, out = self.action(self.repo)
         self.assertEqual(action, "resume proj/a")
@@ -206,11 +206,11 @@ class Instructions(Base):
         self.file = os.path.join(self.tmp, "CLAUDE.md")
 
     def write(self, text):
-        with open(self.file, "w") as fh:
+        with open(self.file, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
 
     def read(self):
-        with open(self.file) as fh:
+        with open(self.file, encoding="utf-8") as fh:
             return fh.read()
 
     def cmd(self, *args):
@@ -298,16 +298,16 @@ class Instructions(Base):
 
     def test_follows_a_symlink(self):
         real = os.path.join(self.tmp, "real.md")
-        with open(real, "w") as fh:
+        with open(real, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("# Mine\n")
         os.symlink(real, self.file)
         self.assertEqual(self.cmd().returncode, 0)
         self.assertTrue(os.path.islink(self.file))
-        with open(real) as fh:
+        with open(real, encoding="utf-8") as fh:
             self.assertIn(instructions.BEGIN, fh.read())
 
     def test_block_is_well_formed(self):
-        with open(instructions.TEMPLATE) as fh:
+        with open(instructions.TEMPLATE, encoding="utf-8") as fh:
             lines = fh.read().rstrip("\n").split("\n")
         self.assertEqual(instructions.block_span(lines), (0, len(lines)))
 

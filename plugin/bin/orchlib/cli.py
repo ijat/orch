@@ -10,7 +10,8 @@ import traceback
 from . import __version__
 from . import journal as jr
 from . import status as st
-from .paths import (OrchError, TaskLock, TEMPLATES_DIR, append_bytes, ends_with_newline, now, orch_root,
+from .paths import expanduser
+from .paths import (OrchError, TaskLock, TEMPLATES_DIR, append_bytes, decode_text, ends_with_newline, now, orch_root,
                     refresh_index, repo_folder, require_write_allowed, resolve_task, task_names, tilde, warn_stderr,
                     write_atomic, writes_allowed)
 
@@ -111,9 +112,11 @@ def record_driver(status):
     return bool(sid) and status.set_field(st.DRIVER_FIELD, sid, add=True)
 
 
-def record_driver_keep_times(task_dir):
+def record_driver_keep_times(task_dir, atime_ns=None):
     """`orch resume`'s only write: driver_session in status.md, with the file's atime/mtime put back so `last activity`
-    and the updated ordering (orch current, orch status) still mean the last real change. Never fails the caller."""
+    and the updated ordering (orch current, orch status) still mean the last real change. `atime_ns`: the access time
+    read before the caller's own reads of the file (a filesystem that updates it on read, as NTFS does, would
+    otherwise keep the caller's read). Never fails the caller."""
     if not st.driver_session_id() or not writes_allowed():
         return False
     path = status_path(task_dir)
@@ -124,7 +127,7 @@ def record_driver_keep_times(task_dir):
             if not record_driver(status):
                 return False
             write_atomic(path, status.render())
-            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            os.utime(path, ns=(before.st_atime_ns if atime_ns is None else atime_ns, before.st_mtime_ns))
         return True
     except (OSError, OrchError) as exc:
         warn_stderr("driver_session not recorded: %s" % exc)
@@ -166,7 +169,7 @@ def cmd_init(ns, extra):
         if not val.strip():
             raise OrchError("%s is empty" % name, 1)
     request = one_line(ns.request)
-    folder = repo_folder(os.path.expanduser(ns.repo_path.strip()), name=repo)  # D19: a name another repo already uses gets a suffix
+    folder = repo_folder(expanduser(ns.repo_path.strip()), name=repo)  # D19: a name another repo already uses gets a suffix
     if folder != repo:
         print("repo folder: %s (the name %s belongs to another repo)" % (folder, repo))
     repo = folder
@@ -290,7 +293,7 @@ def cmd_append(ns, extra):
     if len(raw) > NOTES_LIMIT:
         raise OrchError("the body is over %d bytes: write the material to %s and link it from the entry"
                         % (NOTES_LIMIT, os.path.join(task_dir, "artifacts")), 1)
-    body = raw.decode("utf-8", "surrogateescape").rstrip("\r\n")
+    body = decode_text(raw).rstrip("\r\n")
     if not body.strip():
         raise OrchError("nothing to append (the body is empty)", 1)
     if ns.topic is not None and one_line(ns.topic):
@@ -439,7 +442,7 @@ def active_tasks(root):
         log = os.path.join(d, "log.md")
         last = ""
         if os.path.exists(log):
-            ls = [l.strip() for l in open(log, errors="replace") if l.strip().startswith("-")]
+            ls = [l.strip() for l in open(log, encoding="utf-8", errors="replace") if l.strip().startswith("-")]
             last = ls[-1].lstrip("- ").replace("|", "/")[:100] if ls else ""
         mt = max(os.path.getmtime(p) for p in (sf, log) if os.path.exists(p))
         m = re.search(r"^- worktree:\s*(.*)$", text, re.M)

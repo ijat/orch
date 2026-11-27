@@ -20,6 +20,119 @@ TEMPLATES_DIR = os.path.normpath(os.path.join(BIN_DIR, "..", "skills", "orchestr
 NOW_RE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\dZ$")
 
 
+def decode_text(data):
+    """Bytes of a task file or stdin as text: UTF-8 (undecodable bytes kept), a CRLF (written by another tool) read as LF."""
+    return data.decode("utf-8", "surrogateescape").replace("\r\n", "\n")
+
+
+def user_home():
+    """The home directory. HOME wins on Windows too (Git Bash and git use it; the tests and scratch runs set only it),
+    where Python's own expanduser reads USERPROFILE and ignores HOME. POSIX: exactly os.path.expanduser("~")."""
+    if os.name == "nt" and os.environ.get("HOME"):
+        return os.environ["HOME"]
+    return os.path.expanduser("~")
+
+
+def expanduser(path):
+    """os.path.expanduser with user_home() for a bare `~` and `~/…` (or `~\\…`); a native path comes back on Windows."""
+    if os.name == "nt" and (path == "~" or path.startswith(("~/", "~\\"))):
+        home = user_home()
+        return os.path.normpath(os.path.join(home, path[2:])) if len(path) > 2 else home
+    return os.path.expanduser(path)
+
+
+def native(path):
+    """A `/`-separated relative path (what plans, git and `files:` fields use) in the OS's own separators."""
+    return path.replace("/", os.sep) if os.sep != "/" else path
+
+
+def exec_path_dirs():
+    """The PATH directories a bare program name may be found in. On Windows: absolute entries only, never the current
+    directory (an empty, `.` or relative entry, or one naming the cwd): orch runs with a cloned repository as its cwd,
+    and a git.exe or sh.bat at that repository's root must never run as orch's git or sh. Elsewhere PATH as it is."""
+    dirs = [d for d in os.environ.get("PATH", os.defpath).split(os.pathsep)]
+    if os.name != "nt":
+        return dirs
+    try:
+        cwd = os.path.normcase(os.path.abspath(os.getcwd()))
+    except OSError:
+        cwd = None
+    out, seen = [], set()
+    for d in dirs:
+        d = d.strip().strip('"')
+        if not d or not os.path.isabs(d):
+            continue
+        key = os.path.normcase(os.path.abspath(d))
+        if key == cwd or key in seen:
+            continue
+        seen.add(key)
+        out.append(d)
+    return out
+
+
+def which(name):
+    """shutil.which for a bare program name, never answered from the current directory on Windows. Python 3.9-3.11's
+    which() puts the cwd first on win32 whatever the environment says (only 3.12 reads NoDefaultCurrentDirectoryInExePath),
+    so on Windows orch walks exec_path_dirs() itself, with PATHEXT as which() uses it. Returns an absolute path or None."""
+    if os.name != "nt":
+        return shutil.which(name)
+    exts = [e for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if e]
+    if any(name.lower().endswith(e.lower()) for e in exts):
+        names = [name]
+    else:
+        names = [name + e for e in exts]
+    for d in exec_path_dirs():
+        for n in names:
+            p = os.path.join(d, n)
+            if os.path.isfile(p):
+                return os.path.abspath(p)
+    return None
+
+
+def readlink(path):
+    """os.readlink without the `\\\\?\\` prefix Windows puts on an absolute target (`\\\\?\\C:\\x` -> `C:\\x`)."""
+    target = os.readlink(path)
+    if os.name == "nt":
+        if target.startswith("\\\\?\\UNC\\"):
+            return "\\\\" + target[8:]
+        if target.startswith("\\\\?\\"):
+            return target[4:]
+    return target
+
+
+def is_link(path):
+    """A symlink, or on Windows also a directory junction (os.path.islink is False for one)."""
+    if os.path.islink(path):
+        return True
+    if os.name != "nt":
+        return False
+    try:
+        os.readlink(path)      # reads a junction's target as well (Python 3.8+)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def link_dir(target, link):
+    """A link at `link` to the directory `target`. On Windows a directory junction: unlike a symlink it needs no
+    privilege or Developer Mode (a junction's target is made absolute). Elsewhere os.symlink(target, link)."""
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(os.path.abspath(os.path.join(os.path.dirname(link), target)), link)
+    else:
+        os.symlink(target, link)
+
+
+def remove_link(path):
+    """Remove a symlink or junction (a directory one too), never what it points at."""
+    try:
+        os.unlink(path)
+    except OSError:
+        if os.name != "nt" or not is_link(path):
+            raise
+        os.rmdir(path)         # a directory link on Windows: RemoveDirectory removes the link, not the target
+
+
 class OrchError(Exception):
     """An error with an exit code: 1 usage/validation, 2 refused, 3 internal."""
 
@@ -33,7 +146,7 @@ class OrchError(Exception):
 # holds repo folders, ACTIVE.md and LESSONS.md only. (Before the plugin, tasks lived in ~/.claude/orchestrations; a
 # compat link there points at TASKS during the migration.)
 def data_root():
-    return os.environ.get("ORCH_DATA") or os.path.join(os.path.expanduser("~"), ".claude", "orch-data")
+    return os.environ.get("ORCH_DATA") or os.path.join(user_home(), ".claude", "orch-data")
 
 
 def orch_root():
@@ -81,12 +194,12 @@ def denylist_path():
 
 def claude_home():
     """Claude Code's own config root (projects/, settings.json): ORCH_CLAUDE_HOME, else ~/.claude."""
-    return os.environ.get("ORCH_CLAUDE_HOME") or os.path.join(os.path.expanduser("~"), ".claude")
+    return os.environ.get("ORCH_CLAUDE_HOME") or os.path.join(user_home(), ".claude")
 
 
 def plugins_cache():
     """The tree Claude Code installs plugins into."""
-    return os.path.join(os.path.expanduser("~"), ".claude", "plugins", "cache")
+    return os.path.join(user_home(), ".claude", "plugins", "cache")
 
 
 def _inside(path, root):
@@ -113,7 +226,8 @@ def require_write_allowed():
 
 def update_pointer(root):
     """Point POINTER at realpath(root), only when this copy is live and root is this copy's own plugin root.
-    A temp link plus os.replace, so readers never see the link missing. Returns True when the link changed."""
+    A temp link plus os.replace, so readers never see the link missing (on Windows a junction, swapped by two renames:
+    see _swap_dir_link_nt). Returns True when the link changed."""
     if not is_live():
         return False
     target = os.path.realpath(root)
@@ -121,26 +235,48 @@ def update_pointer(root):
         return False
     link = pointer_path()
     try:
-        if os.readlink(link) == target:
+        if readlink(link) == target:
             return False
     except OSError:
         pass
     os.makedirs(os.path.dirname(link), exist_ok=True)
     tmp = "%s.tmp-%d" % (link, os.getpid())
     try:
-        os.unlink(tmp)
+        remove_link(tmp)
     except OSError:
         pass
-    os.symlink(target, tmp)
+    link_dir(target, tmp)
     try:
-        os.replace(tmp, link)
+        if os.name == "nt":
+            _swap_dir_link_nt(tmp, link)
+        else:
+            os.replace(tmp, link)
     except BaseException:
         try:
-            os.unlink(tmp)
+            remove_link(tmp)
         except OSError:
             pass
         raise
     return True
+
+
+def _swap_dir_link_nt(tmp, link):
+    """Windows: os.replace cannot move a directory link over another (access denied). Move the old link aside, the
+    new one in, then drop the old; a failure puts the old one back. Readers can miss the link only between the two
+    renames. Anything at `link` that is not a link is left alone (an error, as os.replace onto a directory is)."""
+    if not os.path.lexists(link):
+        os.rename(tmp, link)
+        return
+    if not is_link(link):
+        raise OSError("%s exists and is not a link" % link)
+    old = "%s.old-%d" % (link, os.getpid())
+    os.rename(link, old)
+    try:
+        os.rename(tmp, link)
+    except BaseException:
+        os.rename(old, link)
+        raise
+    remove_link(old)
 
 
 AGENT_PREFIX_RE = re.compile(r"^orch:")
@@ -166,9 +302,11 @@ def now():
 
 def tilde(path):
     """Display form: ~/… when the path is under the home directory."""
-    home = os.path.expanduser("~")
-    if home and home != "/" and (path == home or path.startswith(home + os.sep)):
-        return "~" + path[len(home):]
+    home = user_home()
+    if home and home != "/":
+        p, h = os.path.normcase(path), os.path.normcase(home)
+        if p == h or p.startswith(h + os.sep):
+            return "~" + path[len(home):].replace(os.sep, "/")       # `~/…` reads the same on every OS
     return path
 
 
@@ -186,7 +324,8 @@ def root_commits(repo_root):
     no commits or isn't a git repo."""
     try:
         res = subprocess.run(["git", "-C", repo_root, "log", "--max-parents=0", "--format=%ct %H", "HEAD"],
-                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15, universal_newlines=True)
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15,
+                             encoding="utf-8", errors="replace")
     except (OSError, subprocess.SubprocessError):
         return []
     if res.returncode != 0:
@@ -307,7 +446,7 @@ def _folder_with_task_for(tasks_dir, matches, repo_root):
             if slug.startswith("."):
                 continue
             repo = status_repo_path(os.path.join(folder, slug, "status.md"))
-            if repo and os.path.realpath(os.path.expanduser(repo)) == want:
+            if repo and os.path.realpath(expanduser(repo)) == want:
                 return candidate
     return matches[0]
 
@@ -342,7 +481,7 @@ def backfill(tasks_dir):
             if slug.startswith("."):
                 continue
             repo = status_repo_path(os.path.join(folder, slug, "status.md"))
-            repo = os.path.expanduser(repo) if repo else None
+            repo = expanduser(repo) if repo else None
             if not repo or not os.path.isabs(repo) or not os.path.isdir(repo):
                 continue
             root = root_commit(repo)
@@ -358,11 +497,11 @@ def resolve_task(arg, must_exist=True):
     if not arg:
         raise OrchError("no task: pass -t TASK (absolute dir or <repo>/<slug>)", 1)
     if arg.startswith("~"):
-        arg = os.path.expanduser(arg)
+        arg = expanduser(arg)
     if os.path.isabs(arg):
         path = os.path.normpath(arg)
     else:
-        parts = [p for p in arg.split("/") if p not in ("", ".")]
+        parts = [p for p in arg.replace(os.sep, "/").split("/") if p not in ("", ".")]
         if len(parts) != 2 or ".." in parts:
             raise OrchError("TASK must be an absolute dir or <repo>/<slug>, got %r" % arg, 1)
         path = os.path.join(orch_root(), parts[0], parts[1])
@@ -379,7 +518,7 @@ class TaskLock(object):
         self.fd = None
 
     def __enter__(self):
-        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o644)
         if os.name == "nt":
             # LK_LOCK gives up after 10 tries a second apart; keep trying, as flock would block.
             while True:
@@ -429,8 +568,9 @@ def write_atomic(path, data, mode=None):
 
 
 def append_bytes(path, data):
-    """Append with one os.write; O_APPEND keeps concurrent writers from interleaving."""
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    """Append with one os.write; O_APPEND keeps concurrent writers from interleaving. O_BINARY: a bare os.open fd on
+    Windows is a text-mode CRT fd, and os.write on it turns every "\n" into "\r\n"."""
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o644)
     try:
         written = os.write(fd, data)
         if written != len(data):
@@ -462,7 +602,7 @@ def refresh_index(warn):
     argv = [script]
     if os.name == "nt":
         # Windows can't exec a .sh; Claude Code there runs on Git Bash, which provides bash.
-        bash = shutil.which("bash")
+        bash = which("bash")
         if not bash:
             warn("index not refreshed: no bash on PATH")
             return

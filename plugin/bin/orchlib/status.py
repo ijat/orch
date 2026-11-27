@@ -3,6 +3,7 @@ import os
 import re
 from collections import namedtuple
 
+from .paths import expanduser
 from .paths import OrchError, TEMPLATES_DIR
 
 ROLE_STATES = ("pending", "in_progress", "waiting", "blocked", "failed", "done", "n/a", "not_offered",
@@ -98,7 +99,7 @@ def clean_value(name, raw):
     if name == "worktree" and v in WORKTREE_LITERALS:
         return Clean(v, False)
     if v == "~" or v.startswith("~/"):
-        v = os.path.expanduser(v)
+        v = expanduser(v)
     missing = name in PATH_FIELDS and not os.path.exists(v)
     return Clean(v, missing)
 
@@ -134,7 +135,7 @@ def classify(text, task_dir):
 
 
 def read_text_like_index(path):
-    with open(path, errors="replace") as fh:
+    with open(path, encoding="utf-8", errors="replace") as fh:
         return fh.read()
 
 
@@ -146,7 +147,7 @@ class Layout(object):
 class Status(object):
     def __init__(self, data=b"", path=None):
         self.path = path
-        self.lines = split_lines(data.decode("utf-8", "surrogateescape"))
+        self.lines = split_lines(data.decode("utf-8", "surrogateescape"))   # a CRLF stays: orch edits the file in place
         self.dirty = False
 
     @classmethod

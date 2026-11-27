@@ -1,6 +1,8 @@
 """Windows code paths, driven on any OS by patching os.name (no Windows-only module is imported)."""
 import os
+import shutil
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -57,7 +59,7 @@ class WindowsIndex(unittest.TestCase):
 
     def test_index_script_runs_through_bash(self):
         warns = []
-        with mock.patch.object(paths.os, "name", "nt"), mock.patch.object(paths.shutil, "which", return_value="B"), \
+        with mock.patch.object(paths.os, "name", "nt"), mock.patch.object(paths, "which", return_value="B"), \
                 mock.patch.object(paths.subprocess, "run") as run:
             run.return_value.returncode = 0
             paths.refresh_index(warns.append)
@@ -66,11 +68,42 @@ class WindowsIndex(unittest.TestCase):
 
     def test_no_bash_is_a_warning(self):
         warns = []
-        with mock.patch.object(paths.os, "name", "nt"), mock.patch.object(paths.shutil, "which", return_value=None), \
+        with mock.patch.object(paths.os, "name", "nt"), mock.patch.object(paths, "which", return_value=None), \
                 mock.patch.object(paths.subprocess, "run") as run:
             paths.refresh_index(warns.append)
         self.assertEqual(run.call_count, 0)
         self.assertEqual(warns, ["index not refreshed: no bash on PATH"])
+
+
+class WindowsExecLookup(unittest.TestCase):
+    """paths.which on Windows never answers from the cwd (Python 3.9-3.11's shutil.which puts it first there)."""
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="orch-which-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.repo, self.bin = os.path.join(self.tmp, "repo"), os.path.join(self.tmp, "bin")
+        for d in (self.repo, self.bin):
+            os.makedirs(d)
+            with open(os.path.join(d, "sh.BAT"), "w", encoding="utf-8", newline="\n") as fh:
+                fh.write("x\n")
+        here = os.getcwd()
+        os.chdir(self.repo)
+        self.addCleanup(os.chdir, here)
+        path = os.pathsep.join(["", ".", "sub", self.repo, '"%s"' % self.bin, self.bin])
+        env = mock.patch.dict(os.environ, {"PATH": path, "PATHEXT": os.pathsep.join([".EXE", ".BAT"])})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_the_cwd_and_relative_entries_are_never_searched(self):
+        with mock.patch.object(paths.os, "name", "nt"):
+            self.assertEqual(paths.exec_path_dirs(), [self.bin])
+            self.assertEqual(paths.which("sh"), os.path.join(self.bin, "sh.BAT"))
+            self.assertIsNone(paths.which("git"))
+
+    def test_only_the_cwd_holds_it_is_not_found(self):
+        os.unlink(os.path.join(self.bin, "sh.BAT"))
+        with mock.patch.object(paths.os, "name", "nt"):
+            self.assertIsNone(paths.which("sh"))
 
 
 if __name__ == "__main__":

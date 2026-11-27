@@ -86,6 +86,16 @@ BLOCKED = [   # the shell guard's own cases
     'ORCH_DATA=/tmp git commit -m x',
     'ORCH_DIR=/tmp git push',
     'ORCH_DOCS_PRIVATE=/nonexistent git commit -m x',
+    # CLAUDECODE is the switch of the git hooks' check: changing it on a git line is refused
+    'CLAUDECODE= git commit -m x',
+    'CLAUDECODE=0 git push',
+    'env -u CLAUDECODE git push',
+    'env --unset=CLAUDECODE git commit -m x',
+    'unset CLAUDECODE; git commit -m x',
+    'export CLAUDECODE=0 && git commit -m x',
+    # the sh chain's re-entry marker (outside Claude Code it picks which hook runs)
+    'ORCH_HOOK_CHAIN=pre-commit:/x/.git git commit -m x',
+    'env -u ORCH_HOOK_CHAIN git push',
     # the agent-docs switch
     'orch docs disable',
     '/opt/orch/bin/orch docs disable',
@@ -146,6 +156,23 @@ BLOCKED = [   # the shell guard's own cases
     'env -uHOME git commit -m x',
     'env --unset=HOME git commit -m x',
     'env -S "HOME=/x git" commit -m x',
+    # S2: bash's empty-environment exec and the other login/reset forms
+    'exec -c git commit -m x',
+    'exec -c /usr/bin/git commit -m x',
+    '(exec -c git commit -m x)',
+    'exec -cl git commit -m x',
+    'exec -lc git commit -m x',
+    'exec -a g -c git commit -m x',
+    'exec -c -a g git commit -m x',
+    'true && exec -c git commit -m x',
+    'bash -c "exec -c git commit -m x"',
+    'sudo -i git commit -m x',
+    'setpriv --reset-env git commit -m x',
+    # F9: plain sudo resets the environment too (env_reset); its options end at the first other word
+    'sudo git commit -m x',
+    'sudo -u root git push',
+    'sudo -- git commit -m x',
+    'sudo -u admin -i true; git status',
     "git -c alias.ci='commit --no-verify' ci -m x",
     "git config alias.ci 'commit -n'",
     "git config alias.ci 'commit --no-verif'",
@@ -173,6 +200,8 @@ BLOCKED = [   # the shell guard's own cases
 ]
 
 ALLOWED = [
+    'git commit -m "plain"',
+    'git push origin main',
     'git commit -m "add n option"',
     'git status',
     'git log -n 5',
@@ -233,6 +262,13 @@ ALLOWED = [
     'export ORCH_BIN=/usr/bin/true',
     'unset HOME; ls',
     'env -i PATH=/bin make test',
+    'exec -c make test',
+    'git commit -m sudo',
+    'sudo apt-get install jq && git status',
+    'exec git status',
+    'exec -a g git status',
+    'git commit -m "fix exec -c"',
+    'git log --oneline -n 3',
     'timeout 60 pnpm test',
     # prose counterparts of the new forms
     "cat <<-EOF > f\n\tgit commit --no-verify\n\tEOF\ngit status",
@@ -265,7 +301,7 @@ class Base(unittest.TestCase):
         os.makedirs(self.orch)
 
     def switch(self, value):
-        with open(os.path.join(self.orch, ".orch-settings.json"), "w") as fh:
+        with open(os.path.join(self.orch, ".orch-settings.json"), "w", encoding="utf-8", newline="\n") as fh:
             json.dump({"agent_docs": value}, fh)
 
     def hook(self, payload, raw=False):
@@ -273,7 +309,7 @@ class Base(unittest.TestCase):
         env.pop("ORCH_DATA", None)
         data = payload if raw else json.dumps({"tool_name": "Bash", "tool_input": {"command": payload}})
         return subprocess.run([sys.executable, LAUNCHER, "hook", "git-guard"], input=data, capture_output=True,
-                              text=True, env=env)
+                              encoding="utf-8", errors="replace", env=env)
 
 
 class TestRules(unittest.TestCase):
@@ -293,6 +329,8 @@ class TestRules(unittest.TestCase):
         self.assertEqual(gitrules.reasons("orch setting set agent_docs off"), ["orch setting set agent_docs off"])
         self.assertEqual(gitrules.reasons("git config agentdocs.mode warn"), ["git agentdocs.*"])
         self.assertEqual(gitrules.reasons("unset HOME; git commit -m x"), ["env HOME"])
+        self.assertEqual(gitrules.reasons("sudo git commit -i a.txt -m x"), ["sudo"])     # git's -i is not sudo's
+        self.assertEqual(gitrules.reasons("sudo -u root -i git commit -m x"), ["sudo -i"])
         self.assertEqual(gitrules.reasons("echo 'x\ngit commit --no-verify"), ["--no-verify", gitrules.UNPARSED])
 
     def test_message_is_one_line_naming_the_match_and_the_user(self):
@@ -356,7 +394,7 @@ class TestHook(Base):
             self.assertEqual((res.returncode, res.stderr), (0, ""), raw)
 
     def test_a_malformed_settings_file_means_off(self):
-        with open(os.path.join(self.orch, ".orch-settings.json"), "w") as fh:
+        with open(os.path.join(self.orch, ".orch-settings.json"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("{ nope")
         res = self.hook("git commit --no-verify")
         self.assertEqual((res.returncode, res.stderr), (0, ""))
@@ -366,11 +404,11 @@ class TestHook(Base):
         env = dict(os.environ, ORCH_DIR=self.orch)
         res = subprocess.run([sys.executable, LAUNCHER, "-t", "x", "hook", "git-guard"],
                              input=json.dumps({"tool_input": {"command": "git push --no-verify"}}),
-                             capture_output=True, text=True, env=env)
+                             capture_output=True, encoding="utf-8", errors="replace", env=env)
         self.assertEqual(res.returncode, 2, res.stderr)
 
     def test_hooks_json_runs_it_on_bash(self):
-        with open(os.path.join(ROOT, "plugin", "hooks", "hooks.json")) as fh:
+        with open(os.path.join(ROOT, "plugin", "hooks", "hooks.json"), encoding="utf-8") as fh:
             entries = json.load(fh)["hooks"]["PreToolUse"]
         mine = [e for e in entries if e["matcher"] == "Bash"]
         self.assertEqual(len(mine), 1)

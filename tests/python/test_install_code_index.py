@@ -10,6 +10,7 @@ check that the guard's own test then fails."""
 import hashlib
 import io
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -19,12 +20,39 @@ import tempfile
 import unittest
 import warnings
 import zipfile
+import shexec
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.join(os.path.dirname(os.path.dirname(HERE)), "plugin", "bin")
 SCRIPT = os.path.join(BIN, 'orch-install-code-index.sh')
 SYS_PATH = '/usr/bin:/bin:/usr/sbin:/sbin'
-REAL_CURL = shutil.which('curl', path=SYS_PATH)
+if os.name == 'nt':        # Git for Windows: the system tools are Git's usr\\bin (sh, tar, unzip) and mingw64\\bin (curl)
+    GIT_USR = os.path.dirname(shexec.SH)
+    SYS_DIRS = [GIT_USR, os.path.join(os.path.dirname(os.path.dirname(GIT_USR)), 'mingw64', 'bin')]
+else:
+    SYS_DIRS = SYS_PATH.split(':')
+
+
+# Windows has no python3 in Git's dirs: the installer's archive checks find the interpreter running this test (`python`)
+RUN_DIRS = SYS_DIRS + ([os.path.dirname(sys.executable)] if os.name == 'nt' else [])
+
+
+def sh_join(d, name):
+    """What the installer prints for a file in --dest: the dir as given, then `/` (it is a sh script, on Windows too)."""
+    return d + '/' + name
+
+
+def file_url(path):
+    """A file: URL for an absolute path (curl on Windows takes file:///C:/dir/file)."""
+    return 'file://' + path if os.name != 'nt' else 'file:///' + path.replace('\\', '/')
+
+
+def which_sys(name):
+    """`name` in the system dirs (the PATH the installer runs under), as a path the test's Python can use."""
+    return shutil.which(name, path=os.pathsep.join(SYS_DIRS))
+
+
+REAL_CURL = which_sys('curl')
 VERSION = 'v0.2.0'
 TARGET = 'aarch64-apple-darwin'
 TOP = 'orch-index-%s-%s' % (VERSION, TARGET)
@@ -92,7 +120,7 @@ STUBS = {
             'if [ "${FAKE_CURL_NOMAX:-0}" = 1 ]; then skip=0\n'
             '  for a; do shift; if [ "$skip" = 1 ]; then skip=0; continue; fi\n'
             '    if [ "$a" = --max-filesize ]; then skip=1; continue; fi; set -- "$@" "$a"; done\nfi\n'
-            'exec "%s" "$@"\n' % REAL_CURL,
+            'exec "%s" "$@"\n' % (REAL_CURL or '').replace('\\', '/'),
     'id': '#!/bin/sh\necho 0\n',
     # Runs the installer's Python block with every archive member reading one byte short of its header size.
     'python3-short': '#!/bin/sh\n[ "$1" = -I ] && [ "$2" = - ] || exec "%s" "$@"\nshift 2\nexec "%s" -I -c \''
@@ -133,7 +161,7 @@ class InstallerTest(unittest.TestCase):
         p = os.path.join(self.fakebin, as_name or name)
         if os.path.lexists(p):
             os.remove(p)
-        with open(p, 'w') as f:
+        with open(p, 'w', encoding="utf-8", newline="\n") as f:
             f.write(STUBS[name])
         os.chmod(p, 0o755)
 
@@ -141,7 +169,7 @@ class InstallerTest(unittest.TestCase):
         """A copy of the installer with every pin set to `pin` (or per target from `pins`, keyed by pin
         variable suffix), each BUNDLED pin set per target from `bundled` (when given), and each (old, new) in
         `mutate` applied once."""
-        with open(SCRIPT) as f:
+        with open(SCRIPT, encoding="utf-8") as f:
             text = f.read()
         text = re.sub(r'^(readonly SHA256_([A-Z0-9_]+)=)\S+$',
                       lambda m: m.group(1) + (pins[m.group(2)] if pins else pin), text, flags=re.M)
@@ -152,7 +180,7 @@ class InstallerTest(unittest.TestCase):
             self.assertEqual(text.count(old), 1, 'mutation target not found once: %r' % old)
             text = text.replace(old, new)
         p = os.path.join(self.tmp, 'bin', 'orch-install-code-index.sh')
-        with open(p, 'w') as f:
+        with open(p, 'w', encoding="utf-8", newline="\n") as f:
             f.write(text)
         os.chmod(p, 0o755)
         return p
@@ -163,20 +191,20 @@ class InstallerTest(unittest.TestCase):
         return self.script(sha256(pin_from or self.served), mutate=mutate)
 
     def run_it(self, script, *args, test_base=True, **env_extra):
-        env = {'PATH': self.fakebin + ':' + SYS_PATH, 'HOME': os.path.join(self.tmp, 'home'),
+        env = {'PATH': os.pathsep.join([self.fakebin] + RUN_DIRS), 'HOME': os.path.join(self.tmp, 'home'),
                'TMPDIR': os.path.join(self.tmp, 'scratch'), 'CURL_LOG': self.curl_log, 'GH_LOG': self.gh_log}
         if test_base:
-            env.update(ORCH_INSTALL_TEST='1', ORCH_INSTALL_TEST_BASE='file://' + os.path.join(self.tmp, 'release'))
+            env.update(ORCH_INSTALL_TEST='1', ORCH_INSTALL_TEST_BASE=file_url(os.path.join(self.tmp, 'release')))
         env.update(env_extra)
         argv = list(args) if args else ['--dest', self.dest]
-        r = subprocess.run([script] + argv, env=env, capture_output=True, text=True, timeout=60)
+        r = subprocess.run(shexec.argv([script] + argv), env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=60)
         r.last = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ''
         return r
 
     def curl_calls(self):
         if not os.path.exists(self.curl_log):
             return ''
-        with open(self.curl_log) as f:
+        with open(self.curl_log, encoding="utf-8") as f:
             return f.read()
 
     def assert_clean(self, installed=False, name='orch-index'):
@@ -196,14 +224,15 @@ class InstallerTest(unittest.TestCase):
         s = self.serve(self.good_members())
         r = self.run_it(s)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        final = os.path.join(self.dest, 'orch-index')
+        final = sh_join(self.dest, 'orch-index')
         self.assertEqual(r.last, 'installed %s %s' % (final, VERSION))
         for line in ('target ' + TARGET, 'checksum ok', 'archive ok', 'version ok 0.2.0',
                      'not attested (gh attestation verify failed)'):
             self.assertIn(line, r.stdout)
         with open(final, 'rb') as f:
             self.assertEqual(f.read(), GOOD_BIN)
-        self.assertEqual(os.stat(final).st_mode & 0o777, 0o755)
+        if os.name != 'nt':      # Windows keeps no POSIX mode bits
+            self.assertEqual(os.stat(final).st_mode & 0o777, 0o755)
         self.assertFalse(os.path.exists(os.path.join(self.tmp, 'scratch', TOP)))  # nothing else unpacked
         self.assertEqual(self.curl_flag_problems(), [])
         self.assertIn('=file\n', self.curl_calls())
@@ -226,7 +255,7 @@ class InstallerTest(unittest.TestCase):
         s = self.serve(self.good_members(binary=binary))
         r = self.run_it(s, RUN_LOG=run_log)
         self.assertEqual(r.returncode, 0, r.stdout)
-        with open(run_log) as f:
+        with open(run_log, encoding="utf-8") as f:
             ran = f.read().split()
         self.assertEqual(len(ran), 1, ran)
         self.assertEqual(os.path.dirname(ran[0]), self.dest)
@@ -254,7 +283,7 @@ class InstallerTest(unittest.TestCase):
         for target, (os_, arch) in PLATFORMS.items():
             dest = os.path.join(self.tmp, 'dest-' + target)
             r = self.run_it(script, '--dest', dest, FAKE_OS=os_, FAKE_ARCH=arch)
-            if (r.returncode, r.last) != (0, 'installed %s %s' % (os.path.join(dest, exe_name(target)), VERSION)):
+            if (r.returncode, r.last) != (0, 'installed %s %s' % (sh_join(dest, exe_name(target)), VERSION)):
                 return False
         return True
 
@@ -286,10 +315,10 @@ class InstallerTest(unittest.TestCase):
 
     def test_autoinstall_other_values_install(self):
         s = self.serve(self.good_members())
-        for value in ('1', '', 'false', 'no', '00'):
-            dest = os.path.join(self.tmp, 'dest-%r' % value)
+        for i, value in enumerate(('1', '', 'false', 'no', '00')):
+            dest = os.path.join(self.tmp, 'dest-%d' % i)       # (no quote marks in a path: Windows' argument parsing strips them)
             r = self.run_it(s, '--dest', dest, ORCH_INDEX_AUTOINSTALL=value)
-            self.assertEqual((r.returncode, r.last), (0, 'installed %s %s' % (os.path.join(dest, 'orch-index'), VERSION)),
+            self.assertEqual((r.returncode, r.last), (0, 'installed %s %s' % (sh_join(dest, 'orch-index'), VERSION)),
                              value)
 
     def test_attested_when_gh_verifies(self):
@@ -297,11 +326,11 @@ class InstallerTest(unittest.TestCase):
         r = self.run_it(s, FAKE_GH_RC='0')
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn('\nattested\n', r.stdout)
-        with open(self.gh_log) as f:
+        with open(self.gh_log, encoding="utf-8") as f:
             self.assertIn('attestation verify', f.read())
 
     def test_gh_missing_reports_not_attested(self):
-        if shutil.which('gh', path=SYS_PATH):
+        if which_sys('gh'):
             self.skipTest('gh is installed in a system dir')
         os.remove(os.path.join(self.fakebin, 'gh'))
         s = self.serve(self.good_members())
@@ -314,7 +343,8 @@ class InstallerTest(unittest.TestCase):
         dest = os.path.join(self.tmp, 'a', 'b')
         r = self.run_it(s, '--dest', dest)
         self.assertEqual(r.returncode, 0, r.stdout)
-        self.assertEqual(os.stat(dest).st_mode & 0o777, 0o755)
+        if os.name != 'nt':      # Windows keeps no POSIX mode bits
+            self.assertEqual(os.stat(dest).st_mode & 0o777, 0o755)
 
     # -- verification failures install nothing --------------------------------------------------------
 
@@ -421,13 +451,13 @@ class InstallerTest(unittest.TestCase):
 
     def test_already_installed_untouched_no_network(self):
         os.makedirs(self.dest)
-        final = os.path.join(self.dest, 'orch-index')
-        with open(final, 'w') as f:
+        final = sh_join(self.dest, 'orch-index')
+        with open(final, 'w', encoding="utf-8", newline="\n") as f:
             f.write('keep')
         s = self.serve(self.good_members())
         r = self.run_it(s, FAKE_CURL_BLOCK='1')
         self.assertEqual((r.returncode, r.last), (0, 'already installed ' + final))
-        with open(final) as f:
+        with open(final, encoding="utf-8") as f:
             self.assertEqual(f.read(), 'keep')
         self.assertEqual(self.curl_calls(), '')
         self.assertFalse(os.path.exists(self.gh_log))
@@ -436,7 +466,7 @@ class InstallerTest(unittest.TestCase):
         s = self.serve(self.good_members())
         r = self.run_it(s, '--dest', self.dest, '--dry-run', FAKE_CURL_BLOCK='1')
         self.assertEqual(r.returncode, 0, r.stdout)
-        self.assertEqual(r.last, 'dry-run: would install %s %s' % (os.path.join(self.dest, 'orch-index'), VERSION))
+        self.assertEqual(r.last, 'dry-run: would install %s %s' % (sh_join(self.dest, 'orch-index'), VERSION))
         self.assertEqual(self.curl_calls(), '')
         self.assertFalse(os.path.exists(self.dest))
         self.assert_clean()
@@ -527,7 +557,7 @@ class InstallerTest(unittest.TestCase):
         s = self.serve_zip(self.win_members(), mutate=mutate)
         r = self.run_win(s)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.last, 'installed %s %s' % (os.path.join(self.dest, 'orch-index.exe'), VERSION))
+        self.assertEqual(r.last, 'installed %s %s' % (sh_join(self.dest, 'orch-index.exe'), VERSION))
         for line in ('target ' + WIN, 'checksum ok', 'archive ok', 'version ok 0.2.0'):
             self.assertIn(line, r.stdout)
         self.assertIn(self.WIN_ARCHIVE, self.curl_calls())
@@ -536,7 +566,7 @@ class InstallerTest(unittest.TestCase):
         self.assert_clean(installed=True, name='orch-index.exe')
 
     def test_windows_zip_installs_with_unzip(self):
-        if not shutil.which('unzip', path=SYS_PATH):
+        if not which_sys('unzip'):
             self.skipTest('unzip not found')
         self.check_windows_installs(())
 
@@ -574,7 +604,7 @@ class InstallerTest(unittest.TestCase):
         self.assert_clean()
 
     def test_windows_zip_without_unzip_or_python_fails_with_manual_url(self):
-        s = self.serve_zip(self.win_members(), mutate=self.NO_UNZIP + [('py=$(command -v python3 || true)', 'py=')])
+        s = self.serve_zip(self.win_members(), mutate=self.NO_UNZIP + [('py=$(find_python || true)', 'py=')])
         r = self.run_win(s, FAKE_CURL_BLOCK='1')
         self.assertEqual(r.returncode, 1)
         self.assertIn('neither unzip nor python3 found', r.last)
@@ -585,12 +615,12 @@ class InstallerTest(unittest.TestCase):
         r = self.run_win(self.script('0' * 64), '--dest', self.dest, '--dry-run', FAKE_CURL_BLOCK='1')
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn('/%s/%s' % (VERSION, self.WIN_ARCHIVE), r.stdout)
-        self.assertEqual(r.last, 'dry-run: would install %s %s' % (os.path.join(self.dest, 'orch-index.exe'), VERSION))
+        self.assertEqual(r.last, 'dry-run: would install %s %s' % (sh_join(self.dest, 'orch-index.exe'), VERSION))
 
     def test_windows_already_installed_exe_untouched(self):
         os.makedirs(self.dest)
-        final = os.path.join(self.dest, 'orch-index.exe')
-        with open(final, 'w') as f:
+        final = sh_join(self.dest, 'orch-index.exe')
+        with open(final, 'w', encoding="utf-8", newline="\n") as f:
             f.write('mine')
         r = self.run_win(self.script('0' * 64), FAKE_CURL_BLOCK='1')
         self.assertEqual((r.returncode, r.last), (0, 'already installed ' + final))
@@ -624,7 +654,7 @@ class InstallerTest(unittest.TestCase):
                 dest = os.path.join(self.tmp, 'dest-' + target)
                 r = self.run_it(s, '--dest', dest, FAKE_OS=os_, FAKE_ARCH=arch, FAKE_CURL_BLOCK='1')
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                self.assertEqual(r.last, 'installed %s %s' % (os.path.join(dest, exe_name(target)), VERSION))
+                self.assertEqual(r.last, 'installed %s %s' % (sh_join(dest, exe_name(target)), VERSION))
                 self.assertTrue(any(l.startswith('bundled ') and l.endswith('(checksum ok)') for l in r.stdout.splitlines()))
                 with open(os.path.join(dest, exe_name(target)), 'rb') as f:
                     self.assertIn(target.encode(), f.read())     # this target's own binary, not another's
@@ -642,11 +672,11 @@ class InstallerTest(unittest.TestCase):
 
     def test_mutant_wrong_bundled_pin_variable_is_caught(self):
         s = self.bundled_script()
-        with open(s) as f:
+        with open(s, encoding="utf-8") as f:
             text = f.read()
         old = 'bundled_pin=$BUNDLED_SHA256_X86_64_PC_WINDOWS_MSVC'
         self.assertEqual(text.count(old), 1)
-        with open(s, 'w') as f:
+        with open(s, 'w', encoding="utf-8", newline="\n") as f:
             f.write(text.replace(old, 'bundled_pin=$BUNDLED_SHA256_X86_64_APPLE_DARWIN'))
         r = self.run_it(s, '--dest', self.dest, FAKE_OS='MINGW64_NT-10.0', FAKE_ARCH='x86_64', FAKE_CURL_BLOCK='1')
         self.assertEqual((r.returncode, r.last), (1, 'failed: bundled binary checksum mismatch'))
@@ -663,7 +693,7 @@ class InstallerTest(unittest.TestCase):
     # -- the shipped bundle -------------------------------------------------------------------------
 
     def test_shipped_vendor_binaries_match_their_bundled_pins(self):
-        with open(SCRIPT) as f:
+        with open(SCRIPT, encoding="utf-8") as f:
             text = f.read()
         pins = dict(re.findall(r'(?m)^readonly BUNDLED_SHA256_([A-Z0-9_]+)=([0-9a-f]{64})$', text))
         self.assertEqual(sorted(pins), sorted(TARGETS))
@@ -705,7 +735,7 @@ class InstallerTest(unittest.TestCase):
                 self.assertEqual(os.listdir(os.path.join(self.tmp, 'scratch')), [], 'temp dir left behind')
                 runs_here = (os_name, arch.replace('arm64', 'aarch64')) == host
                 if r.returncode == 0:
-                    self.assertEqual(r.last, 'installed %s %s' % (os.path.join(dest, exe_name(target)), VERSION))
+                    self.assertEqual(r.last, 'installed %s %s' % (sh_join(dest, exe_name(target)), VERSION))
                     self.assertIn('version ok 0.2.0', lines)
                     self.assertEqual(os.listdir(dest), [exe_name(target)])
                     covered[target] = 'installed, version ok (executed here)'
@@ -747,23 +777,23 @@ class LauncherTest(unittest.TestCase):
             os.makedirs(os.path.join(self.tmp, d))
         shutil.copyfile(self.LAUNCHER, os.path.join(self.tmp, 'bin', 'orch-index'))
         os.chmod(os.path.join(self.tmp, 'bin', 'orch-index'), 0o755)
-        with open(os.path.join(self.tmp, 'fakebin', 'uname'), 'w') as f:
+        with open(os.path.join(self.tmp, 'fakebin', 'uname'), 'w', encoding="utf-8", newline="\n") as f:
             f.write(STUBS['uname'])
         os.chmod(os.path.join(self.tmp, 'fakebin', 'uname'), 0o755)
 
     def fake(self, *parts):
         path = os.path.join(self.tmp, *parts)
-        with open(path, 'w') as f:
+        with open(path, 'w', encoding="utf-8", newline="\n") as f:
             f.write('#!/bin/sh\necho "%s $*"\n' % '/'.join(parts))
         os.chmod(path, 0o755)
 
     def run_it(self, os_, arch, *args, **env):
-        e = {'PATH': ':'.join([os.path.join(self.tmp, 'fakebin'), os.path.join(self.tmp, 'pathbin'), SYS_PATH]),
+        e = {'PATH': os.pathsep.join([os.path.join(self.tmp, 'fakebin'), os.path.join(self.tmp, 'pathbin')] + SYS_DIRS),
              'HOME': os.path.join(self.tmp, 'home'), 'ORCH_DATA': os.path.join(self.tmp, 'data'),
              'FAKE_OS': os_, 'FAKE_ARCH': arch}
         e.update(env)
-        return subprocess.run([os.path.join(self.tmp, 'bin', 'orch-index')] + list(args), env=e,
-                              capture_output=True, text=True, timeout=30)
+        return subprocess.run(shexec.argv([os.path.join(self.tmp, 'bin', 'orch-index')] + list(args)), env=e,
+                              capture_output=True, encoding="utf-8", errors="replace", timeout=30)
 
     def test_each_platform_runs_its_own_bundled_binary(self):
         for target, (os_, arch) in PLATFORMS.items():
@@ -807,17 +837,17 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(self.run_it('Linux', 'x86_64', ORCH_INDEX_REAL=other).stdout.strip(), 'other')
 
     def test_the_shipped_launcher_runs_the_bundled_binary_here(self):
-        if (os.uname().sysname, os.uname().machine) != ('Darwin', 'arm64'):
-            self.skipTest('this host cannot run the bundled arm64 binary')
-        r = subprocess.run([self.LAUNCHER, '--version'], capture_output=True, text=True, timeout=30,
-                           env={'PATH': SYS_PATH, 'HOME': os.path.join(self.tmp, 'home')})
+        if (platform.system(), platform.machine()) not in (('Darwin', 'arm64'), ('Windows', 'AMD64')):
+            self.skipTest('this host cannot run a bundled binary (macOS arm64 and Windows x86_64 can)')
+        r = subprocess.run(shexec.argv([self.LAUNCHER, '--version']), capture_output=True, encoding="utf-8", errors="replace", timeout=30,
+                           env={'PATH': os.pathsep.join(SYS_DIRS), 'HOME': os.path.join(self.tmp, 'home')})
         self.assertEqual((r.returncode, r.stdout.strip()), (0, 'orch-index 0.2.0'))
 
 
 class PinsTest(unittest.TestCase):
     def test_pins_are_real(self):
         """The shipped pin block has a version and one 64-hex hash per target, no placeholder."""
-        with open(SCRIPT) as f:
+        with open(SCRIPT, encoding="utf-8") as f:
             text = f.read()
         m = re.search(r'^# --- pins \(begin\) ---\n(.*?)^# --- pins \(end\) ---$', text, re.M | re.S)
         self.assertIsNotNone(m, 'pin block not found')
@@ -831,7 +861,7 @@ class PinsTest(unittest.TestCase):
 
     def test_pin_block_shape(self):
         """The pin block has the version line and one line per unix target (placeholders allowed)."""
-        with open(SCRIPT) as f:
+        with open(SCRIPT, encoding="utf-8") as f:
             text = f.read()
         self.assertIn('readonly ORCH_INDEX_VERSION=%s\n' % VERSION, text)
         for t in TARGETS:

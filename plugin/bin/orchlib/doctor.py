@@ -22,6 +22,7 @@ import sys
 import time
 
 from . import memory, paths, settings as orch_settings, status as st, usage
+from .paths import expanduser
 from .paths import (BIN_DIR, OrchError, cache_dir, data_bin, data_root, is_live, logs_dir, orch_root, plugins_cache,
                     pointer_path, task_names, tilde, writes_allowed)
 
@@ -116,9 +117,13 @@ def pinned_version():
 
 
 def pid_alive(pid):
-    """True when a process with this pid runs. Windows has no safe probe here (os.kill would terminate it): True."""
+    """True when a process with this pid runs. Windows asks the kernel (os.kill would terminate it); a probe that
+    cannot run there answers True, so a marker is never removed on a guess."""
     if os.name == "nt":
-        return True
+        try:
+            return int(pid) > 0 and usage._pid_alive_nt(pid)
+        except (OSError, ValueError, OverflowError, TypeError, AttributeError):
+            return True
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -282,7 +287,7 @@ class Ctx(object):
         out = []
         for t in self.tasks():
             p = t["repo_path"]
-            if p and os.path.realpath(os.path.expanduser(p)) in want:
+            if p and os.path.realpath(expanduser(p)) in want:
                 out.append(t)
         return out
 
@@ -554,7 +559,7 @@ def check_tasks_stale(ctx):
 
 def recorded_worktree(task):
     """The task's recorded worktree as an absolute path, or None when the field holds no path (none, removed, …)."""
-    wt = os.path.expanduser(task["worktree"].strip())
+    wt = expanduser(task["worktree"].strip())
     return wt if os.path.isabs(wt) else None
 
 
@@ -657,12 +662,14 @@ def fix_pointer(ctx):
 
 
 def windows_bash():
-    """The bash that ships with Git for Windows, found next to git; None when there is none."""
-    git_exe = shutil.which("git")
+    """The bash that ships with Git for Windows, found from git: next to it, or from Git's own folders (cmd\\git.exe,
+    bin\\git.exe, and mingw64\\bin\\git.exe, the git a Git Bash session finds first); None when there is none."""
+    git_exe = paths.which("git")
     if not git_exe:
         return None
     here = os.path.dirname(os.path.realpath(git_exe))
-    for rel in (("bash.exe",), ("..", "bin", "bash.exe"), ("..", "usr", "bin", "bash.exe")):
+    for rel in (("bash.exe",), ("..", "bin", "bash.exe"), ("..", "usr", "bin", "bash.exe"),
+                ("..", "..", "bin", "bash.exe"), ("..", "..", "usr", "bin", "bash.exe")):
         cand = os.path.normpath(os.path.join(here, *rel))
         if os.path.isfile(cand):
             return cand

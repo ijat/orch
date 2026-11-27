@@ -97,11 +97,14 @@ def run_usage():
             line, code = "state=UNKNOWN reason=%s" % type(exc).__name__, 4
         return (code,) + usage_values(line) + (line,)
     try:
-        argv = shlex.split(override)
+        if os.name == "nt":   # POSIX rules would eat the `\` of a Windows path; "..." still groups a path with spaces
+            argv = [t[1:-1] if len(t) > 1 and t[0] == t[-1] == '"' else t for t in shlex.split(override, posix=False)]
+        else:
+            argv = shlex.split(override)
         if not argv:
             raise OSError("ORCH_USAGE_CMD is empty")
         res = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
-                             universal_newlines=True)
+                             encoding="utf-8", errors="replace")
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return 4, None, None, "state=UNKNOWN reason=usage check could not run (%s)" % exc
     lines = [l.strip() for l in res.stdout.splitlines() if l.strip()]
@@ -543,7 +546,7 @@ def cmd_follow_up(ns, extra):
             except OSError as exc:
                 raise OrchError("cannot read the follow-ups template: %s" % exc, 3)
             try:
-                with open(path, "x", encoding="utf-8") as fh:      # exclusive: another task may have just made it
+                with open(path, "x", encoding="utf-8", newline="\n") as fh:      # exclusive: another task may have just made it
                     fh.write(head.replace("<repo-name>", repo).rstrip("\n") + "\n")
             except FileExistsError:
                 pass

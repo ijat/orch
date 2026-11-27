@@ -49,10 +49,10 @@ class Case(unittest.TestCase):
     def task(self, slug="task-x", sid=SID, state="implementing", journal=()):
         d = os.path.join(self.root, "proj-a", slug)
         os.makedirs(d)
-        with open(os.path.join(d, "status.md"), "w") as fh:
+        with open(os.path.join(d, "status.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("# Status: %s\n\n- task_state: %s\n- driver_session: %s\n\n| role | state | timestamp (UTC) | last completed step | notes |\n"
                      "|---|---|---|---|---|\n| implementer | in_progress | %s | | |\n" % (slug, state, sid, ts(NOW)))
-        with open(os.path.join(d, "journal.jsonl"), "w") as fh:
+        with open(os.path.join(d, "journal.jsonl"), "w", encoding="utf-8", newline="\n") as fh:
             for rec in journal:
                 fh.write(json.dumps(rec) + "\n")
         return d
@@ -65,7 +65,7 @@ class Case(unittest.TestCase):
 
     def log(self):
         try:
-            with open(os.path.join(self.data, "logs", "ask-guard.jsonl")) as fh:
+            with open(os.path.join(self.data, "logs", "ask-guard.jsonl"), encoding="utf-8") as fh:
                 return [json.loads(line) for line in fh]
         except OSError:
             return []
@@ -104,7 +104,7 @@ class TestDecide(Case):
     def test_a_25_hour_old_spawn_is_allowed_and_a_23_hour_one_is_not(self):
         d = self.task(journal=[self.spawn(25 * 3600)])
         self.assertIsNone(self.decide())
-        with open(os.path.join(d, "journal.jsonl"), "w") as fh:
+        with open(os.path.join(d, "journal.jsonl"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write(json.dumps(self.spawn(23 * 3600)) + "\n")
         self.assertIsNotNone(self.decide())
 
@@ -146,6 +146,11 @@ class TestDecide(Case):
         for i in range(120):
             self.task(slug="t%03d" % i, sid="00000000-0000-0000-0000-%012d" % i, journal=[self.spawn()])
         self.task(slug="zz", journal=[self.spawn()])
+        if os.name == "nt":
+            # The first open of a just-written file waits for the on-access antivirus scan (measured on a Windows 11
+            # VM: 0.16-0.36 s for these 121 files on the first decide, 0.011 s on each later one); a real task tree's
+            # status.md files are not all brand new. Time the hook's own work.
+            self.decide()
         t = time.time()
         self.assertIsNotNone(self.decide())
         self.assertLess(time.time() - t, 0.2)
@@ -156,7 +161,7 @@ class TestCli(Case):
         e = {k: v for k, v in os.environ.items() if not k.startswith(("ORCH_", "CLAUDE"))}
         e.update(ORCH_DIR=self.root, ORCH_DATA=self.data, **env)
         return subprocess.run([sys.executable, os.path.join(BIN, "orch"), "hook", "ask"], input=stdin, env=e,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace", timeout=30)
 
     def test_deny_json_on_stdout_and_exit_0(self):
         self.task(journal=[{"ts": ts(time.time() - 600), "kind": "spawn", "role": "implementer"}])
@@ -172,7 +177,7 @@ class TestCli(Case):
         self.assertEqual((res.returncode, res.stdout), (0, ""))
 
     def test_hooks_json_wires_it(self):
-        with open(os.path.join(BIN, "..", "hooks", "hooks.json")) as f:
+        with open(os.path.join(BIN, "..", "hooks", "hooks.json"), encoding="utf-8") as f:
             hooks = json.load(f)["hooks"]["PreToolUse"]
         ask = [h for h in hooks if h["matcher"] == "AskUserQuestion"]
         self.assertEqual(len(ask), 1)

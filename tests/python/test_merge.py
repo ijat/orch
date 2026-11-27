@@ -25,12 +25,12 @@ READ_ONLY = ("rev-parse", "symbolic-ref", "status", "merge-base", "check-ref-for
 
 
 def rd(path, mode="r"):
-    with open(path, mode) as fh:
+    with open(path, mode, **({} if "b" in mode else {"encoding": "utf-8"})) as fh:
         return fh.read()
 
 
 def wr(path, text, mode="w"):
-    with open(path, mode) as fh:
+    with open(path, mode, **({} if "b" in mode else {"encoding": "utf-8", "newline": "\n"})) as fh:
         fh.write(text)
 
 
@@ -95,7 +95,7 @@ class GitBase(core.Base):
         for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
             env.pop(k, None)
         r = subprocess.run(["git", "-C", cwd] + list(args), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           universal_newlines=True)
+                           encoding="utf-8", errors="replace")
         if kw.get("check", True) and r.returncode != 0:
             raise AssertionError("git %s failed: %s%s" % (" ".join(args), r.stdout, r.stderr))
         return r.stdout.strip()
@@ -108,7 +108,7 @@ class GitBase(core.Base):
         self.commit(path, "a.txt", "one\n")
 
     def commit(self, cwd, name, text, msg=None):
-        with open(os.path.join(cwd, name), "w") as fh:
+        with open(os.path.join(cwd, name), "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
         self.git(cwd, "add", name)
         self.git(cwd, "commit", "-q", "-m", msg or "edit %s" % name)
@@ -167,7 +167,7 @@ class GitBase(core.Base):
         head = lines if lines is not None else (
             ["- reviewed sha: %s" % sha, "- round: %d" % rnd] + (["- milestone: %d" % ms] if ms else [])
             + ["- range: main...%s" % sha])
-        with open(path, "w") as fh:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("# Brief: %s review\n\n%s\n\n## Task\nreview it\n" % (reviewer, "\n".join(head)))
         return path
 
@@ -187,7 +187,7 @@ class GitBase(core.Base):
         self.cmd_ok(*args)
 
     def raw_journal(self, rec):
-        with open(os.path.join(self.d, "journal.jsonl"), "a") as fh:
+        with open(os.path.join(self.d, "journal.jsonl"), "a", encoding="utf-8", newline="\n") as fh:
             fh.write(json.dumps(rec) + "\n")
 
     def ready(self):
@@ -245,7 +245,7 @@ class GitBase(core.Base):
 
 class TestPolicy(GitBase):
     def policy_file(self, text):
-        with open(os.path.join(self.root, "myapp", "policy.md"), "w") as fh:
+        with open(os.path.join(self.root, "myapp", "policy.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
 
     def test_missing_file_and_fields_mean_auto_rule(self):
@@ -321,7 +321,7 @@ class TestPolicy(GitBase):
         self.ready()
         other = os.path.join(self.root, "otherapp")
         os.makedirs(other)
-        with open(os.path.join(other, "policy.md"), "w") as fh:
+        with open(os.path.join(other, "policy.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("- merge: ask\n")
         self.merge_ok("--check", "--recheck-ok")
 
@@ -498,7 +498,7 @@ class TestMergeAndCleanup(GitBase):
         self.ready()
         env = {"PATH": os.environ.get("PATH", ""), "HOME": self.home, "PYTHONDONTWRITEBYTECODE": "1"}
         r = subprocess.run([sys.executable, core.LAUNCHER, "merge", "--recheck-ok", "-t", self.d], env=env,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("development copy: set ORCH_DIR", r.stderr)
         self.assertEqual(self.tip("main"), self.git(self.repo, "rev-parse", "HEAD"))
@@ -780,7 +780,7 @@ class TestReviewAndGate(GitBase):
     def test_damaged_journal_line_is_a_refusal(self):
         self.setup_task()
         self.ready()
-        with open(os.path.join(self.d, "journal.jsonl"), "a") as fh:
+        with open(os.path.join(self.d, "journal.jsonl"), "a", encoding="utf-8", newline="\n") as fh:
             fh.write('{"ts":"2026-01-01T00:00Z","kind":"security_offer","answer":"accep\n')
         err = self.refuse_merge("journal", "unreadable line")
         self.assertIn("line", err)
@@ -788,7 +788,7 @@ class TestReviewAndGate(GitBase):
     def test_a_journal_line_that_is_not_an_object_is_a_refusal(self):
         self.setup_task()
         self.ready()
-        with open(os.path.join(self.d, "journal.jsonl"), "a") as fh:
+        with open(os.path.join(self.d, "journal.jsonl"), "a", encoding="utf-8", newline="\n") as fh:
             fh.write("[1, 2]\n")
         self.refuse_merge("unreadable")
 
@@ -947,7 +947,7 @@ class TestSecurityCondition(GitBase):
         self.refuse_merge("no security review_round line")
 
     def policy_file(self, text):
-        with open(os.path.join(self.root, "myapp", "policy.md"), "w") as fh:
+        with open(os.path.join(self.root, "myapp", "policy.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
 
     def test_policy_security_always_makes_a_review_due(self):
@@ -999,7 +999,7 @@ class TestRoadmapStopsAndSkips(GitBase):
         for m in range(1, rows + 1):
             table.append("| %d | goal %d | - | standard | sonnet/high | - | %s | yes | %s | M | high |"
                          % (m, m, review, you if m == ms else "-"))
-        with open(os.path.join(self.d, "roadmap.md"), "w") as fh:
+        with open(os.path.join(self.d, "roadmap.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("# Roadmap: add-login\n\n## Milestones\n\n" + "\n".join(table) + "\n" + extra_rows + "\n## Contracts\n")
 
     def prog_ready(self, ms=1):
@@ -1255,7 +1255,7 @@ class TestShaBinding(GitBase):
     def test_a_sha_line_in_the_body_is_not_the_header(self):
         a = self.tip()
         path = self.brief("code", 1, a, lines=["- round: 1"])
-        with open(path, "a") as fh:
+        with open(path, "a", encoding="utf-8", newline="\n") as fh:
             fh.write("\n" * 70 + "- reviewed sha: %s\n" % a)
         rc, _, _ = self.cmd("journal", "review_round", "reviewer=code", "round:=1", "blockers:=0", "should_fix:=0", "nits:=0", "verdict=pass")
         self.assertEqual(rc, 1)
@@ -1395,7 +1395,7 @@ class TestRepoAndRefs(GitBase):
     def test_dirty_tracked_file_in_the_main_checkout(self):
         self.setup_task()
         self.ready()
-        with open(os.path.join(self.repo, "a.txt"), "a") as fh:
+        with open(os.path.join(self.repo, "a.txt"), "a", encoding="utf-8", newline="\n") as fh:
             fh.write("local edit\n")
         self.refuse_merge("uncommitted changes")
         self.git(self.repo, "add", "a.txt")                       # staged is dirty too
@@ -1404,7 +1404,7 @@ class TestRepoAndRefs(GitBase):
     def test_untracked_files_alone_do_not_block(self):
         self.setup_task()
         self.ready()
-        with open(os.path.join(self.repo, "scratch.txt"), "w") as fh:
+        with open(os.path.join(self.repo, "scratch.txt"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("x")
         self.merge_ok()
 
@@ -1429,7 +1429,7 @@ class TestRepoAndRefs(GitBase):
     def test_worktree_with_uncommitted_tracked_changes(self):
         self.setup_task()
         self.ready()
-        with open(os.path.join(self.wt, "feature.txt"), "a") as fh:
+        with open(os.path.join(self.wt, "feature.txt"), "a", encoding="utf-8", newline="\n") as fh:
             fh.write("edit\n")
         self.refuse_merge("worktree has uncommitted changes")
 
@@ -1485,10 +1485,10 @@ class TestRepoAndRefs(GitBase):
 
     def tearDown_world(self):
         """Fresh temp world for the next subTest of a loop."""
-        import shutil
-        shutil.rmtree(self.repo, ignore_errors=True)
-        shutil.rmtree(os.path.join(self.projects, "myapp-worktrees"), ignore_errors=True)
-        shutil.rmtree(os.path.dirname(self.d), ignore_errors=True)   # the repo folder too: its repo.json names the old repo
+        import shexec
+        shexec.rmtree(self.repo)     # read-only git objects too (Windows cannot unlink a read-only file)
+        shexec.rmtree(os.path.join(self.projects, "myapp-worktrees"))
+        shexec.rmtree(os.path.dirname(self.d))   # the repo folder too: its repo.json names the old repo
 
     def test_git_dir_in_the_environment_cannot_redirect_the_merge(self):
         self.setup_task()
@@ -1521,7 +1521,7 @@ class TestMergeFailures(GitBase):
 
     def test_untracked_colliding_file_refuses_without_changing_anything(self):
         mine = os.path.join(self.repo, "feature.txt")
-        with open(mine, "w") as fh:
+        with open(mine, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("precious\n")
         before = self.repo_snapshot()
         rc, out, err = self.merge()
@@ -1537,7 +1537,7 @@ class TestMergeFailures(GitBase):
 
     def test_pre_merge_commit_hook_failure_aborts_and_restores_head_and_index(self):
         hook = os.path.join(self.repo, ".git", "hooks", "pre-merge-commit")
-        with open(hook, "w") as fh:
+        with open(hook, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("#!/bin/sh\necho 'hook says no' >&2\nexit 1\n")
         os.chmod(hook, 0o755)
         pre = self.git(self.repo, "rev-parse", "HEAD")
@@ -1615,7 +1615,7 @@ class TestMergeFailures(GitBase):
         return self.git(self.repo, "rev-list", "--parents", "-n", "1", rev).split()
 
     def test_untracked_file_in_the_worktree_blocks_removal_and_is_reported(self):
-        with open(os.path.join(self.wt, "scratch.txt"), "w") as fh:
+        with open(os.path.join(self.wt, "scratch.txt"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("keep me\n")
         rc, out, err = self.merge()
         self.assertEqual(rc, 0, err)                                              # the merge stands
@@ -1712,7 +1712,7 @@ class TestProgramMergePoints(GitBase):
                  "|---|---|---|---|---|---|---|---|---|---|---|"]
         for m in range(1, rows + 1):
             table.append("| %d | goal %d | - | standard | sonnet/high | - | code | yes | - | M | high |" % (m, m))
-        with open(os.path.join(self.d, "roadmap.md"), "w") as fh:
+        with open(os.path.join(self.d, "roadmap.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("# Roadmap: add-login\n\n## Milestones\n\n" + "\n".join(table) + "\n\n## Contracts\n")
 
     def review_point(self, ms):
@@ -1825,7 +1825,7 @@ class TestProgramMergePoints(GitBase):
 
     def test_a_real_hook_failure_in_the_worktree_is_aborted(self):
         hook = os.path.join(self.repo, ".git", "hooks", "pre-merge-commit")
-        with open(hook, "w") as fh:
+        with open(hook, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("#!/bin/sh\ncase \"$(git rev-parse --git-dir)\" in *worktrees*)\n"
                      "  echo 'hook refuses the back-merge' >&2; exit 1;; esac\nexit 0\n")
         os.chmod(hook, 0o755)
@@ -1879,7 +1879,7 @@ class TestProgramMergePoints(GitBase):
 
     def test_program_worktree_with_a_tracked_change_refuses(self):
         self.review_point(1)
-        with open(os.path.join(self.wt, "feature.txt"), "a") as fh:
+        with open(os.path.join(self.wt, "feature.txt"), "a", encoding="utf-8", newline="\n") as fh:
             fh.write("pending\n")
         self.refuse_merge("worktree has uncommitted changes")
 
@@ -1904,23 +1904,18 @@ class TestProgramMergePoints(GitBase):
 
 class TestConcurrency(GitBase):
     def test_merge_waits_for_the_task_lock(self):
-        import fcntl
         import time
+        from orchlib.paths import TaskLock
         self.setup_task()
         self.ready()
         env = {"PATH": os.environ.get("PATH", ""), "HOME": self.home, "PYTHONDONTWRITEBYTECODE": "1",
                "ORCH_DIR": self.root, "ORCH_NO_INDEX": "1", "ORCH_NOW": core.DEFAULT_NOW}
-        fd = os.open(os.path.join(self.d, ".orch.lock"), os.O_RDWR | os.O_CREAT)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
+        with TaskLock(self.d):      # the lock orch takes (flock; msvcrt.locking on Windows)
             p = subprocess.Popen([sys.executable, core.LAUNCHER, "merge", "--recheck-ok", "-t", T], env=env,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
             time.sleep(2.0)
             self.assertIsNone(p.poll(), "merge ran while another process held the task lock")
             self.assertEqual(self.kinds("auto_merge"), [])
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            os.close(fd)
         out, err = p.communicate(timeout=120)
         self.assertEqual(p.returncode, 0, err)
         self.assertEqual(len(self.kinds("auto_merge")), 1)
@@ -1931,7 +1926,7 @@ class TestConcurrency(GitBase):
         env = {"PATH": os.environ.get("PATH", ""), "HOME": self.home, "PYTHONDONTWRITEBYTECODE": "1",
                "ORCH_DIR": self.root, "ORCH_NO_INDEX": "1", "ORCH_NOW": core.DEFAULT_NOW}
         procs = [subprocess.Popen([sys.executable, core.LAUNCHER, "merge", "--recheck-ok", "-t", T], env=env,
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
                  for _ in range(2)]
         results = []
         for p in procs:

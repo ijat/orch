@@ -68,7 +68,7 @@ class Base(unittest.TestCase):
         shutil.copytree(os.path.join(FIX, "orch"), self.root)
         set_mtimes(self.root)
         self.html = os.path.join(self.tmp, "dashboard.html")
-        with open(self.html, "w") as fh:
+        with open(self.html, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("<!doctype html><title>t</title><p>page</p><script>var x = 1;</script>\n")
 
     def dash(self):
@@ -81,8 +81,16 @@ class Base(unittest.TestCase):
 class TestData(Base):
     def test_golden_json(self):
         data = self.dash().data(NOW)
-        text = json.dumps(data, indent=1, sort_keys=False).replace(self.root, "<ROOT>")
-        with open(os.path.join(FIX, "expected.json")) as fh:
+        def portable(v):                    # the task root as <ROOT>, and its paths with `/` as the fixture has them
+            if isinstance(v, dict):
+                return {k: portable(x) for k, x in v.items()}
+            if isinstance(v, list):
+                return [portable(x) for x in v]
+            if isinstance(v, str) and v.startswith(self.root):
+                return "<ROOT>" + v[len(self.root):].replace(os.sep, "/")
+            return v
+        text = json.dumps(portable(data), indent=1, sort_keys=False)
+        with open(os.path.join(FIX, "expected.json"), encoding="utf-8") as fh:
             want = fh.read()
         self.assertEqual(json.loads(text), json.loads(want))
         self.assertEqual(list(json.loads(want)), ["generated", "page_version", "tasks", "events", "finished"])
@@ -157,7 +165,7 @@ class TestData(Base):
         self.assertEqual(db.STATE_WORDS, want)
         d = os.path.join(self.root, "myapp", "odd-state")
         os.makedirs(d)
-        with open(os.path.join(d, "status.md"), "w") as fh:
+        with open(os.path.join(d, "status.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("# s\n\n- task_state: m3_merged_stopped\n\n| role | state | timestamp (UTC) | last completed step | notes |\n|---|---|---|---|---|\n")
         t = self.task(self.dash().data(NOW), "myapp/odd-state")
         self.assertEqual(t["state_words"], "Unknown state: m3_merged_stopped")
@@ -171,7 +179,7 @@ class TestData(Base):
     def test_finished_without_task_end_uses_the_file_time(self):
         d = os.path.join(self.root, "myapp", "legacy-done")
         os.makedirs(d)
-        with open(os.path.join(d, "status.md"), "w") as fh:
+        with open(os.path.join(d, "status.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("# s\n\n- task_state: done\n")
         t = (NOW - 3600) * 10 ** 9
         os.utime(os.path.join(d, "status.md"), ns=(t, t))
@@ -244,7 +252,7 @@ class TestData(Base):
         data = self.dash().data(NOW)
         ids = [t["id"] for t in data["tasks"]] + [r["id"] for k in data["finished"].values() for r in k]
         self.assertFalse([i for i in ids if "/." in i or i.startswith(".")], ids)
-        with open(os.path.join(self.root, "ACTIVE.md"), "w") as fh:
+        with open(os.path.join(self.root, "ACTIVE.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("x")
         os.makedirs(os.path.join(self.root, "myapp", "no-status"))
         self.assertEqual(len(self.dash().data(NOW)["tasks"]), len(data["tasks"]))
@@ -269,7 +277,7 @@ class TestData(Base):
         outside = os.path.join(self.tmp, "outside")
         os.makedirs(outside)
         for name, text in (("status.md", "- task_state: implementing\n"), ("journal.jsonl", '{"ts":"2026-03-01T00:00Z","kind":"return","role":"leak","outcome":"done","tokens":777}\n')):
-            with open(os.path.join(outside, name), "w") as fh:
+            with open(os.path.join(outside, name), "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(text)
         os.symlink(outside, os.path.join(self.root, "linked-repo"))                       # symlinked repo dir
         os.makedirs(os.path.join(self.root, "myapp", "t-link"))
@@ -279,10 +287,16 @@ class TestData(Base):
         os.rename(os.path.join(d, "journal.jsonl"), os.path.join(d, "journal.real"))
         os.symlink(os.path.join(outside, "journal.jsonl"), os.path.join(d, "journal.jsonl"))
         os.makedirs(os.path.join(self.root, "myapp", "t-fifo"))
-        os.mkfifo(os.path.join(self.root, "myapp", "t-fifo", "status.md"))
+        if hasattr(os, "mkfifo"):   # Windows has no fifos in the filesystem
+            os.mkfifo(os.path.join(self.root, "myapp", "t-fifo", "status.md"))
+        if os.name == "nt":         # a directory junction (no privilege needed) is a link too
+            import _winapi
+            _winapi.CreateJunction(outside, os.path.join(self.root, "junction-repo"))
+            _winapi.CreateJunction(outside, os.path.join(self.root, "myapp", "t-junction"))
         data = self.dash().data(NOW)
         ids = [t["id"] for t in data["tasks"]]
-        self.assertFalse([i for i in ids if i.startswith("linked-repo") or "t-link" in i or "t-fifo" in i], ids)
+        self.assertFalse([i for i in ids if i.startswith(("linked-repo", "junction-repo")) or "t-link" in i
+                          or "t-fifo" in i or "t-junction" in i], ids)
         self.assertIsNone(self.task(data, "myapp/add-login")["tokens_reported"])           # the symlinked journal was ignored
         self.assertNotIn("leak", json.dumps(data))
         with mock.patch.object(db, "MAX_FILE", 100):
@@ -296,7 +310,8 @@ class TestData(Base):
         with open(reg, "wb") as fh:
             fh.write(b"12345")
         os.symlink(reg, os.path.join(d, "link"))
-        os.mkfifo(os.path.join(d, "fifo"))
+        if hasattr(os, "mkfifo"):   # Windows has no fifos in the filesystem
+            os.mkfifo(os.path.join(d, "fifo"))
         os.makedirs(os.path.join(d, "dir"))
         self.assertEqual(db.read_file(reg), b"12345")
         self.assertEqual(db.read_file(reg, 5), b"12345")
@@ -309,9 +324,9 @@ class TestData(Base):
     def test_events_are_capped_at_30_across_tasks_newest_first(self):
         d = os.path.join(self.root, "myapp", "busy")
         os.makedirs(d)
-        with open(os.path.join(d, "status.md"), "w") as fh:
+        with open(os.path.join(d, "status.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("# s\n\n- task_state: implementing\n")
-        with open(os.path.join(d, "journal.jsonl"), "w") as fh:
+        with open(os.path.join(d, "journal.jsonl"), "w", encoding="utf-8", newline="\n") as fh:
             for i in range(40):
                 fh.write(json.dumps({"ts": "2026-03-02T%02d:%02dZ" % (i // 60, i % 60), "kind": "resume"}) + "\n")
         ev = self.dash().data(NOW)["events"]
@@ -321,7 +336,7 @@ class TestData(Base):
 
     def test_milestones_done_counts_done_and_old_merged_outcomes(self):
         d = os.path.join(self.root, "My App", "fix-menu")
-        with open(os.path.join(d, "journal.jsonl"), "a") as fh:
+        with open(os.path.join(d, "journal.jsonl"), "a", encoding="utf-8", newline="\n") as fh:
             fh.write(json.dumps({"ts": "2026-03-01T09:45Z", "kind": "milestone_end", "milestone": 3, "outcome": "merged"}) + "\n")
             fh.write(json.dumps({"ts": "2026-03-01T09:46Z", "kind": "milestone_end", "milestone": 4, "outcome": "abandoned"}) + "\n")
         self.assertEqual(self.task(self.dash().data(NOW), "My App/fix-menu")["milestones_done"], 2)
@@ -329,7 +344,7 @@ class TestData(Base):
     def test_any_outcome_but_blocked_or_abandoned_closes_a_milestone(self):
         # a Halo-like journal: old programs wrote reviewed, pass, implemented, complete … for a closed milestone
         d = os.path.join(self.root, "My App", "fix-menu")
-        with open(os.path.join(d, "journal.jsonl"), "a") as fh:
+        with open(os.path.join(d, "journal.jsonl"), "a", encoding="utf-8", newline="\n") as fh:
             for m, outcome in ((3, "complete"), (4, "reviewed"), (5, "pass"), (6, "implemented"), (7, "merged"), (8, "complete")):
                 fh.write(json.dumps({"ts": "2026-03-01T09:%02dZ" % (40 + m), "kind": "milestone_end", "milestone": m, "outcome": outcome}) + "\n")
             fh.write(json.dumps({"ts": "2026-03-01T09:55Z", "kind": "milestone_end", "milestone": 9, "outcome": None}) + "\n")
@@ -340,20 +355,20 @@ class TestData(Base):
     def test_a_user_pause_reads_as_paused_and_says_who(self):
         d = os.path.join(self.root, "myapp", "user-pause")
         os.makedirs(d)
-        with open(os.path.join(d, "status.md"), "w") as fh:
+        with open(os.path.join(d, "status.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("# s\n\n- task_state: paused_user\n\n| role | state | timestamp (UTC) | last completed step | notes |\n|---|---|---|---|---|\n")
         t = self.task(self.dash().data(NOW), "myapp/user-pause")
         self.assertEqual((t["state"], t["state_words"], t["paused"]), ("paused_user", "Paused (you asked)", True))
 
     def test_a_merge_point_covers_earlier_started_milestones_only(self):
         d = os.path.join(self.root, "My App", "fix-menu")
-        with open(os.path.join(d, "journal.jsonl"), "a") as fh:
+        with open(os.path.join(d, "journal.jsonl"), "a", encoding="utf-8", newline="\n") as fh:
             for i, (kind, m, extra) in enumerate([("milestone_start", 3, {}), ("milestone_start", 5, {}),
                                                   ("merge_point", 5, {})]):
                 fh.write(json.dumps(dict({"ts": "2026-03-01T09:%02dZ" % (45 + i), "kind": kind, "milestone": m}, **extra)) + "\n")
         t = self.task(self.dash().data(NOW), "My App/fix-menu")
         self.assertEqual(t["milestones_done"], 3)   # M1 (the fixture's own end), 3 (started) and 5; never 4, M2 is blocked
-        with open(os.path.join(d, "journal.jsonl"), "a") as fh:
+        with open(os.path.join(d, "journal.jsonl"), "a", encoding="utf-8", newline="\n") as fh:
             fh.write(json.dumps({"ts": "2026-03-01T09:50Z", "kind": "milestone_end", "milestone": 3, "outcome": "abandoned"}) + "\n")
         # 3 ended abandoned: the merge_point of 5 no longer covers it; 5 itself and M1 stay done
         self.assertEqual(self.task(self.dash().data(NOW), "My App/fix-menu")["milestones_done"], 2)
@@ -449,7 +464,7 @@ class TestCache(Base):
         for rel in ("artifacts/x/status.md", "stage/bin/plan.md", "notes.md", "m02-menu/deeper/plan.md", "artifacts/journal.jsonl"):
             p = os.path.join(task, rel)
             os.makedirs(os.path.dirname(p), exist_ok=True)
-            with open(p, "w") as fh:
+            with open(p, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write("x")
         d.data(NOW)
         self.assertEqual(d.computes, 1, "files outside the watched set must not trigger a recompute")
@@ -473,7 +488,7 @@ class TestCache(Base):
     def test_page_version_follows_the_html(self):
         d = self.dash()
         a = d.data(NOW)["page_version"]
-        with open(self.html, "a") as fh:
+        with open(self.html, "a", encoding="utf-8", newline="\n") as fh:
             fh.write("<!-- more -->\n")
         b = d.data(NOW)["page_version"]
         self.assertNotEqual(a, b)
@@ -505,7 +520,7 @@ class TestServer(Base):
             while True:
                 try:
                     c = s.recv(65536)
-                except ConnectionResetError:
+                except (ConnectionResetError, ConnectionAbortedError):   # Windows: a server close can be WinError 10053
                     break
                 if not c:
                     break
@@ -798,7 +813,7 @@ class TestServer(Base):
             extra.sendall(b"GET / HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n\r\n" % port)
             try:
                 data = extra.recv(65536)
-            except ConnectionResetError:
+            except (ConnectionResetError, ConnectionAbortedError):   # Windows reports the close as WinError 10053
                 data = b""
         finally:
             extra.close()
@@ -853,7 +868,7 @@ class TestServer(Base):
 
     def test_json_never_includes_file_text_from_outside_the_tree(self):
         outside = os.path.join(self.tmp, "secret.txt")
-        with open(outside, "w") as fh:
+        with open(outside, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("TOP-SECRET-VALUE")
         os.symlink(outside, os.path.join(self.root, "myapp", "add-login", "questions.md.bak"))
         os.rename(os.path.join(self.root, "myapp", "add-login", "questions.md"), os.path.join(self.root, "myapp", "add-login", "q.real"))
@@ -1137,7 +1152,7 @@ class TestPageViaNode(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "node is not installed: dashboard page tests (test_dashboard_page.mjs) skipped")
     def test_node_tests_pass(self):
         res = subprocess.run(["node", "--test", os.path.join(HERE, "test_dashboard_page.mjs")], stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, universal_newlines=True, timeout=120)
+                             stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", timeout=120)
         self.assertEqual(res.returncode, 0, res.stdout[-3000:])
         self.assertIn("fail 0", res.stdout)
 

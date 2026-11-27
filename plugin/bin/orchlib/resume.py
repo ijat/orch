@@ -33,7 +33,7 @@ NEXT = {
 
 def find_task(arg):
     """Absolute dir, <repo>/<slug>, or a bare slug that exactly one repo has."""
-    if arg and "/" not in arg and not arg.startswith("~"):
+    if arg and "/" not in arg and os.sep not in arg and not os.path.isabs(arg) and not arg.startswith("~"):
         if arg in ("", ".", ".."):
             raise OrchError("bad task %r" % arg, 1)
         hits = sorted(glob.glob(os.path.join(glob.escape(orch_root()), "*", glob.escape(arg), "status.md")))
@@ -50,7 +50,7 @@ def find_task(arg):
 def git(repo, *args):
     try:
         res = subprocess.run(["git", "-C", repo] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             timeout=15, universal_newlines=True)
+                             timeout=15, encoding="utf-8", errors="replace")
     except (OSError, subprocess.SubprocessError):
         return None
     return res.stdout.strip() if res.returncode == 0 else None
@@ -166,9 +166,13 @@ def cmd_resume(ns, extra):
     if not arg:
         raise OrchError("resume needs a task: <repo>/<slug>, a unique slug, or an absolute dir", 1)
     task_dir = find_task(arg)
+    try:
+        atime_ns = os.stat(cli.status_path(task_dir)).st_atime_ns   # before the packet reads it
+    except OSError:
+        atime_ns = None
     for line in packet(task_dir):
         print(line)
-    cli.record_driver_keep_times(task_dir)   # the one write: which session drives this task (times kept)
+    cli.record_driver_keep_times(task_dir, atime_ns)   # the one write: which session drives this task (times kept)
     return 0
 
 

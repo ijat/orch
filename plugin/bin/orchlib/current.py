@@ -6,6 +6,7 @@ import re
 from . import cli
 from . import resume
 from . import status as st
+from .paths import expanduser
 from .paths import orch_root, read_repo_json, root_commits, task_names, tilde
 
 STALE_DAYS = 7  # the same line as ACTIVE.md's STALE>7d
@@ -45,10 +46,10 @@ def match(cwd, root, task_dir, text, root_ids=()):
     root_ids are this repo's root commits: when the task's folder records one (repo.json, D19) it decides a task whose
     repo path is gone, so a moved repo matches as `repo` (the recorded root is any of them) and a folder name another
     repo owns matches nothing."""
-    wt = os.path.expanduser(field(text, "worktree"))
+    wt = expanduser(field(text, "worktree"))
     if os.path.isabs(wt) and os.path.isdir(wt) and inside(cwd, os.path.realpath(wt)):
         return "worktree"
-    repo = os.path.expanduser(field(text, "repo"))
+    repo = expanduser(field(text, "repo"))
     if os.path.isabs(repo) and os.path.isdir(repo):
         if root:
             return "repo" if same_dir(repo, root) else None
