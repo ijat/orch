@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The one check command: everything that should pass before a commit is pushed.
 
-  scripts/check.py [--only NAME,NAME,...] [--windows] [--list]
+  scripts/check.py [--only NAME,NAME,...] [--windows] [--skips] [--list]
 
 Checks (independent ones run in parallel; one line each, with its verdict and wall time):
   agents    scripts/build-agents.py plugin/skills/orchestrate/roles plugin/agents --check
@@ -14,6 +14,7 @@ Checks (independent ones run in parallel; one line each, with its verdict and wa
   windows   opt-in (--only windows, or --windows): the python check on a Windows host over SSH. ORCH_WIN_SSH names the
             target (user@host; nothing in the repo names one). Tests the committed tree (git archive HEAD), in a scratch
             HOME, under Git Bash, then removes what it copied. Unset, unreachable or busy host: SKIP, never PASS.
+--skips: the python check (and the windows check's remote run) also lists every skipped test with its reason.
 Exit 0 only if every selected check passed or was skipped. A check that cannot run (no `claude`, no denylist) fails and
 is never skipped, and finding zero tests fails; the one exception is `windows`, whose host is optional (SKIP, with
 why). Writes nothing to the repo or to ~/.claude.
@@ -109,13 +110,17 @@ def check_validate():
 
 RAN_RE = re.compile(r"^Ran (\d+) tests? in", re.M)
 SKIP_RE = re.compile(r"skipped=(\d+)")
+SKIP_LINE_RE = re.compile(r"^(\S+) \((\S+)\) \.\.\. skipped (.*)$", re.M)    # `unittest -v`: "test (mod.Class.test) ... skipped 'why'"
+SKIPS_BLOCK_RE = re.compile(r"^  skipped tests \(\d+\):\n(?:    .*\n?)*", re.M)
+SHOW_SKIPS = False
 FAIL_RE = re.compile(r"^(FAILED|OK)\b(.*)$", re.M)
 
 
 def run_class(unit):
     tmp = tempfile.mkdtemp(prefix="orch-check-")
     try:
-        rc, out = run([sys.executable, "-m", "unittest", unit], cwd=TESTS, env=env_clean(ORCH_DIR=tmp), timeout=900)
+        rc, out = run([sys.executable, "-m", "unittest"] + (["-v"] if SHOW_SKIPS else []) + [unit], cwd=TESTS,
+                      env=env_clean(ORCH_DIR=tmp), timeout=900)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     ran = RAN_RE.search(out)
@@ -137,13 +142,19 @@ def check_python():
     workers = max(1, os.cpu_count() or 1)
     ran = skipped = 0
     failed = []
+    skipped_texts = []
     with concurrent.futures.ThreadPoolExecutor(workers) as pool:
         for unit, rc, n, sk, text in pool.map(run_class, units):
             ran += n
             skipped += sk
+            if SHOW_SKIPS and sk:
+                skipped_texts.append(text)
             if rc != 0 or n != found[unit]:
                 failed.append((unit, rc, n, found[unit], text))
     detail = ""
+    if SHOW_SKIPS:
+        skips = sorted(m.group(2) + ": " + m.group(3) for text in skipped_texts for m in SKIP_LINE_RE.finditer(text))
+        detail += "  skipped tests (%d):\n%s\n" % (len(skips), "\n".join("    " + l for l in skips))
     for unit, rc, n, want, text in failed:
         detail += "  %s: exit %d, ran %d of %d\n%s\n" % (unit, rc, n, want, tail(text, 12))
     for k in broken:
@@ -215,7 +226,7 @@ done
 [ -n "$PY" ] || { echo "no working python on the host"; exit 97; }
 echo "python: $($PY -c 'import sys; print(sys.version.split()[0], sys.executable)')"
 cd src || exit 96
-$PY scripts/check.py --only python
+$PY scripts/check.py --only python %(flags)s
 exit $?
 """
 WIN_TARGET_RE = re.compile(r"^[A-Za-z0-9._@:\[\]-]+$")
@@ -261,7 +272,7 @@ def check_windows():
             return False, "git archive failed", res.stderr.decode("utf-8", "replace")[-400:]
         script = os.path.join(local, "run.sh")
         with open(script, "w", newline="\n") as fh:
-            fh.write(WIN_RUN_SH)
+            fh.write(WIN_RUN_SH % {"flags": "--skips" if SHOW_SKIPS else ""})
         rc, text = run(ssh + ["mkdir " + wincmd], timeout=60)
         if rc != 0:
             return False, "cannot create the remote directory", tail(text)
@@ -279,8 +290,11 @@ def check_windows():
             return False, "the remote run did not finish (exit %d); %s" % (rc, info), tail(text, 12)
         classes = WIN_CLASS_RE.findall(text)
         detail = ""
+        block = SKIPS_BLOCK_RE.search(text) if SHOW_SKIPS else None
+        if block:
+            detail = block.group(0).rstrip("\n") + "\n"
         if classes:
-            detail = "  failed classes (%d):\n" % len(classes) + "\n".join("    " + c for c in classes)
+            detail += "  failed classes (%d):\n" % len(classes) + "\n".join("    " + c for c in classes)
         return match.group(1) == "PASS" and rc == 0, "%s; %s" % (match.group(2), info), detail
     finally:
         rc, text = run(ssh + ["rmdir /s /q " + wincmd], timeout=120) if made else (0, "")
@@ -311,11 +325,14 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Run the repo's checks.")
     ap.add_argument("--only", help="comma-separated check names")
     ap.add_argument("--windows", action="store_true", help="also run the opt-in windows check (needs ORCH_WIN_SSH)")
+    ap.add_argument("--skips", action="store_true", help="python and windows checks: list every skipped test with its reason")
     ap.add_argument("--list", action="store_true", help="list the check names")
     try:
         ns = ap.parse_args(argv)
     except SystemExit as exc:
         return 2 if exc.code else 0
+    global SHOW_SKIPS
+    SHOW_SKIPS = ns.skips
     table = dict(CHECKS)
     if ns.list:
         print("\n".join(n + (" (opt-in)" if n in OPT_IN else "") for n in table))

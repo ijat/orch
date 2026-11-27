@@ -208,7 +208,7 @@ class WindowsCwdLookup(unittest.TestCase):
         hostname = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "hostname.exe")
         shutil.copyfile(hostname, os.path.join(tmp, "git.exe"))         # prints the host name, never "git version"
         marker = os.path.join(tmp, "sh-ran")
-        with open(os.path.join(tmp, "sh.bat"), "w", newline="\r\n") as fh:
+        with open(os.path.join(tmp, "sh.bat"), "w", encoding="utf-8", newline="\r\n") as fh:
             fh.write('@echo off\necho planted> "%s"\n' % marker)
         code = ("import shutil, sys\nsys.path.insert(0, sys.argv[1])\nfrom orchlib import docs\n"
                 "print(docs.git(None, '--version').stdout.strip())\nprint(shutil.which('sh'))\n")
