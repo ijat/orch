@@ -3,15 +3,15 @@ import type { On } from 'claude-code'
 import type { Engine, MockClock } from 'claude-code/testing'
 
 import {
-  agentPalette, agentPct, agentPctTail, askContext, barCells, barLayout, countTail, fold, goalLine, hhmm, idleMinutes, isStale, lastActivity, lineText, mdLite,
-  bytesText, indexCandidates, indexDetails, indexHeadline, indexLook, indexTarget, overallTail, parseIndex, placeText, plainInput, scopeLabel, shimmer,
+  askContext, barCells, barLayout, dividerLine, fold, goalLine, headingLine, hhmm, idleMinutes, isStale, lastActivity, lineText, mdLite,
+  bytesText, indexCandidates, indexDetails, indexHeadline, indexLook, indexTarget, overallTail, parseIndex, placeText, plainInput, scopeLabel,
   sortByAttention, splitScope, isMine, spawnOf, sparkline, stepsTail, textKey,
   MEMORY_PROMPT, WAKE_TEXT, doctorAutoCount, doctorCouldNot, doctorProblems, doctorUnfixed, memoryStateOf, parseDoctor, acceptable, answerOf, answersArgv, autoPairs, historyRows, isCritical, mergeOrder, metaText, nextInQueue, optionNote,
   pageCount, pickCurrent, pickedLabel, staleQuestion, togglePick, isChosen, isMulti, needsHoldRow, openListOf, skipFor,
   COMPACT_TOOL_FULL, COMPACT_WAKE_TEXT, busyReason,
 } from '../hooks/pane/lib'
 import type { ItemState, MdLine } from '../hooks/pane/lib'
-import type { DoctorReport, Draft, IndexStatus, StatusQuestion, StatusRole, StatusTask } from '../types'
+import type { DoctorReport, Draft, IndexStatus, StatusQuestion, StatusTask } from '../types'
 
 const NOW = Date.parse('2026-10-29T10:30Z')
 
@@ -529,11 +529,30 @@ test('fold: done runs and later items fold separately, the current and the next 
   }
 })
 
-test('countTail writes done of total and the share', () => {
-  expect(countTail(1, 3)).toBe('1/3 · 33%')
-  expect(countTail(3, 7)).toBe('3/7 · 43%')
-  expect(countTail(6, 12)).toBe('6/12 · 50%')
-  expect(countTail(0, 0)).toBe('0/0 · 0%')
+test('a divider is exactly its width: title, count and fill; a long title is clipped and keeps both ends', () => {
+  expect(dividerLine('Task agents', '2 running', 56)).toBe(`── Task agents · 2 running ${'─'.repeat(29)}`)
+  expect(dividerLine('Advanced options', undefined, 56)).toBe(`── Advanced options ${'─'.repeat(36)}`)
+  for (const width of [12, 20, 40, 56, 80]) {
+    for (const [title, right] of [['Needs you', '1 ready to send, 1 open'], ['x'.repeat(100), undefined], ['Steps (M12)', '4/7']] as const) {
+      const row = dividerLine(title, right, width)
+      expect(row).toHaveLength(width)
+      expect(row.startsWith('── ')).toBe(true)
+      expect(row).toMatch(/ ─{2,}$/)
+    }
+  }
+  expect(dividerLine('x'.repeat(100), undefined, 20)).toBe(`── ${'x'.repeat(13)}… ──`)
+  // The count outlives a clipped title where it fits.
+  expect(dividerLine('Needs you', '1 pending', 20)).toBe('── N… · 1 pending ──')
+})
+
+test('a heading is the upper-cased title between heavy rules, exactly its width', () => {
+  expect(headingLine('this session', 30)).toBe(`━━ THIS SESSION ${'━'.repeat(14)}`)
+  for (const width of [14, 20, 58]) {
+    const row = headingLine('also in this repo', width)
+    expect(row).toHaveLength(width)
+    expect(row.startsWith('━━ ')).toBe(true)
+    expect(row.endsWith('━')).toBe(true)
+  }
 })
 
 test('bar layout aligns labels and tails, with no tilde', () => {
@@ -545,45 +564,6 @@ test('bar layout aligns labels and tails, with no tilde', () => {
   expect(barCells(100, 24)).toBe(24)
   expect(barCells(0, 24)).toBe(0)
   expect(overallTail(100, false)).toBe('100%')
-})
-
-test('shimmer moves one cell per frame and repeats', () => {
-  expect(shimmer(0, 5)).toEqual([])
-  const a = shimmer(12, 7)
-  expect(a).toHaveLength(12)
-  expect(a.every(c => /^#[0-9a-f]{6}$/.test(c))).toBe(true)
-  expect(shimmer(12, 7)).toEqual(a)
-  expect(shimmer(12, 7 + 18)).toEqual(a)
-  for (const filled of [3, 5, 12, 24]) {
-    for (let f = 0; f < filled + 7; f++) expect(shimmer(filled, f + 1)).not.toEqual(shimmer(filled, f))
-  }
-})
-
-test('agentPct accepts only integers 0-99', () => {
-  const r = (pct: unknown): StatusRole => ({ role: 'implementer', state: 'in_progress', step: null, note: null, pct } as StatusRole)
-  expect(agentPct(r(40))).toBe(40)
-  expect(agentPct(r(0))).toBe(0)
-  expect(agentPct(r(99))).toBe(99)
-  for (const bad of [undefined, null, -1, 100, 12.5, NaN, Infinity, '40']) expect(agentPct(r(bad))).toBeNull()
-  expect(agentPct({ role: null, state: null, step: null, note: null })).toBeNull()
-  expect(agentPctTail(40)).toBe(' 40%')
-  expect(agentPctTail(0)).toBe('  0%')
-  expect(agentPctTail(99)).toBe(' 99%')
-})
-
-test('agent palettes follow the role base name, and shimmer defaults to green', () => {
-  const green = agentPalette('implementer')
-  expect(agentPalette('implementer:ui')).toBe(green)
-  expect(agentPalette(null)).toBe(green)
-  expect(agentPalette('orchestrator')).toBe(green)
-  expect(agentPalette('planner')).not.toBe(green)
-  expect(agentPalette('code-reviewer:a')).toBe(agentPalette('code-reviewer'))
-  expect(shimmer(12, 7)).toEqual(shimmer(12, 7, green))
-  // Frame 12 puts the highlight at cell 9 of 12: cell 0 is the plain dark end.
-  expect(shimmer(12, 12, agentPalette('code-reviewer'))[0]).toBe('#0891b2')
-  expect(shimmer(12, 12)[0]).toBe('#16a34a')
-  expect(shimmer(12, 7, agentPalette('planner'))).not.toEqual(shimmer(12, 7))
-  expect(shimmer(12, 12, agentPalette('toString'))[0]).toBe('#16a34a')
 })
 
 const T0 = Date.parse('2026-10-29T10:00Z')
@@ -706,8 +686,9 @@ test('the header shows state words, slug or id, the questions badge, and the sco
     expect((await ui.find({ type: 'Button', key: 'task:app/build' }))?.text).toBe('▾ app/build')
     const heads = (await ui.findAll({ type: 'Button' })).filter(b => b.key?.startsWith('task:'))
     expect(heads.map(b => b.key)).toEqual(['task:other/fix', 'task:app/build'])
-    // A folded task keeps its one line: name, state, the questions badge and the overall percent.
-    expect(heads[0]?.text).toMatch(/^▸ other\/fix {2}Waiting for your approval {2}\? 2 questions$/)
+    // A folded task keeps its one line: name, then state, the questions badge and the overall percent at the right edge.
+    expect(heads[0]?.text).toMatch(/^▸ other\/fix {2,}Waiting for your approval {2}\? 2 questions$/)
+    expect(heads[0]?.text).toHaveLength(56)
     await ui.press({ key: 'scope' })
     await ui.unmount()
   }
@@ -749,14 +730,14 @@ test('a failed fetch after a good one keeps the data and says since when', async
   }
 })
 
-test('the card and panels have headings and the goal is folded to one line until pressed', async ($, on) => {
+test('the card has titled dividers and the goal is folded to one line until pressed', async ($, on) => {
   const clock = mock.clock(on, { now: NOW })
   const long = { ...PROGRAM, summary: '- goal: build the app with `cargo`\n- approach:\n  - first a **thing**\n  - then another' }
   world(on, { exitCode: 0, stdout: output(long), stderr: '' })
   await start($, clock)
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount(PANE60(surface))
-    for (const h of ['Agents', 'Milestones', 'Steps (M2)', '1/3 · 33%', '1/2 · 50%']) {
+    for (const h of ['── Task agents · 1 running ', '── Milestones · 1/3 ', '── Steps (M2) · 1/2 ']) {
       expect(await ui.find({ type: 'Text', text: h })).toBeDefined()
     }
     expect(await ui.find({ type: 'Text', text: 'Goal' })).toBeUndefined()
@@ -831,7 +812,7 @@ test('an idle task draws a plain Steps bar', async ($, on) => {
   await ui.unmount()
 })
 
-// -- per-agent progress bar -------------------------------------------------------------------------
+// -- agents draw no progress bar --------------------------------------------------------------------
 
 const withRoles = (...roles: { role: string; pct?: unknown }[]) => ({
   ...PROGRAM,
@@ -840,59 +821,22 @@ const withRoles = (...roles: { role: string; pct?: unknown }[]) => ({
     roles: roles.map(r => ({ role: r.role, state: 'in_progress', step: null, note: null, ...('pct' in r ? { pct: r.pct } : {}) })),
   },
 })
-const barLines = async (ui: { findAll: (q: { type: string; text: RegExp }) => Promise<{ text: string }[]> }) =>
-  (await ui.findAll({ type: 'Text', text: /^ {2}[█░]+ {2} *\d+%$/ })).map(t => t.text)
 
-test('a running agent that reports pct gets a bar under its name, as wide as the Steps bar', async ($, on) => {
+test('an agent draws no bar whatever its pct is, 40, 0 or none; only Overall and Steps do', async ($, on) => {
   const clock = mock.clock(on, { now: NOW })
-  world(on, { exitCode: 0, stdout: output(withRoles({ role: 'implementer', pct: 40 })), stderr: '' })
+  world(on, { exitCode: 0, stdout: output(withRoles({ role: 'implementer', pct: 40 }, { role: 'code-reviewer', pct: 0 }, { role: 'planner' })), stderr: '' })
   await start($, clock)
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount(PANE60(surface))
-    const lines = await barLines(ui)
-    expect(lines).toHaveLength(1)
-    expect(lines[0]).toMatch(/ {2} 40%$/)
-    const steps = (await ui.find({ type: 'Text', text: /^Steps/ }))?.text ?? ''
-    const cells = (t: string) => [...t].filter(c => c === '█' || c === '░').length
-    expect(cells(lines[0] ?? '')).toBe(cells(steps))
-    // Order: name line, bar line, then the tail line.
-    const texts = (await ui.findAll({ type: 'Text', text: /./ })).map(t => t.text)
-    const name = texts.findIndex(t => /implementer/.test(t))
-    const bar = texts.indexOf(lines[0] ?? '')
-    const tail = texts.findIndex(t => /running /.test(t))
-    expect(name).toBeGreaterThanOrEqual(0)
-    expect(bar).toBeGreaterThan(name)
-    expect(tail).toBeGreaterThan(bar)
+    const barred = async () => (await ui.findAll({ type: 'Text', text: /[█░]/ })).map(t => t.text).filter(t => !/^[█░]+$/.test(t))
+    // The rows that hold a cell are the two bars (their Text includes the runs), and no agent row among them.
+    expect((await barred()).map(t => t.slice(0, 7).trim())).toEqual(['Overall', 'Steps'])
+    expect(await allText(ui)).toContain('code-reviewer')
+    const before = await barred()
+    await clock.advance(120)
+    expect(await barred()).toEqual(before)
     await ui.unmount()
   }
-})
-
-test('an agent without a valid pct has no bar line', async ($, on) => {
-  const clock = mock.clock(on, { now: NOW })
-  world(on, { exitCode: 0, stdout: output(withRoles({ role: 'implementer' }, { role: 'planner', pct: 100 }, { role: 'code-reviewer', pct: null })), stderr: '' })
-  await start($, clock)
-  const ui = await $.ui.mount(PANE60('terminal'))
-  expect(await barLines(ui)).toEqual([])
-  await ui.unmount()
-})
-
-test('two running agents each get a bar, in role order, in their own colour and animated', async ($, on) => {
-  const clock = mock.clock(on, { now: NOW })
-  world(on, { exitCode: 0, stdout: output(withRoles({ role: 'implementer', pct: 40 }, { role: 'code-reviewer:a', pct: 15 })), stderr: '' })
-  await start($, clock)
-  const ui = await $.ui.mount(PANE60('terminal'))
-  const lines = await barLines(ui)
-  expect(lines).toHaveLength(2)
-  expect(lines[0]).toMatch(/ 40%$/)
-  expect(lines[1]).toMatch(/ 15%$/)
-  const filled = (l: string) => [...l].filter(c => c === '█').length
-  expect(filled(lines[0] ?? '')).toBeGreaterThan(filled(lines[1] ?? ''))
-  const colours = async () => (await ui.findAll({ type: 'Text', text: /^█+$/ })).map(t => String(t.props.color)).filter(c => c.startsWith('#'))
-  const before = await colours()
-  expect(before.length).toBeGreaterThan(0)
-  await clock.advance(120)
-  expect(await colours()).not.toEqual(before)
-  await ui.unmount()
 })
 
 // -- Haiku: plain summaries and the Ask box ---------------------------------------------------------
@@ -1178,7 +1122,9 @@ test('the Index section sits in the More tab, folded, and opens to the details',
   expect(await ui.find({ type: 'Text', text: 'Index' })).toBeUndefined()
   await ui.press({ key: 'tab:more' })
   expect(await ui.find({ type: 'Text', text: 'Index' })).toBeDefined()
-  expect((await ui.find({ type: 'Button', key: 'index' }))?.text).toBe('▸ stale · 3 behind · 1.4 GB · revised 3m ago  ⚠ stale answers')
+  // The warning would not fit beside the headline here, so it sits on its own row under it.
+  expect((await ui.find({ type: 'Button', key: 'index' }))?.text).toBe('▸ stale · 3 behind · 1.4 GB · revised 3m ago')
+  expect((await ui.find({ type: 'Text', text: /stale answers/ }))?.text).toBe('⚠ stale answers')
   expect(await ui.find({ type: 'Text', text: /contents/ })).toBeUndefined()
   await ui.press({ key: 'index' })
   expect((await ui.find({ type: 'Button', key: 'index' }))?.text).toMatch(/^▾ /)
@@ -1311,13 +1257,13 @@ const listOf = (n: number, doneN: number, label: string) => Array.from({ length:
   return { id: String(i), title: `${label} ${i}`, done: i <= doneN, current: i === doneN + 1, summary: `about ${label} ${i}` }
 })
 
-test('the card shows the goal, facts, both bars and the agents; the panel counts milestones and steps', async ($, on) => {
+test('the card shows the goal, facts, both bars and the agents; its dividers count milestones and steps', async ($, on) => {
   const clock = mock.clock(on, { now: NOW })
   world(on)
   await start($, clock)
   const ui = await $.ui.mount(PANE60('terminal'))
   const text = await allText(ui)
-  for (const want of ['Agents', '1 running', 'Overall  ', 'Steps    ', 'app · standard · roadmap · M2 (two)', 'implementer', 'Milestones', '1/3 · 33%', 'Steps (M2)', '1/2 · 50%']) {
+  for (const want of ['Task agents', '1 running', 'Overall  ', 'Steps    ', 'app · standard · roadmap · M2 (two)', 'implementer', 'Milestones · 1/3', 'Steps (M2) · 1/2']) {
     expect(text).toContain(want)
   }
   expect(text).not.toContain('Now')
@@ -1369,8 +1315,8 @@ test('a long plan: done and later items fold separately, and an expanded item sh
   await start($, clock)
   const ui = await $.ui.mount(PANE60('terminal'))
   const text = await allText(ui)
-  expect(text).toContain('6/12 · 50%')
-  expect(text).toContain('16/30 · 53%')
+  expect(text).toContain('Milestones · 6/12')
+  expect(text).toContain('Steps (M7) · 16/30')
   expect(text).toContain('✓ M1–M6 done')
   expect(text).toContain('✓ 1–16 done')
   expect((await ui.find({ type: 'Button', key: 'fold:app/build:steps:later' }))?.text).toBe('· 12 more')
@@ -1573,8 +1519,7 @@ test('Needs you: one open question, the recommended option preselected, every op
   const reasoned = mkq(2, { options: [qopt('Keep', 'Nothing changes for you.', true), qopt('Change', 'Obvious from the name alone.', false, 'reason')] })
   const { ui } = await pane($, on, [withQs(PROGRAM, [mkq(1), reasoned, critical(3)])])
   const text = await allText(ui)
-  expect(text).toContain('? Needs you')
-  expect(text).toContain('3 pending')
+  expect(text).toContain('── Needs you · 3 pending ')
   expect(text).toContain('Should item 1 change?')
   expect(text).toContain('blocks nothing · can be changed later')
   expect(text).toContain('Nothing changes for you.')
@@ -1754,11 +1699,12 @@ test('a Send for another folder\'s task records the answers, says so, and neithe
   await ui.unmount()
 })
 
-test('the panel folds to its title', async ($, on) => {
+test('the Needs you section folds to its divider', async ($, on) => {
   const { ui } = await pane($, on, [withQs(PROGRAM, [mkq(1)])])
+  expect(await buttonText(ui, 'needs-fold:app/build')).toMatch(/^── Needs you · 1 pending ─+$/)
   await ui.press({ key: 'needs-fold:app/build' })
   expect(await allText(ui)).not.toContain('Should item 1 change?')
-  expect(await allText(ui)).toContain('1 pending')
+  expect(await buttonText(ui, 'needs-fold:app/build')).toMatch(/^── ▸ Needs you · 1 pending ─+$/)
   await ui.press({ key: 'needs-fold:app/build' })
   expect(await allText(ui)).toContain('Should item 1 change?')
   await ui.unmount()
@@ -2660,7 +2606,7 @@ test('the More tab has an orch-ui section with the formatter settings (the old /
   const { ui, store } = await pane($, on, [PROGRAM], { 'opt:format-model': 'sonnet' })
   expect(await buttonText(ui, 'opt-format')).toBeUndefined()
   await ui.press({ key: 'tab:more' })
-  expect((await ui.findAll({ type: 'Text' })).some(t => t.text === 'orch-ui')).toBe(true)
+  expect((await ui.findAll({ type: 'Text' })).some(t => t.text.startsWith('── orch-ui ─'))).toBe(true)
   expect(await buttonText(ui, 'opt-format')).toBe('[ ] Format replies')
   expect(await buttonText(ui, 'opt-format-trigger')).toBe('Format trigger: marked')
   expect(await buttonText(ui, 'opt-format-model')).toBe('Format model: sonnet')
@@ -2724,8 +2670,8 @@ test('this session\'s task in another repo is shown first, open, with its open q
   const heads = (await ui.findAll({ type: 'Button' })).map(b => b.key ?? '').filter(k => k.startsWith('task:'))
   expect(heads).toEqual(['task:elsewhere/drive', 'task:app/build'])
   const text = await allText(ui)
-  expect(await ui.find({ type: 'Text', text: /^this session$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^this repo$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^━━ THIS SESSION ━+$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^━━ ALSO IN THIS REPO ━+$/ })).toBeDefined()
   expect(text).toContain('Should item 1 change?')
   // The count of tasks elsewhere leaves this session's task out.
   expect((await ui.find({ type: 'Button', key: 'scope' }))?.text).toBe('[this repo]')
@@ -2741,8 +2687,8 @@ test('a task that is this session\'s and in this folder appears once, under this
   const heads = (await ui.findAll({ type: 'Button' })).map(b => b.key ?? '').filter(k => k.startsWith('task:'))
   expect(heads).toEqual(['task:app/build'])
   const text = await allText(ui)
-  expect(text).toContain('this session')
-  expect(await ui.find({ type: 'Text', text: /^this repo$/ })).toBeUndefined()
+  expect(text).toContain('THIS SESSION')
+  expect(text).not.toContain('THIS REPO')
   await ui.unmount()
 })
 
@@ -2754,8 +2700,9 @@ test('with an older orch (no this_session) or no session id the pane is as befor
   expect(w.runs).toEqual([[ORCH, 'status', '--json', '--cwd', '/proj']])
   const ui = await $.ui.mount(PANE60('terminal'))
   const text = await allText(ui)
-  expect(text).not.toContain('this session')
-  expect(await ui.find({ type: 'Text', text: /^this repo$/ })).toBeUndefined()
+  expect(text).not.toContain('THIS SESSION')
+  // No session section: the repo's heading is plain `THIS REPO`.
+  expect(await ui.find({ type: 'Text', text: /^━━ THIS REPO ━+$/ })).toBeDefined()
   expect((await ui.find({ type: 'Button', key: 'scope' }))?.text).toBe('[this repo · 1 elsewhere]')
   expect(await ui.find({ type: 'Button', key: 'task:other/fix' })).toBeUndefined()
   await ui.unmount()
@@ -2772,7 +2719,7 @@ test('an id but an older orch that rejects --session: run again without it, the 
   expect(w.runs).toEqual([[ORCH, 'status', '--json', '--cwd', '/proj', '--session', SESSION_ID], [ORCH, 'status', '--json', '--cwd', '/proj']])
   const ui = await $.ui.mount(PANE60('terminal'))
   const text = await allText(ui)
-  expect(text).not.toContain('this session')
+  expect(text).not.toContain('THIS SESSION')
   expect(text).not.toContain('failed')
   expect((await ui.find({ type: 'Button', key: 'scope' }))?.text).toBe('[this repo · 1 elsewhere]')
   // The refusal is remembered: the next fetch goes straight to the plain command.
@@ -2801,7 +2748,7 @@ test('this session\'s task comes first with all tasks shown, newest first, and o
   await ui.press({ key: 'scope' })
   const heads = (await ui.findAll({ type: 'Button' })).map(b => b.key ?? '').filter(k => k.startsWith('task:'))
   expect(heads).toEqual(['task:elsewhere/drive', 'task:x/old', 'task:other/fix', 'task:app/build'])
-  expect(await allText(ui)).toContain('other tasks')
+  expect(await ui.find({ type: 'Text', text: /^━━ OTHER TASKS ━+$/ })).toBeDefined()
   await ui.unmount()
 })
 
@@ -2817,6 +2764,167 @@ test('splitScope and isMine: the session group, the folder group, never both', (
   expect([a, b, c, d].map(isMine)).toEqual([true, true, true, false])
   expect(isMine(task({ in_cwd: false }))).toBe(false)
   expect(splitScope([a, d], false, T0)).toEqual({ session: [], rest: [a] })
+})
+
+// -- the layout: sections, cards, dividers and gaps ----------------------------------------------------------
+
+type Drawn = { type: string; props?: Record<string, unknown>; children?: unknown[] }
+
+const textOf = (node: unknown): string => {
+  if (typeof node === 'string') return node
+  const el = node as Drawn
+  const kids = (el.children ?? []).map(textOf).join('')
+  return kids || String(el.props?.label ?? '')
+}
+
+// The drawn tree as the rows it takes: '' for a blank row, `╭` and `╰` around a bordered Box. No widths, no wrapping.
+function rows(node: unknown): string[] {
+  if (typeof node === 'string') return [node]
+  const el = node as Drawn
+  const p = el.props ?? {}
+  if (el.type !== 'Box') return [textOf(el).trim() === '' ? '' : textOf(el)]
+  const parts = (el.children ?? []).filter(k => k !== null && k !== false && k !== undefined).map(rows)
+  const gap = Array<string>(Number(p.rowGap ?? 0)).fill('')
+  let body = p.flexDirection === 'column' || parts.length === 1
+    ? parts.flatMap((r, i) => (i > 0 ? [...gap, ...r] : r))
+    : [parts.map(r => r.join(' ')).join(' ')]
+  if (p.borderStyle) body = ['╭', ...body, '╰']
+  return [...Array<string>(Number(p.marginTop ?? 0)).fill(''), ...body, ...Array<string>(Number(p.marginBottom ?? 0)).fill('')]
+}
+const drawnRows = async (ui: { drawn: () => Promise<unknown> }) => rows(await ui.drawn())
+// The blank rows right after row `i`.
+const blanksAfter = (all: string[], i: number) => all.slice(i + 1).findIndex(r => r !== '')
+
+const TWO_ROLES = {
+  ...PROGRAM, this_session: true,
+  running: { ...PROGRAM.running, roles: ['implementer', 'code-reviewer'].map(role => ({ role, state: 'in_progress', step: null, note: null })) },
+}
+const FOLDED = { ...OTHER, in_cwd: true }
+
+async function layoutPane($: Engine, on: On, tasks: object[]) {
+  on('session.id', () => ({ value: SESSION_ID }))
+  const clock = mock.clock(on, { now: NOW })
+  world(on, { exitCode: 0, stdout: output(...tasks), stderr: '' })
+  memStore(on)
+  await start($, clock)
+  return $.ui.mount(PANE60('terminal'))
+}
+
+test('an open task is one card: header, goal, facts, bars, then Needs you, Task agents, Milestones and Steps', async ($, on) => {
+  const ui = await layoutPane($, on, [withQs(TWO_ROLES, [mkq(1)]), FOLDED])
+  const all = await drawnRows(ui)
+  const top = all.indexOf('╭')
+  const card = all.slice(top, all.indexOf('╰', top) + 1)
+  // One border opens and closes the whole task: no second panel inside or beside it.
+  expect(card.filter(r => r === '╭')).toHaveLength(1)
+  expect(all.filter(r => r === '╭')).toHaveLength(3) // this task, the folded one, the tabs
+  expect(card[1]).toMatch(/^▾ build/)
+  expect(card[2]).toBe('')
+  expect(card[3]).toBe('▸ build the app')
+  expect(card[4]).toBe('app · standard · roadmap · M2 (two)')
+  expect(card[5]).toBe('')
+  expect(card[6]).toMatch(/^Overall /)
+  expect(card[7]).toMatch(/^Steps /)
+  const dividers = card.flatMap((r, i) => (r.startsWith('── ') ? [{ r, i }] : []))
+  expect(dividers.map(d => d.r.replace(/ ─+$/, ''))).toEqual(
+    ['── Needs you · 1 pending', '── Task agents · 2 running', '── Milestones · 1/3', '── Steps (M2) · 1/2'])
+  for (const d of dividers) {
+    expect(d.r).toHaveLength(56)
+    expect(card[d.i - 1]).toBe('')
+    expect(card[d.i - 2]).not.toBe('')
+    expect(card[d.i + 1]).toBe('')
+    expect(card[d.i + 2]).not.toBe('')
+  }
+  expect((await ui.find({ type: 'Text', text: /^── Task agents/ }))?.text.startsWith('── Task agents · 2 running ')).toBe(true)
+  // The last list row sits directly above the bottom border.
+  expect(card.at(-2)).not.toBe('')
+  await ui.unmount()
+})
+
+test('the sections: two blank rows before a heading and the tab card, one between a heading and its cards', async ($, on) => {
+  const ui = await layoutPane($, on, [TWO_ROLES, FOLDED, { ...FOLDED, id: 'other/second', slug: 'second' }])
+  for (const key of ['task:other/fix', 'task:other/second']) await ui.press({ key })
+  const all = await drawnRows(ui)
+  const at = (re: RegExp) => all.findIndex(r => re.test(r))
+  const [session, repo] = [at(/^━━ THIS SESSION ━+$/), at(/^━━ ALSO IN THIS REPO ━+$/)]
+  expect(all[0]).toMatch(/^\[this repo/)
+  expect(session).toBe(3) // the scope button, two blank rows, the heading
+  expect(blanksAfter(all, 0)).toBe(2)
+  expect(all.slice(repo - 3, repo)).toEqual(['╰', '', ''])
+  for (const h of [session, repo]) {
+    expect(all[h]).toHaveLength(58)
+    expect(blanksAfter(all, h)).toBe(1)
+    expect(all[h + 2]).toBe('╭')
+  }
+  // A folded task is one bordered row, and cards are one blank row apart.
+  const folded = all.slice(repo + 2, repo + 9)
+  expect(folded.map(r => r.replace(/^(▸ \S+).*/, '$1'))).toEqual(['╭', '▸ fix', '╰', '', '╭', '▸ second', '╰'])
+  // The last section, two blank rows, the tab card.
+  const tabs = all.lastIndexOf('╭')
+  expect(all.slice(tabs - 3, tabs)).toEqual(['╰', '', ''])
+  expect(all[tabs + 1]).toMatch(/^History .*Ask .*More$/)
+  await ui.unmount()
+})
+
+test('headings name what they hold, and only a non-empty section has one', async ($, on) => {
+  const headings = async (ui: Awaited<ReturnType<typeof layoutPane>>) =>
+    (await drawnRows(ui)).filter(r => r.startsWith('━━ ')).map(r => r.replace(/ ━+$/, '').slice(3))
+  const mine = { ...PROGRAM, this_session: true }
+  const ui = await layoutPane($, on, [mine, OTHER])
+  expect(await headings(ui)).toEqual(['THIS SESSION']) // the other repo's task is out of this scope
+  await ui.press({ key: 'scope' })
+  expect(await headings(ui)).toEqual(['THIS SESSION', 'OTHER TASKS'])
+  await ui.unmount()
+})
+
+test('with no session task the headings are THIS REPO, and ALL TASKS in the all-tasks scope', async ($, on) => {
+  const ui = await layoutPane($, on, [PROGRAM, OTHER])
+  const headings = async () => (await drawnRows(ui)).filter(r => r.startsWith('━━ ')).map(r => r.replace(/ ━+$/, '').slice(3))
+  expect(await headings()).toEqual(['THIS REPO'])
+  await ui.press({ key: 'scope' })
+  expect(await headings()).toEqual(['ALL TASKS'])
+  await ui.unmount()
+})
+
+test('a section with nothing to show has no divider', async ($, on) => {
+  const bare = { ...OTHER, in_cwd: true, this_session: true }
+  const ui = await layoutPane($, on, [bare])
+  const all = await drawnRows(ui)
+  expect(all.filter(r => r.startsWith('── '))).toEqual([])
+  expect(all.filter(r => r.startsWith('╭'))).toHaveLength(2)
+  await ui.unmount()
+})
+
+test('the More tab is sectioned: Index, Advanced options, orch-ui, Doctor, About, a blank row each side', async ($, on) => {
+  const ui = await layoutPane($, on, [PROGRAM])
+  await ui.press({ key: 'tab:more' })
+  const all = await drawnRows(ui)
+  const card = all.slice(all.lastIndexOf('╭'))
+  const dividers = card.flatMap((r, i) => (r.startsWith('── ') ? [{ r, i }] : []))
+  expect(dividers.map(d => d.r.replace(/ ─+$/, '').slice(3))).toEqual(['Index', 'Advanced options', 'orch-ui', 'Doctor', 'About'])
+  for (const d of dividers) {
+    expect(d.r).toHaveLength(56)
+    expect(card[d.i - 1]).toBe('')
+    expect(card[d.i - 2]).not.toBe('')
+    expect(card[d.i + 1]).toBe('')
+    expect(card[d.i + 2]).not.toBe('')
+  }
+  // Notes stay, one blank row between rows; the two About rows stay together.
+  const opts = card.slice(dividers[1]!.i, dividers[2]!.i)
+  expect(opts[2]).toMatch(/^\[x\] AI summaries/)
+  expect(opts.slice(3, 6)).toEqual(['off shows the original text', '', expect.stringMatching(/^\[ \] Auto-answer/)])
+  expect(card.slice(dividers[4]!.i + 2, -1).map(r => r.split(' ')[0])).toEqual(['orch', 'orch-index'])
+  await ui.unmount()
+})
+
+test('the Index section is drawn only when it has rows', async ($, on) => {
+  world(on)
+  // Before the first fetch there is no index and no note, and no About.
+  const ui = await $.ui.mount(PANE60('terminal'))
+  await ui.press({ key: 'tab:more' })
+  const all = await drawnRows(ui)
+  expect(all.filter(r => r.startsWith('── ')).map(r => r.replace(/ ─+$/, '').slice(3))).toEqual(['Advanced options', 'orch-ui', 'Doctor'])
+  await ui.unmount()
 })
 
 test('busyReason counts this session\'s task in another folder', () => {

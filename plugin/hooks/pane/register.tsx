@@ -3,10 +3,10 @@ import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
 import type { About, AboutPart, AskState, DoctorState, Draft, Drafts, IndexStatus, PlainEntry, QState, Snapshot, StatusJson, StatusMilestone, StatusQuestion, StatusStep, StatusTask, Tab } from '../../types'
 import {
-  GREY, agentPalette, agentPct, agentPctTail, ago, askContext, barCells, barLayout, clip, countTail, elapsed, fold, goalLine, hhmm, idleMinutes, indexCandidates, indexDetails, indexHeadline, indexTarget,
+  ago, askContext, barCells, barLayout, clip, dividerLine, elapsed, fold, headingLine, goalLine, hhmm, idleMinutes, indexCandidates, indexDetails, indexHeadline, indexTarget,
   doctorAutoCount, doctorCouldNot, doctorProblems, doctorUnfixed, parseDoctor,
   indexLook, indexNeedsAnswerWarning, isRunning, isStale, lastActivity, mdLite, overallTail, parseIndex, placeText, plainInput,
-  isMine, scopeLabel, shimmer, splitScope, spawnOf, stateColor, stepsTail, stripMarks, textKey,
+  isMine, scopeLabel, splitScope, spawnOf, stateColor, stepsTail, stripMarks, textKey,
   HISTORY_PAGE, MEMORY_PROMPT, NO_DRAFT, WAKE_TEXT, memoryStateOf, acceptable, activeGroupOf, answerOf, answersArgv, autoPairs, confirmedOf, groupKey, hasOptions,
   historyRows, isChosen, isCritical, isMulti, togglePick, mergeOrder, metaText, needsHoldRow, nextInQueue, openListOf, optionNote, pageCount, pickCurrent, pickedLabel,
   recommendedOf, skipFor, staleQuestion, UNGROUPED, HOLD_LABEL, HOLD_NOTE,
@@ -28,7 +28,7 @@ const showAll = atom({ plugin: 'orch', key: 'showAll' } as const, false)
 const expanded = atom({ plugin: 'orch', key: 'expanded' } as const, {} as Record<string, boolean>)
 const dismissed = atom({ plugin: 'orch', key: 'dismissed' } as const, false)
 // Animation frame: ticks only while the pane is drawn and a shown task has a role running. It drives the
-// spinner (frame % 10) and the running agents' bar shimmer.
+// spinner (frame % 10).
 const frame = atom({ plugin: 'orch', key: 'frame' } as const, 0)
 
 // Haiku's plain-language summaries by cache key (also kept in $.store), and the Ask box's question.
@@ -1062,17 +1062,6 @@ function bars(t: StatusTask): Bar[] {
   return out
 }
 
-// Adjacent cells of one colour drawn as one run.
-function colourRuns(colours: string[]) {
-  const runs: { color: string; n: number }[] = []
-  for (const c of colours) {
-    const last = runs[runs.length - 1]
-    if (last && last.color === c) last.n += 1
-    else runs.push({ color: c, n: 1 })
-  }
-  return runs
-}
-
 // Minutes as elapsed() writes them ("12m", "2h 5m", "3d").
 const minutesText = (min: number, now: number) => elapsed(new Date(now - min * 60000).toISOString(), now)
 
@@ -1189,8 +1178,9 @@ export const registerPane: Register = on => {
     const toggle = (key: string, fallback = false) => () =>
       update($, expanded, m => ({ ...m, [key]: !((m ?? {})[key] ?? fallback) }))
 
-    const panel = (children: RenderChildren, color?: 'warning') => (
-      <Box flexDirection="column" borderStyle="round" borderColor={color} borderDimColor={color ? undefined : true} paddingX={1} marginTop={1}>
+    // The bordered card every section of the pane is drawn in.
+    const cardFrame = (children: RenderChildren, marginTop = 1) => (
+      <Box flexDirection="column" borderStyle="round" borderDimColor paddingX={1} marginTop={marginTop}>
         {children}
       </Box>
     )
@@ -1198,7 +1188,17 @@ export const registerPane: Register = on => {
     const head = (left: RenderChildren, right: RenderChildren) => (
       <Box flexDirection="row" justifyContent="space-between">{left}{right}</Box>
     )
-    const subhead = (title: string) => <Text bold>{title}</Text>
+    // A titled divider inside a card (exactly `room` columns), and a section heading outside the cards.
+    const divider = (title: string, right?: string, color?: 'warning') => (
+      <Text color={color} dimColor={color ? undefined : true}>{dividerLine(title, right, room)}</Text>
+    )
+    const heading = (title: string) => <Text bold color="subtle">{headingLine(title, width - 2)}</Text>
+    // Card content sits 2 in from the dividers.
+    const indented = (rows: RenderChildren) => <Box flexDirection="column" paddingLeft={2}>{rows}</Box>
+    const inner = room - 2
+    // A section of a card: a blank row, its divider, a blank row and its rows. Nothing to show: no section.
+    const dividerSection = (title: string, right: string | undefined, rows: RenderChildren[]): RenderChildren[] =>
+      rows.length === 0 ? [] : [blank, divider(title, right), blank, indented(rows)]
 
     const mdRow = (l: MdLine) => (
       <Text>
@@ -1272,7 +1272,7 @@ export const registerPane: Register = on => {
     const milestoneRow = (t: StatusTask, m: StatusMilestone) => {
       const key = `ms:${t.id}:${m.n}`
       const size = m.size && m.size !== '-' ? m.size : ''
-      const label = clip(`M${m.n} ${stripMarks(m.goal ?? '')}`, room - 4 - size.length)
+      const label = clip(`M${m.n} ${stripMarks(m.goal ?? '')}`, inner - 4 - size.length)
       const input = m.summary ? plainInput('milestone', m.goal, m.summary) : null
       return (
         <Box flexDirection="column">
@@ -1280,7 +1280,7 @@ export const registerPane: Register = on => {
             {markerText(m.state, false)} <Text dimColor={m.state === 'pending'} bold={m.state === 'current'}>{label}</Text>{' '}
             <Text color="subtle">{size}</Text>
           </Button>
-          {isExpanded(key) && input && summaryBlock(key, input, m.summary, room)}
+          {isExpanded(key) && input && summaryBlock(key, input, m.summary, inner)}
         </Box>
       )
     }
@@ -1293,9 +1293,9 @@ export const registerPane: Register = on => {
         <Box flexDirection="column">
           <Button key={key} plain onPress={expandExplained(key, input)}>
             {markerText(state, isRunning(t))}{' '}
-            <Text dimColor={state === 'pending'} bold={state === 'current'}>{clip(`${s.id} ${stripMarks(s.title ?? '')}`, room - 2)}</Text>
+            <Text dimColor={state === 'pending'} bold={state === 'current'}>{clip(`${s.id} ${stripMarks(s.title ?? '')}`, inner - 2)}</Text>
           </Button>
-          {isExpanded(key) && input && summaryBlock(key, input, s.summary, room)}
+          {isExpanded(key) && input && summaryBlock(key, input, s.summary, inner)}
         </Box>
       )
     }
@@ -1336,17 +1336,14 @@ export const registerPane: Register = on => {
       })
     }
 
-    // One block per running role: the name and tier, the agent's own bar when it reports one, and its facts.
-    const agentBlocks = (t: StatusTask, barW: number) =>
+    // One block per running role: the name and tier, and its facts.
+    const agentBlocks = (t: StatusTask) =>
       t.running.roles.map((r, i) => {
         const mine = spawnOf(t, r.role)
         const since = mine && !mine.returned ? elapsed(mine.ts, now) : null
         // The spawn's own step list is current; a status file's `step` may be an older one.
         const last = r.step && !mine?.steps?.length ? `last: ${r.step}` : null
         const tail = [mine?.steps?.length ? `steps ${mine.steps.join(',')}` : null, since ? `running ${since}` : null, last].filter(Boolean)
-        const pct = agentPct(r)
-        const pctFilled = pct === null ? 0 : pct === 0 ? barW : barCells(pct, barW)
-        const pctPalette = pct === 0 ? GREY : agentPalette(r.role)
         return (
           <Box flexDirection="column" marginTop={i === 0 ? 0 : 1}>
             {head(
@@ -1356,25 +1353,15 @@ export const registerPane: Register = on => {
               </Text>,
               mine?.tier ? <Text color="permission">{mine.tier}</Text> : null,
             )}
-            {pct !== null && (
-              <Text>
-                {'  '}
-                {pctFilled > 0
-                  ? colourRuns(shimmer(pctFilled, tick, pctPalette)).map(c => <Text color={c.color}>{'█'.repeat(c.n)}</Text>)
-                  : null}
-                <Text dimColor>{'░'.repeat(barW - pctFilled)}</Text>
-                <Text dimColor>{`  ${agentPctTail(pct)}`}</Text>
-              </Text>
-            )}
-            {tail.length > 0 && <Text dimColor>{`  ${tail.join(' · ')}`}</Text>}
+            {tail.length > 0 && <Text dimColor>{clip(`  ${tail.join(' · ')}`, inner)}</Text>}
           </Box>
         )
       })
 
-    // The Agents block: three agents, then a fold row; or the last spawn when no role runs.
-    const agentsRows = (t: StatusTask, barW: number) => {
+    // The Task agents section: three agents, then a fold row; or the last spawn when no role runs.
+    const agentsSection = (t: StatusTask) => {
       const spawn = t.running.last_spawn
-      const blocks = agentBlocks(t, barW)
+      const blocks = agentBlocks(t)
       const foldKey = `agents:${t.id}`
       const isOpenAgents = isExpanded(foldKey)
       const act = lastActivity(t)
@@ -1382,10 +1369,7 @@ export const registerPane: Register = on => {
       const actText = act ? [act.who, act.text].filter(Boolean).join(' ') + (when ? ` · ${when}` : '') : null
       const idle = now !== null && isStale(t, now) ? idleMinutes(t, now) : null
       const running = blocks.length + (blocks.length === 0 && spawn && !spawn.returned ? 1 : 0)
-      const rows: RenderChildren[] = [
-        head(<Text bold>Agents</Text>, running > 0 ? <Text dimColor>{`${running} running`}</Text> : null),
-        ...(isOpenAgents ? blocks : blocks.slice(0, AGENTS_SHOWN)),
-      ]
+      const rows: RenderChildren[] = [...(isOpenAgents ? blocks : blocks.slice(0, AGENTS_SHOWN))]
       if (blocks.length > AGENTS_SHOWN) {
         rows.push(
           <Box marginTop={1}>
@@ -1401,15 +1385,14 @@ export const registerPane: Register = on => {
         rows.push(
           <Text>
             {spawn.returned ? null : <Text color="claude">{`${spin} `}</Text>}
-            <Text dimColor>{parts.filter(Boolean).join('  ')}</Text>
+            <Text dimColor>{clip(parts.filter(Boolean).join('  '), inner - 2)}</Text>
           </Text>,
         )
       }
       if (idle !== null && now !== null) rows.push(<Text color="warning">{`idle ${minutesText(idle, now)} · nothing running`}</Text>)
-      if (blocks.length === 0 && !spawn && idle === null) rows.push(<Text dimColor>nothing running</Text>)
-      if (actText) rows.push(<Box marginTop={1}><Text dimColor>{clip(actText, room)}</Text></Box>)
+      if (actText) rows.push(<Box marginTop={rows.length > 0 ? 1 : 0}><Text dimColor>{clip(actText, inner)}</Text></Box>)
       if (t.error) rows.push(<Text color="error">{t.error}</Text>)
-      return rows
+      return dividerSection('Task agents', running > 0 ? `${running} running` : undefined, rows)
     }
 
     // Folded: one clipped line. Open: the plain summary or the summary's markdown-lite lines under it.
@@ -1430,7 +1413,8 @@ export const registerPane: Register = on => {
 
     const taskOpen = (t: StatusTask) => isExpanded(`task:${t.id}`, isMine(t))
 
-    // The status card: name and state, goal, facts, the Overall and Steps bars, and the Agents.
+    // The card of an open task: name and state, goal, facts, the Overall and Steps bars, then its sections under
+    // titled dividers (Needs you, Task agents, Milestones, Steps).
     const card = (t: StatusTask, key: string) => {
       const color = stateColor(t.state)
       const name = all ? t.id : (t.slug ?? t.id)
@@ -1439,8 +1423,12 @@ export const registerPane: Register = on => {
       const state = t.state_words ?? t.state
       const facts = [placeText(t), t.mode, t.shape, t.milestone].filter(Boolean).join(' · ')
       const progress = bars(t)
-      const layout = barLayout(room, progress)
-      return panel([
+      const layout = barLayout(inner, progress)
+      const intro = [
+        ...goalRows(t),
+        facts ? <Box paddingLeft={2}><Text color="subtle">{clip(facts, inner)}</Text></Box> : null,
+      ].filter(Boolean)
+      return cardFrame([
         head(
           <Button key={key} plain onPress={toggle(key, isMine(t))}>
             <Text color={color}>▾</Text>{' '}
@@ -1451,21 +1439,42 @@ export const registerPane: Register = on => {
             <Text color={color}>{state}</Text>
           </Text>,
         ),
-        blank,
-        ...goalRows(t),
-        facts ? <Text color="subtle">{clip(facts, room)}</Text> : null,
-        progress.length > 0 ? blank : null,
-        ...progress.map(b => barRow(b, layout)),
-        blank,
-        ...agentsRows(t, layout.barW),
+        ...(intro.length > 0 ? [blank, ...intro] : []),
+        ...(progress.length > 0 ? [blank, indented(progress.map(b => barRow(b, layout)))] : []),
+        ...needsYou(t),
+        ...agentsSection(t),
+        ...workSections(t),
       ])
     }
 
-    // The Needs you panel of a task: one open question at a time, its group's queue, and Send. Only a confirmed
-    // answer (Next, or Accept) is sent; the typed or picked one before that is a draft.
-    const needsYou = (t: StatusTask) => {
+    // A folded task: one bordered row. The whole row opens it; state, questions and percent sit at the right.
+    const foldedCard = (t: StatusTask, key: string) => {
+      const color = stateColor(t.state)
+      const name = all ? t.id : (t.slug ?? t.id)
+      const questions = t.questions_open ?? 0
+      const asked = questions > 0 ? `  ? ${plural(questions, 'question')}` : ''
+      const percent = percentText(t) ? `  ${percentText(t)}` : ''
+      const state = clip(t.state_words ?? t.state, Math.max(6, room - 12 - asked.length - percent.length))
+      const rightW = state.length + asked.length + percent.length
+      const shown = clip(name, Math.max(8, room - 4 - rightW))
+      const gap = ' '.repeat(Math.max(2, room - 2 - shown.length - rightW))
+      return cardFrame(
+        <Button key={key} plain onPress={toggle(key, isMine(t))}>
+          <Text color={color}>▸</Text>{' '}
+          <Text bold>{shown}</Text>
+          {gap}
+          <Text color={color}>{state}</Text>
+          {asked ? <Text color="warning">{asked}</Text> : null}
+          <Text dimColor>{percent}</Text>
+        </Button>,
+      )
+    }
+
+    // The Needs you section of a task's card: one open question at a time, its group's queue, and Send. Only a
+    // confirmed answer (Next, or Accept) is sent; the typed or picked one before that is a draft.
+    const needsYou = (t: StatusTask): RenderChildren[] => {
       const qq = t.questions
-      if (!qq || qq.counts.open === 0) return null
+      if (!qq || qq.counts.open === 0) return []
       const v = viewOf(t, qs, ds)
       const foldKey = `needs:${t.id}`
       const folded = isExpanded(foldKey)
@@ -1475,16 +1484,16 @@ export const registerPane: Register = on => {
       const grouped = qq.groups.some(g => g.group !== null && g.counts.open > 0)
       const sending = qs.sending[t.id] === true
       const err = qs.error[t.id]
-      const title = head(
+      const title = (
         <Button key={`needs-fold:${t.id}`} plain onPress={toggle(foldKey)}>
-          <Text color="subtle">{folded ? '▸ ' : '▾ '}</Text>
-          <Text bold color="warning">? Needs you</Text>
-        </Button>,
-        <Text dimColor>{`${pending} pending`}</Text>,
+          {divider(folded ? '▸ Needs you' : 'Needs you', `${pending} pending`, 'warning')}
+        </Button>
       )
-      if (folded) return panel([title], 'warning')
+      if (folded) return [blank, title]
 
-      const label = (q: StatusQuestion) => clip(`Question ${q.n}: ${q.topic ?? q.text}`, room - 4)
+      // A row's text: its mark, and under a group two more columns of indent, then `Question n: topic`.
+      const labelRoom = inner - 2 - (grouped ? 2 : 0)
+      const label = (q: StatusQuestion, suffix = 0) => clip(`Question ${q.n}: ${q.topic ?? q.text}`, labelRoom - suffix)
       const optionRows = (q: StatusQuestion) => {
         const multi = isMulti(q)
         const mark = (chosen: boolean) => (multi ? (chosen ? '☑ ' : '☐ ') : (chosen ? '● ' : '○ '))
@@ -1555,12 +1564,14 @@ export const registerPane: Register = on => {
         const d = v.mine[q.id]
         const isCurrent = v.current?.id === q.id
         const mark = d?.confirmed ? '✓ ' : isCurrent ? '▾ ' : '▸ '
+        const skippedNote = d?.skipped && !d.confirmed ? '  skipped' : ''
+        const answerNote = d?.confirmed ? clip(`  → ${d.answer ?? ''}`, 24) : ''
         return (
           <Button key={`row:${t.id}:${q.id}`} plain onPress={() => openQuestion($, t, q)}>
             <Text color={d?.confirmed ? 'success' : 'subtle'}>{mark}</Text>
-            <Text bold={isCurrent ? true : undefined}>{label(q)}</Text>
-            {d?.skipped && !d.confirmed ? <Text dimColor>  skipped</Text> : null}
-            {d?.confirmed ? <Text dimColor>{clip(`  → ${d.answer ?? ''}`, 24)}</Text> : null}
+            <Text bold={isCurrent ? true : undefined}>{label(q, skippedNote.length + answerNote.length)}</Text>
+            {skippedNote ? <Text dimColor>{skippedNote}</Text> : null}
+            {answerNote ? <Text dimColor>{answerNote}</Text> : null}
           </Button>
         )
       }
@@ -1609,8 +1620,7 @@ export const registerPane: Register = on => {
       const canAccept = v.list.filter(q => acceptable(q, v.mine)).length
       const acceptText = grouped ? `Accept recommended in ${v.label ?? ''} (${canAccept})` : `Accept all recommended (${canAccept})`
       const sendText = stay > 0 ? `Send ${confirmedAll} now · ${stay} stay open` : `Send ${plural(confirmedAll, 'answer')}`
-      return panel([
-        title,
+      return [blank, title, indented([
         ...(grouped
           ? [blank, <Text>{'█'.repeat(barCells((sent / Math.max(1, sent + pending)) * 100, 16))}<Text dimColor>{'░'.repeat(16 - barCells((sent / Math.max(1, sent + pending)) * 100, 16))}{`  ${sent} of ${sent + pending} sent`}</Text></Text>, ...groupRows()]
           : queueRows()),
@@ -1626,51 +1636,25 @@ export const registerPane: Register = on => {
           : null,
         sending ? <Text color="claude">{`${spin} sending…`}</Text> : null,
         err ? <Text color="warning">{clip(err, room * 2)}</Text> : null,
-      ], 'warning')
+      ])]
     }
 
     // Milestones and the current milestone's steps, folded around the current item.
-    const workPanel = (t: StatusTask) => {
+    const workSections = (t: StatusTask): RenderChildren[] => {
       const milestones = t.milestones?.items ?? []
       const steps = t.steps.items
-      const count = (items: { done: boolean }[]) => countTail(items.filter(i => i.done).length, items.length)
-      const blocks: RenderChildren[][] = []
-      if (milestones.length > 0) {
-        blocks.push([
-          head(<Text bold>Milestones</Text>, <Text dimColor>{count(milestones.map(m => ({ done: m.state === 'done' })))}</Text>),
-          ...foldedList(t, 'ms', milestones, m => m.state, m => `M${m.n}`, m => milestoneRow(t, m)),
-        ])
-      }
-      if (steps.length > 0) {
-        blocks.push([
-          head(<Text bold>{t.program && t.milestone_no !== null ? `Steps (M${t.milestone_no})` : 'Steps'}</Text>, <Text dimColor>{count(steps)}</Text>),
-          ...foldedList(t, 'steps', steps, stepState, s => s.id, s => stepRow(t, s)),
-        ])
-      }
-      return blocks.length === 0 ? null : panel(blocks.flatMap((b, i) => (i === 0 ? b : [blank, ...b])))
+      const count = (items: { done: boolean }[]) => `${items.filter(i => i.done).length}/${items.length}`
+      const stepsTitle = t.program && t.milestone_no !== null ? `Steps (M${t.milestone_no})` : 'Steps'
+      return [
+        ...dividerSection('Milestones', count(milestones.map(m => ({ done: m.state === 'done' }))),
+          foldedList(t, 'ms', milestones, m => m.state, m => `M${m.n}`, m => milestoneRow(t, m))),
+        ...dividerSection(stepsTitle, count(steps), foldedList(t, 'steps', steps, stepState, s => s.id, s => stepRow(t, s))),
+      ]
     }
 
-    const taskBlock = (t: StatusTask, index: number) => {
+    const taskBlock = (t: StatusTask) => {
       const key = `task:${t.id}`
-      if (taskOpen(t)) return <Box flexDirection="column">{card(t, key)}{needsYou(t)}{workPanel(t)}</Box>
-      // Folded tasks stack tight.
-      const prev = tasks[index - 1]
-      const gap = index === 0 || (prev && taskOpen(prev)) ? 1 : 0
-      const color = stateColor(t.state)
-      const name = all ? t.id : (t.slug ?? t.id)
-      const questions = t.questions_open ?? 0
-      return (
-        <Box flexDirection="column" marginTop={gap}>
-          <Button key={key} plain onPress={toggle(key, isMine(t))}>
-            <Text color={color}>▸</Text>{' '}
-            <Text bold>{clip(name, Math.max(8, width - 30))}</Text>
-            {'  '}
-            <Text color={color}>{t.state_words ?? t.state}</Text>
-            {questions > 0 ? <Text color="warning">{`  ? ${plural(questions, 'question')}`}</Text> : null}
-            <Text dimColor>{percentText(t) ? `  ${percentText(t)}` : ''}</Text>
-          </Button>
-        </Box>
-      )
+      return taskOpen(t) ? card(t, key) : foldedCard(t, key)
     }
 
     const empty = snap.data && tasks.length === 0
@@ -1748,22 +1732,27 @@ export const registerPane: Register = on => {
     // The code index of this folder, folded to one line (state, size, when it was revised); open, its details.
     const indexRows = () => {
       const ix = snap.index
-      if (!ix) return snap.indexNote ? [<Text dimColor>{clip(snap.indexNote, room)}</Text>] : []
+      if (!ix) return snap.indexNote ? [<Text dimColor>{clip(snap.indexNote, inner)}</Text>] : []
       const look = indexLook(ix)
       const isOpenIndex = isExpanded('index')
       const headline = indexHeadline(ix, now)
+      const tail = headline ? clip(` · ${headline}`, Math.max(8, inner - 2 - look.words.length)) : ''
+      // The warning sits beside the headline where both fit on the row, else on its own row under it.
+      const stale = indexNeedsAnswerWarning(ix) ? '⚠ stale answers' : ''
+      const beside = stale !== '' && 2 + look.words.length + tail.length + 2 + stale.length <= inner
       const rows = indexDetails(ix, now)
       const labelW = Math.max(0, ...rows.map(r => r.label.length)) + 2
       return [
         <Button key="index" plain onPress={toggle('index')}>
           <Text color="subtle">{isOpenIndex ? '▾ ' : '▸ '}</Text>
           <Text color={look.color} bold>{look.words}</Text>
-          {headline ? <Text dimColor>{clip(` · ${headline}`, Math.max(8, room - 2 - look.words.length))}</Text> : null}
-          {indexNeedsAnswerWarning(ix) ? <Text color="warning">{'  ⚠ stale answers'}</Text> : null}
+          {tail ? <Text dimColor>{tail}</Text> : null}
+          {beside ? <Text color="warning">{`  ${stale}`}</Text> : null}
         </Button>,
+        stale !== '' && !beside ? <Box paddingLeft={2}><Text color="warning">{stale}</Text></Box> : null,
         isOpenIndex ? (
           <Box flexDirection="column" paddingLeft={2}>
-            {rows.flatMap(r => mdLite(r.text, Math.max(12, room - 2 - labelW)).map((l, i) => (
+            {rows.flatMap(r => mdLite(r.text, Math.max(12, inner - 2 - labelW)).map((l, i) => (
               <Text>
                 <Text dimColor>{(i === 0 ? r.label : '').padEnd(labelW)}</Text>
                 <Text color={r.warn ? 'warning' : undefined}>
@@ -1777,7 +1766,7 @@ export const registerPane: Register = on => {
     }
 
     const check = (key: string, on_: boolean, label: string, note: string | null, press: () => void) => (
-      <Box flexDirection="column" marginBottom={1}>
+      <Box flexDirection="column">
         <Button key={key} plain onPress={press}>
           <Text color={on_ ? 'success' : undefined}>{on_ ? '[x] ' : '[ ] '}</Text>{label}
         </Button>
@@ -1785,19 +1774,17 @@ export const registerPane: Register = on => {
       </Box>
     )
 
-    // A row that runs something once: the same Button and layout as check(), no box.
+    // A row that runs something once: a Button flush with the checkboxes, its note beneath.
     const action = (key: string, label: string, note: string | null, press: () => void) => (
-      <Box flexDirection="column" marginBottom={1}>
-        <Box paddingLeft={4}>
-          <Button key={key} plain onPress={press}>{label}</Button>
-        </Box>
-        {note ? <Box paddingLeft={4}><Text dimColor>{note}</Text></Box> : null}
+      <Box flexDirection="column">
+        <Button key={key} plain onPress={press}>{label}</Button>
+        {note ? <Box paddingLeft={2}><Text dimColor>{note}</Text></Box> : null}
       </Box>
     )
 
     // A row that cycles through values (orch-ui's settings): the same Button and layout as check(), drawing `<label>: <value>`.
     const choice = (key: string, label: string, value: string, note: string | null, press: () => void) => (
-      <Box flexDirection="column" marginBottom={1}>
+      <Box flexDirection="column">
         <Box paddingLeft={4}>
           <Button key={key} plain onPress={press}>
             {label}: {value}
@@ -1840,54 +1827,63 @@ export const registerPane: Register = on => {
         for (const f of doctorUnfixed(report)) rows.push(<Text color={f.result === 'failed' ? 'error' : 'warning'}>{`fix ${f.id} ${f.result}: ${f.detail}`}</Text>)
         const fixable = doctorAutoCount(report)
         if (fixable > 0 && !running) {
-          rows.push(<Box marginTop={1} />)
           rows.push(action('act-doctor-fix', `Fix ${fixable} automatically`, 'creates missing folders, installs orch-index, repoints the plugin link, removes a dead indexing marker; nothing else', () => runDoctor($, true)))
         }
       }
       return rows
     }
 
+    // The More tab: one titled divider per section, each section's rows indented. `spaced` puts a blank row between rows.
     const moreTab = () => {
       const index = indexRows()
-      return [
-        ...(index.length > 0 ? [subhead('Index'), ...index, blank] : []),
-        subhead('Advanced options'),
-        blank,
-        check('opt-ai', aiOn, 'AI summaries: goal, milestones, steps', 'off shows the original text', () => toggleAi($)),
-        check('opt-auto', autoOn, 'Auto-answer with recommended', 'reversible questions only; History shows ◆ Auto', () => toggleAuto($)),
-        check('opt-notify', notifyOn, 'Notify me when a question arrives', null, () => toggleNotify($)),
-        check('opt-compact-send', compactSendOn, 'Compact, then send', 'sending answers compacts the conversation first; skipped while an agent runs', () => toggleCompactSend($)),
-        check('opt-mythos', mythosOn, 'Offer Mythos security reviews', 'off: the orchestrator never offers one (you can still ask for it); on: it asks before a Mythos review of high-risk code and of a finished product', () => toggleMythos($)),
-        check('opt-agent-docs', agentDocsOn, 'Keep agent docs out of repos', agentDocsLast !== '' ? agentDocsLast : 'on: agent docs live in a private store linked into each repo; git hooks refuse them at commit and push inside Claude Code (plain git outside it only chains to your own hooks), the orchestrator\'s CLAUDE.md block says so, and a guard blocks hook bypasses. off undoes exactly what on installed', () => toggleAgentDocs($)),
-        action('act-memory-move', 'Move memory to orch lessons', 'asks the session to go through this project\'s Claude memory with you: it moves what orch should keep into lessons and changes nothing without your yes', () => moveMemory($)),
-        check('opt-memory-off', memoryState.off, 'Auto-memory off for this project', memoryState.note ?? 'Claude stops writing and loading memory for this project; the setting applies to sessions that start after it', () => toggleMemory($)),
+      const sections: { title: string; rows: RenderChildren[]; spaced?: boolean }[] = [
+        ...(index.length > 0 ? [{ title: 'Index', rows: index }] : []),
+        {
+          title: 'Advanced options',
+          spaced: true,
+          rows: [
+            check('opt-ai', aiOn, 'AI summaries: goal, milestones, steps', 'off shows the original text', () => toggleAi($)),
+            check('opt-auto', autoOn, 'Auto-answer with recommended', 'reversible questions only; History shows ◆ Auto', () => toggleAuto($)),
+            check('opt-notify', notifyOn, 'Notify me when a question arrives', null, () => toggleNotify($)),
+            check('opt-compact-send', compactSendOn, 'Compact, then send', 'sending answers compacts the conversation first; skipped while an agent runs', () => toggleCompactSend($)),
+            check('opt-mythos', mythosOn, 'Offer Mythos security reviews', 'off: the orchestrator never offers one (you can still ask for it); on: it asks before a Mythos review of high-risk code and of a finished product', () => toggleMythos($)),
+            check('opt-agent-docs', agentDocsOn, 'Keep agent docs out of repos', agentDocsLast !== '' ? agentDocsLast : 'on: agent docs live in a private store linked into each repo; git hooks refuse them at commit and push inside Claude Code (plain git outside it only chains to your own hooks), the orchestrator\'s CLAUDE.md block says so, and a guard blocks hook bypasses. off undoes exactly what on installed', () => toggleAgentDocs($)),
+            check('opt-memory-off', memoryState.off, 'Auto-memory off for this project', memoryState.note ?? 'Claude stops writing and loading memory for this project; the setting applies to sessions that start after it', () => toggleMemory($)),
+            action('act-memory-move', 'Move memory to orch lessons', 'asks the session to go through this project\'s Claude memory with you: it moves what orch should keep into lessons and changes nothing without your yes', () => moveMemory($)),
+          ],
+        },
         ...(uiFormat
-          ? [
-              subhead('orch-ui'),
-              blank,
+          ? [{
+            title: 'orch-ui',
+            spaced: true,
+            rows: [
               check('opt-format', uiFormat.on, 'Format replies', uiFormat.note, () => pressFormat($)),
               ...(uiPills ? [check('opt-format-pills', uiPills.on, 'Inline pills', uiPills.note, () => pressPills($))] : []),
               ...uiRows.map(row => choice(row.key, row.label, row.value, row.note, () => pressSetting($, row.id))),
-            ]
+            ],
+          }]
           : []),
-        blank,
-        subhead('Doctor'),
-        ...doctorRows(),
-        blank,
+        { title: 'Doctor', spaced: true, rows: doctorRows() },
         ...(snap.about
-          ? [
-              subhead('About'),
-              ...snap.about.map(p => (
-                <Text key={p.name}>
-                  <Text dimColor>{p.name.padEnd(11)}</Text>
-                  {p.installed
-                    ? <Text>{`v${p.version}`}{p.commit ? <Text dimColor>{`  ${p.commit}`}</Text> : null}</Text>
-                    : <Text color="warning">not installed</Text>}
-                </Text>
-              )),
-            ]
+          ? [{
+            title: 'About',
+            rows: snap.about.map(p => (
+              <Text key={p.name}>
+                <Text dimColor>{p.name.padEnd(11)}</Text>
+                {p.installed
+                  ? <Text>{`v${p.version}`}{p.commit ? <Text dimColor>{`  ${p.commit}`}</Text> : null}</Text>
+                  : <Text color="warning">not installed</Text>}
+              </Text>
+            )),
+          }]
           : []),
       ]
+      return sections.flatMap((s, i) => [
+        ...(i > 0 ? [blank] : []),
+        divider(s.title),
+        blank,
+        <Box flexDirection="column" paddingLeft={2} rowGap={s.spaced ? 1 : 0}>{s.rows}</Box>,
+      ])
     }
 
     const TABS: { id: Tab; label: string }[] = [
@@ -1916,6 +1912,18 @@ export const registerPane: Register = on => {
     )
     const tabBody = openTab === null ? [] : [blank, ...{ history: historyTab, ask: askTab, more: moreTab }[openTab]()]
 
+    // A section: its heading over its cards, two blank rows below what precedes it. An empty one is not drawn.
+    const section = (title: string, list: StatusTask[]) =>
+      list.length === 0 ? null : (
+        <Box flexDirection="column" marginTop={2}>
+          {heading(title)}
+          {list.map(taskBlock)}
+        </Box>
+      )
+    const restTitle = all
+      ? (sessionTasks.length > 0 ? 'other tasks' : 'all tasks')
+      : (sessionTasks.length > 0 ? 'also in this repo' : 'this repo')
+
     return (
       <Box flexDirection="column">
         <Button key="scope" plain onPress={() => update($, showAll, v => !v)}>
@@ -1925,11 +1933,9 @@ export const registerPane: Register = on => {
         {snap.error && <Text color="error">{snap.error}</Text>}
         {!snap.data && !snap.error && <Text dimColor>Loading…</Text>}
         {empty && <Text dimColor>{empty}</Text>}
-        {sessionTasks.length > 0 && subhead('this session')}
-        {sessionTasks.map(taskBlock)}
-        {sessionTasks.length > 0 && repoTasks.length > 0 && subhead(all ? 'other tasks' : 'this repo')}
-        {repoTasks.map((t, i) => taskBlock(t, sessionTasks.length + i))}
-        {panel([tabBar, ...tabBody])}
+        {section('this session', sessionTasks)}
+        {section(restTitle, repoTasks)}
+        {cardFrame([tabBar, ...tabBody], 2)}
       </Box>
     )
   })
