@@ -1,15 +1,17 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { About, AboutPart, AskState, DoctorState, Draft, Drafts, IndexStatus, PlainEntry, QState, Snapshot, StatusJson, StatusMilestone, StatusQuestion, StatusStep, StatusTask, Tab } from '../../types'
+import type { About, AboutPart, AskState, ChangeDraft, DoctorState, Draft, Drafts, IndexStatus, PlainEntry, QState, Snapshot, StatusJson, StatusMilestone, StatusQuestion, StatusStep, StatusTask, Tab } from '../../types'
 import {
   ago, askContext, barCells, barLayout, clip, dividerLine, elapsed, fold, headingLine, goalLine, hhmm, idleMinutes, indexCandidates, indexDetails, indexHeadline, indexTarget,
   doctorAutoCount, doctorCouldNot, doctorProblems, doctorUnfixed, parseDoctor,
   indexLook, indexNeedsAnswerWarning, isRunning, isStale, lastActivity, mdLite, overallTail, parseIndex, placeText, plainInput,
   isMine, scopeLabel, splitScope, spawnOf, stateColor, stepsTail, stripMarks, textKey,
   HISTORY_PAGE, MEMORY_PROMPT, NO_DRAFT, WAKE_TEXT, memoryStateOf, acceptable, activeGroupOf, answerOf, answersArgv, autoPairs, confirmedOf, groupKey, hasOptions,
-  historyRows, isChosen, isCritical, isMulti, togglePick, mergeOrder, metaText, needsHoldRow, nextInQueue, openListOf, optionNote, pageCount, pickCurrent, pickedLabel,
+  historyRows, isChosen, isCritical, isMulti, togglePick, metaText, needsHoldRow, nextInQueue, openListOf, optionNote, pageCount, pickCurrent, pickedLabel,
   recommendedOf, skipFor, staleQuestion, UNGROUPED, HOLD_LABEL, HOLD_NOTE,
+  CHANGE_WAKE_TEXT, MULTI_SEP, answerText, asksBecause, changeAnswerOf, changeArgv, changeEffects, differs, isSent, kindOf, listWindow, navList, sendPairs,
+  paneVisibility, sentEntry, staleChange, visibilityOf,
   COMPACT_SEND_NOTE, COMPACT_TOOL, COMPACT_TOOL_FULL, COMPACT_WAKE_TEXT, busyReason,
 } from './lib'
 import type { ItemState, MdLine, MemoryState } from './lib'
@@ -70,12 +72,14 @@ let doctorRunning = false
 const EMPTY_DRAFTS: { loaded: boolean; byTask: Drafts } = { loaded: false, byTask: {} }
 const drafts = atom({ plugin: 'orch', key: 'drafts' } as const, EMPTY_DRAFTS, { shape: 'drafts-1' })
 const DRAFTS_KEY = 'drafts'
-const EMPTY_Q: QState = { current: {}, group: {}, order: {}, fetched: {}, full: {}, sending: {}, error: {} }
+const EMPTY_Q: QState = { current: {}, group: {}, fetched: {}, full: {}, viewing: {}, pinned: {}, changes: {}, sending: {}, error: {} }
 const qstate = atom({ plugin: 'orch', key: 'qstate' } as const, EMPTY_Q)
 const hist = atom({ plugin: 'orch', key: 'hist' } as const, { query: '', page: 0 })
 
 const AGENTS_SHOWN = 3
-const ROWS_SHOWN = 8
+const ROWS_SHOWN = 6   // list rows of Needs you, around the one in view
+const PREVIEW_SHOWN = 4
+const EARLIER_SHOWN = 3
 const FULL_KEPT = 400
 const SPIN_MS = 120
 const FRAME_WRAP = 3600
@@ -277,14 +281,28 @@ async function readQ($: EngineInterface) {
 function patchQ($: EngineInterface, f: (q: QState) => QState) {
   return update($, qstate, s => f(asQ(s)))
 }
-function setQ($: EngineInterface, taskId: string, patch: { current?: string | null; group?: string | null; error?: string | null; sending?: boolean }) {
-  return patchQ($, q => ({
-    ...q,
-    current: 'current' in patch ? { ...q.current, [taskId]: patch.current ?? null } : q.current,
-    group: 'group' in patch ? { ...q.group, [taskId]: patch.group ?? null } : q.group,
-    error: 'error' in patch ? { ...q.error, [taskId]: patch.error ?? null } : q.error,
-    sending: 'sending' in patch ? { ...q.sending, [taskId]: patch.sending === true } : q.sending,
-  }))
+type QPatch = { current?: string | null; group?: string | null; viewing?: string | null; pinned?: string | null; error?: string | null; sending?: boolean }
+function setQ($: EngineInterface, taskId: string, patch: QPatch) {
+  return patchQ($, q => {
+    const set = <T,>(map: Record<string, T>, key: keyof QPatch, value: T) => (key in patch ? { ...map, [taskId]: value } : map)
+    return {
+      ...q,
+      current: set(q.current, 'current', patch.current ?? null),
+      group: set(q.group, 'group', patch.group ?? null),
+      viewing: set(q.viewing, 'viewing', patch.viewing ?? null),
+      pinned: set(q.pinned, 'pinned', patch.pinned ?? null),
+      error: set(q.error, 'error', patch.error ?? null),
+      sending: set(q.sending, 'sending', patch.sending === true),
+    }
+  })
+}
+
+// A change-view pick of one question; null forgets it.
+function setChange($: EngineInterface, key: string, change: ChangeDraft | null) {
+  return patchQ($, q => {
+    const { [key]: _old, ...rest } = q.changes
+    return { ...q, changes: change ? { ...rest, [key]: change } : rest }
+  })
 }
 
 async function loadDrafts($: EngineInterface) {
@@ -333,14 +351,13 @@ async function whereIsOrch($: EngineInterface): Promise<Where | null> {
   return { windows, home, orch: `${$.plugin.root.replace(/\\/g, '/')}/bin/orch`, cwd: await $.session.cwd() }
 }
 
-// `orch status --json --question-group <label>` (from the `skip`-th question on in full): the data, or null.
-async function runGroup($: EngineInterface, label: string, skip: number): Promise<StatusJson | null> {
+// `orch status --json` with question flags after it: the data, or null.
+async function runQuestions($: EngineInterface, flags: readonly string[]): Promise<StatusJson | null> {
   const where = await whereIsOrch($)
   if (!where) return null
   let ran
   try {
-    ran = await runStatus($, session => [...(where.windows ? ['python'] : []), where.orch, 'status', '--json', '--cwd', where.cwd, ...session, '--question-group', label,
-      ...(skip > 0 ? ['--question-skip', String(skip)] : [])])
+    ran = await runStatus($, session => [...(where.windows ? ['python'] : []), where.orch, 'status', '--json', '--cwd', where.cwd, ...session, ...flags])
   } catch {
     return null
   }
@@ -353,6 +370,11 @@ async function runGroup($: EngineInterface, label: string, skip: number): Promis
   }
 }
 
+// `--question-group <label>` (from the `skip`-th question on in full).
+function runGroup($: EngineInterface, label: string, skip: number) {
+  return runQuestions($, ['--question-group', label, ...(skip > 0 ? ['--question-skip', String(skip)] : [])])
+}
+
 // Another group's open questions, kept by task and group.
 async function loadGroup($: EngineInterface, label: string) {
   const data = await runGroup($, label, 0)
@@ -363,15 +385,33 @@ async function loadGroup($: EngineInterface, label: string) {
 
 const fullBusy = new Set<string>()
 
+function keepFull($: EngineInterface, got: Record<string, StatusQuestion>) {
+  return patchQ($, s => ({ ...s, full: { ...(Object.keys(s.full).length > FULL_KEPT ? {} : s.full), ...got } }))
+}
+
+// A sent question in view draws its options: the history rarely carries them, so they are asked for by id.
+async function ensureSent($: EngineInterface, taskId: string, q: StatusQuestion) {
+  const key = groupKey(taskId, q.id)
+  if (hasOptions(q) || fullBusy.has(key)) return
+  fullBusy.add(key)
+  try {
+    const data = await runQuestions($, ['--question-ids', q.id])
+    const got = data?.tasks.find(x => x.id === taskId)?.questions?.extra?.find(e => e.id === q.id)
+    if (got && hasOptions(got)) await keepFull($, { [key]: got })
+  } finally {
+    fullBusy.delete(key)
+  }
+}
+
 // A long list draws its tail without options. When the open question or the next one lacks them, asks orch for the
 // window that starts there and keeps the full entries (`--question-skip`).
 async function ensureFull($: EngineInterface, taskId: string) {
-  if (fullBusy.has(taskId)) return
   const t = (await read($, snapshot))?.data?.tasks.find(x => x.id === taskId)
   if (!t?.questions) return
-  const q = await readQ($)
-  const v = viewOf(t, q, await draftsOf($))
-  const skip = skipFor(v.list, v.order, v.mine, v.current?.id ?? null)
+  const v = viewOf(t, await readQ($), await draftsOf($))
+  if (v.current && isSent(v.current)) return ensureSent($, taskId, v.current)
+  if (fullBusy.has(taskId)) return
+  const skip = skipFor(v.list, v.openIds, v.mine, v.current?.id ?? null)
   if (skip === null || v.label === null) return
   fullBusy.add(taskId)
   try {
@@ -379,7 +419,7 @@ async function ensureFull($: EngineInterface, taskId: string) {
     if (!data) return
     const got: Record<string, StatusQuestion> = {}
     for (const x of data.tasks) for (const e of x.questions?.open ?? []) if (hasOptions(e)) got[groupKey(x.id, e.id)] = e
-    await patchQ($, s => ({ ...s, full: { ...(Object.keys(s.full).length > FULL_KEPT ? {} : s.full), ...got } }))
+    await keepFull($, got)
   } finally {
     fullBusy.delete(taskId)
   }
@@ -403,10 +443,26 @@ async function runAnswers($: EngineInterface, taskId: string, pairs: readonly [s
   return { ok: true }
 }
 
-// One wake per batch, after the answers are on disk. The text is fixed: no answer goes through it.
-async function wake($: EngineInterface): Promise<string | null> {
+// `orch answer --change` for one sent question.
+async function runChange($: EngineInterface, taskId: string, qid: string, text: string): Promise<Sent> {
+  const where = await whereIsOrch($)
+  if (!where) return { ok: false, error: 'orch answer could not run: HOME is not set', stale: null }
+  let ran
   try {
-    await $.prompt.submit({ text: WAKE_TEXT })
+    ran = await $.process.run(changeArgv(where.windows, where.orch, taskId, qid, text), { timeoutMs: RUN_TIMEOUT_MS })
+  } catch (err) {
+    return { ok: false, error: `orch answer could not run: ${errorText(err)}`, stale: null }
+  }
+  if (ran.exitCode !== 0) {
+    return { ok: false, error: `orch answer failed: ${firstLine(ran.stderr) || `exit ${ran.exitCode}`}`, stale: staleChange(ran.stderr) }
+  }
+  return { ok: true }
+}
+
+// One wake per batch, after the answers are on disk. The text is fixed: no answer goes through it.
+async function wake($: EngineInterface, text: string = WAKE_TEXT): Promise<string | null> {
+  try {
+    await $.prompt.submit({ text })
     return null
   } catch (err) {
     return errorText(err)
@@ -498,50 +554,79 @@ async function requestCompact($: EngineInterface, instructions: string | null): 
   }
 }
 
-// The task's questions as drawn: its open group's, the order they joined the queue, and the question that is open.
-function viewOf(t: StatusTask, q: QState, ds: Drafts) {
-  const qq = t.questions
-  const label = activeGroupOf(t, q.group[t.id] ?? null)
-  const list = openListOf(t, q.group[t.id] ?? null, q.fetched, q.full)
-  const byId = new Map(list.map(x => [x.id, x]))
-  const seen = (q.order[t.id] ?? []).filter(id => byId.has(id))
-  const order = mergeOrder(seen, list.map(x => x.id))
-  const mine = ds[t.id] ?? {}
-  const current = pickCurrent(order, mine, q.current[t.id] ?? null)
-  return { qq, label, list, byId, order, mine, current: current === null ? null : byId.get(current) ?? null }
+// The group of the question opened from History, while the history still lists it.
+function pinnedIn(t: StatusTask, q: QState) {
+  const entry = t.questions?.history.find(h => h.id === q.pinned[t.id]) ?? null
+  return entry ? { id: entry.id, group: entry.group ?? UNGROUPED } : null
 }
 
-// Keeps each task's open question and queue order across polls, and drops drafts of questions that are no longer open.
+// The task's questions as drawn: the group in view, its list (the shown open questions and some sent ones, by number)
+// and the question in view.
+function viewOf(t: StatusTask, q: QState, ds: Drafts) {
+  const qq = t.questions
+  const pinned = pinnedIn(t, q)
+  const picked = q.group[t.id] ?? null
+  const label = activeGroupOf(t, picked, pinned?.group ?? null)
+  const list = openListOf(t, picked, q.fetched, q.full, pinned?.group ?? null)
+  const byId = new Map(list.map(x => [x.id, x]))
+  const sent = (qq?.history ?? []).map(h => sentEntry(h, q.full[groupKey(t.id, h.id)]))
+  // Every open question a loaded list holds, whatever its group: what a Send and the follow-ups are checked against.
+  const loaded = Object.entries(q.fetched).flatMap(([key, entries]) => (key.startsWith(`${t.id}\n`) ? entries : []))
+  const known = [...new Map([...loaded, ...(qq?.open ?? []), ...list].map(x => [x.id, x])).values()]
+  const mine = ds[t.id] ?? {}
+  const viewing = q.viewing[t.id] ?? null
+  const wanted = q.current[t.id] ?? null
+  const rows = (inView: string | null) => navList(list, sent, label, mine, [pinned?.id ?? null, viewing], inView)
+  let nav = rows(wanted)
+  const id = pickCurrent(nav, mine, wanted, viewing)
+  if (id !== wanted) nav = rows(id)
+  const openOf = (listed: readonly StatusQuestion[]) => listed.filter(x => !isSent(x)).map(x => x.id)
+  // `askable`: the open rows with nothing in view, so no preselection brings a follow-up with it (a skip moves over these).
+  const askable = () => openOf(rows(null))
+  return { qq, label, list, byId, sent, known, mine, pinned, nav, openIds: openOf(nav), askable, current: nav.find(x => x.id === id) ?? null }
+}
+
+// Keeps each task's question in view across polls, and drops drafts of questions that are no longer open or needed.
 async function reconcile($: EngineInterface) {
   const data = (await read($, snapshot))?.data
   if (!data) return
   const ds = await draftsOf($)
   const q = await readQ($)
   const current = { ...q.current }
-  const order = { ...q.order }
+  const viewing = { ...q.viewing }
+  const pinned = { ...q.pinned }
   const pins: [string, string][] = []
-  const seen = q.current
+  const reopened: string[] = []
   let dropped: Drafts = ds
   for (const t of data.tasks) {
     if (!t.questions) continue
     const v = viewOf(t, q, ds)
-    // Only a loaded group says which of its questions are still open: until then the open question stays as it was.
+    // Only a loaded group says which of its questions are still open: until then the question in view stays as it was.
     const loaded = v.label === t.questions.open_group || q.fetched[groupKey(t.id, v.label ?? '')] !== undefined
     // The stored group always follows the group in view, so a group that emptied and later refills, or a new
     // question in another group, does not move the open question on a poll.
     if (v.label !== null && v.label !== q.group[t.id]) pins.push([t.id, v.label])
     if (loaded) {
-      order[t.id] = v.order
       current[t.id] = v.current?.id ?? null
-      const stale = Object.entries(ds[t.id] ?? {}).filter(([id, d]) => d.group !== null && d.group === v.label && !v.byId.has(id)).map(([id]) => id)
+      viewing[t.id] = v.current && isSent(v.current) ? v.current.id : null
+      pinned[t.id] = v.pinned?.id ?? null
+      const stale = Object.entries(ds[t.id] ?? {}).filter(([id, d]) => v.byId.get(id)?.visibility === 'not_needed'
+        || (d.group !== null && d.group === v.label && !v.byId.has(id))).map(([id]) => id)
       if (stale.length > 0) dropped = withoutDrafts(dropped, t.id, stale)
+      reopened.push(...v.list.map(x => groupKey(t.id, x.id)))
     }
   }
   if (dropped !== ds) await writeDrafts($, () => dropped)
+  // A press during this poll wins over what the poll worked out from the state before it.
+  const keep = (now: Record<string, string | null>, seen: Record<string, string | null>, next: Record<string, string | null>) =>
+    Object.fromEntries(Object.entries(next).map(([id, c]) => [id, (now[id] ?? null) === (seen[id] ?? null) ? c : now[id] ?? null]))
   await patchQ($, s => ({
-    ...s, order,
-    // A press during this poll wins over what the poll worked out from the state before it.
-    current: Object.fromEntries(Object.entries(current).map(([id, c]) => [id, (s.current[id] ?? null) === (seen[id] ?? null) ? c : s.current[id] ?? null])),
+    ...s,
+    current: keep(s.current, q.current, current),
+    viewing: keep(s.viewing, q.viewing, viewing),
+    pinned: keep(s.pinned, q.pinned, pinned),
+    // A change-view pick belongs to a sent answer: it goes once the question is open again.
+    changes: Object.fromEntries(Object.entries(s.changes).filter(([key]) => !reopened.includes(key))),
     group: { ...s.group, ...Object.fromEntries(pins.filter(([id]) => (s.group[id] ?? null) === (q.group[id] ?? null))) },
   }))
 }
@@ -583,7 +668,7 @@ async function autoPass($: EngineInterface) {
     for (const t of data.tasks) {
       // Only this folder's and this session's tasks: another repo's decisions are not taken here, and this session is not woken for them.
       if (!t.questions || !isMine(t)) continue
-      const pairs = autoPairs(viewOf(t, q, ds).list, ds[t.id]).filter(([id]) => !autoDone.get(t.id)?.has(id))
+      const pairs = autoPairs(openListOf(t, q.group[t.id] ?? null, q.fetched, q.full), ds[t.id]).filter(([id]) => !autoDone.get(t.id)?.has(id))
       const sig = pairs.map(p => p.join('=')).join('|')
       if (pairs.length === 0 || autoFailed.get(t.id) === sig) continue
       const r = await runAnswers($, t.id, pairs, true)
@@ -612,8 +697,7 @@ async function afterFetch($: EngineInterface, data: StatusJson) {
     const q = await readQ($)
     const wanted = new Set<string>()
     for (const t of data.tasks) {
-      const sel = q.group[t.id] ?? null
-      const label = t.questions ? activeGroupOf(t, sel) : null
+      const label = t.questions ? activeGroupOf(t, q.group[t.id] ?? null, pinnedIn(t, q)?.group ?? null) : null
       if (t.questions && label !== null && label !== t.questions.open_group) wanted.add(label)
     }
     for (const label of wanted) await loadGroup($, label)
@@ -945,31 +1029,49 @@ async function typeAnswer($: EngineInterface, taskId: string, qid: string, text:
   await writeDrafts($, all => withDraft(all, taskId, qid, { custom, confirmed: false, group: draftOf(all, taskId, qid)?.group ?? group }))
 }
 
-// Next: the open question's answer counts from here (a pick before Next is only a draft), and the next one opens.
-async function confirmQuestion($: EngineInterface, t: StatusTask, q: StatusQuestion, move: boolean) {
+// The open question's answer counts from here (a pick before that is only a draft).
+async function confirmQuestion($: EngineInterface, t: StatusTask, q: StatusQuestion) {
   const v = await viewNow($, t)
   const d = draftOf(await draftsOf($), t.id, q.id)
   const answer = answerOf(q, d)
   if (answer === null) return
   await writeDrafts($, all => withDraft(all, t.id, q.id, { confirmed: true, skipped: false, answer, pick: d?.pick ?? null, group: v.label }))
-  if (move) {
-    await setQ($, t.id, { current: nextInQueue(v.order, (await draftsOf($))[t.id], q.id) })
-    await ensureFull($, t.id)
-  }
+}
+
+// Puts a row in view. A sent one is looked at, not asked again.
+async function viewQuestion($: EngineInterface, t: StatusTask, q: StatusQuestion) {
+  await setQ($, t.id, { current: q.id, viewing: isSent(q) ? q.id : null })
+  await ensureFull($, t.id)
+}
+
+// Previous and Next move one row; leaving an open question that has an answer confirms it.
+async function moveBy($: EngineInterface, t: StatusTask, step: 1 | -1) {
+  const v = await viewNow($, t)
+  const at = v.nav.findIndex(x => x.id === v.current?.id)
+  const target = v.nav[at + step]
+  if (at < 0 || !target) return
+  if (v.current && !isSent(v.current)) await confirmQuestion($, t, v.current)
+  await viewQuestion($, t, target)
 }
 
 async function skipQuestion($: EngineInterface, t: StatusTask, q: StatusQuestion) {
   const v = await viewNow($, t)
   await writeDrafts($, all => withDraft(all, t.id, q.id, { skipped: true, group: v.label }))
-  await setQ($, t.id, { current: nextInQueue(v.order, (await draftsOf($))[t.id], q.id) })
+  const after = await viewNow($, t)
+  await setQ($, t.id, { current: nextInQueue(after.askable(), after.mine, q.id), viewing: null })
   await ensureFull($, t.id)
 }
 
-// A row of the queue: open it for editing (a confirmed one goes back to being a draft).
+// A row of the list: it comes into view as it is (a confirmed one stays confirmed until a new pick).
 async function openQuestion($: EngineInterface, t: StatusTask, q: StatusQuestion) {
-  await writeDrafts($, all => (draftOf(all, t.id, q.id) ? withDraft(all, t.id, q.id, { confirmed: false, skipped: false }) : all))
-  await setQ($, t.id, { current: q.id })
-  await ensureFull($, t.id)
+  const v = await viewNow($, t)
+  const left = v.current
+  // A follow-up shown only by the answer in view would vanish on leaving it: that answer counts, as with Next.
+  if (left && left.id !== q.id && !isSent(left) && !isSent(q) && paneVisibility(q, v.known, v.mine, q.id, v.sent) !== 'shown') {
+    await confirmQuestion($, t, left)
+  }
+  if (!isSent(q)) await writeDrafts($, all => (draftOf(all, t.id, q.id) ? withDraft(all, t.id, q.id, { skipped: false }) : all))
+  await viewQuestion($, t, q)
 }
 
 // A group's header: it becomes the open group, its skipped questions come back, its other questions are fetched.
@@ -978,32 +1080,71 @@ async function openGroup($: EngineInterface, t: StatusTask, label: string) {
     ...all,
     [t.id]: Object.fromEntries(Object.entries(all[t.id] ?? {}).map(([id, d]) => [id, (d.group ?? UNGROUPED) === label ? { ...d, skipped: false } : d])),
   }))
-  await setQ($, t.id, { group: label, current: null })
+  await setQ($, t.id, { group: label, current: null, viewing: null, pinned: null })
   if (label !== t.questions?.open_group) await loadGroup($, label)
   await reconcile($)
   await ensureFull($, t.id)
 }
 
-// Accept recommended: confirms the open group's reversible questions that have a recommendation. A critical one is left.
+// History's `Change answer`: the task's card and its Needs you open on that question's change view.
+async function openSent($: EngineInterface, t: StatusTask, q: StatusQuestion) {
+  const group = q.group ?? UNGROUPED
+  await update($, expanded, m => ({ ...m, [`task:${t.id}`]: true, [`needs:${t.id}`]: false }))
+  await setQ($, t.id, { group, pinned: q.id, current: q.id, viewing: q.id, error: null })
+  if (group !== t.questions?.open_group) await loadGroup($, group)
+  await ensureFull($, t.id)
+}
+
+// Accept recommended: confirms the listed reversible questions that have a recommendation. A critical one is left.
 async function acceptGroup($: EngineInterface, t: StatusTask) {
   const v = await viewNow($, t)
-  const take = v.list.filter(q => acceptable(q, v.mine))
+  const take = v.nav.filter(q => acceptable(q, v.mine))
   if (take.length === 0) return
   await writeDrafts($, all => take.reduce((acc, q) => {
     const rec = recommendedOf(q)?.label ?? null
     return withDraft(acc, t.id, q.id, { pick: rec, custom: null, confirmed: true, skipped: false, answer: rec, group: v.label })
   }, all))
-  await setQ($, t.id, { current: null })
+  await setQ($, t.id, { current: null, viewing: null })
   await reconcile($)
 }
 
-// Send: every confirmed answer of the task, in one `orch answers`; on success, one wake. A failure keeps the drafts.
-async function sendTask($: EngineInterface, t: StatusTask, last?: StatusQuestion) {
+// What follows answers that are on disk. Another folder's task belongs to another session, which is neither compacted
+// nor woken for them; else Compact, then send (a refusal skips the compaction and still wakes) and one wake with `text`.
+async function afterWrite($: EngineInterface, t: StatusTask, text: string, saved: string, notWoken: string, done: string) {
+  if (!isMine(t)) {
+    await setQ($, t.id, { sending: false, error: null })
+    await fetchStatus($)
+    $.ui.toast(saved)
+    return
+  }
+  if ((await read($, compactSend)) === true) {
+    const why = await compactNow($, COMPACT_SEND_NOTE)
+    if (why) $.ui.toast(`Not compacted: ${why}`)
+  }
+  const woke = await wake($, text)
+  await setQ($, t.id, { sending: false, error: woke ? `${notWoken}: ${woke}` : null })
+  await fetchStatus($)
+  $.ui.toast(`${done}${woke ? '' : ', agent woken'}`)
+}
+
+// Send: the question in view is confirmed, then every confirmed answer of a question the confirmed ones show goes in
+// one `orch answers`; on success, one wake. A failure keeps the drafts.
+async function sendTask($: EngineInterface, t: StatusTask) {
   if ((await readQ($)).sending[t.id]) return
-  if (last) await confirmQuestion($, t, last, false)
-  const pairs = confirmedOf((await draftsOf($))[t.id]).flatMap(([id, d]): [string, string][] => (d.answer ? [[id, d.answer]] : []))
-  if (pairs.length === 0) return
   await setQ($, t.id, { sending: true, error: null })
+  const open = (await viewNow($, t)).current
+  if (open && !isSent(open)) await confirmQuestion($, t, open)
+  // A draft of a group not loaded this session (after a restart) is checked against that group's list first.
+  const q = await readQ($)
+  const groups = confirmedOf((await draftsOf($))[t.id]).flatMap(([, d]) => (d.group !== null && d.group !== t.questions?.open_group
+    && q.fetched[groupKey(t.id, d.group)] === undefined ? [d.group] : []))
+  for (const label of new Set(groups)) await loadGroup($, label)
+  const v = await viewNow($, t)
+  const pairs = sendPairs(v.known, v.mine, null, v.sent)
+  if (pairs.length === 0) {
+    await setQ($, t.id, { sending: false })
+    return
+  }
   const r = await runAnswers($, t.id, pairs, false)
   if (!r.ok) {
     const stale = r.stale
@@ -1012,24 +1153,57 @@ async function sendTask($: EngineInterface, t: StatusTask, last?: StatusQuestion
     return
   }
   await writeDrafts($, all => withoutDrafts(all, t.id, pairs.map(p => p[0])))
-  // Another folder's task belongs to another session: its answers are on disk, and this session is neither
-  // compacted nor woken for them.
-  if (!isMine(t)) {
-    await setQ($, t.id, { sending: false, error: null })
-    await fetchStatus($)
-    $.ui.toast(`${plural(pairs.length, 'answer')} saved; that task's session reads them at its next checkpoint`)
+  await setQ($, t.id, { current: null, viewing: null, pinned: null })
+  await afterWrite($, t, WAKE_TEXT, `${plural(pairs.length, 'answer')} saved; that task's session reads them at its next checkpoint`,
+    'The answers are saved; the agent could not be woken', `${plural(pairs.length, 'answer')} sent`)
+}
+
+// A pick in the change view of a sent question; on a multi-select one it toggles, starting from the sent answer.
+async function pickChange($: EngineInterface, t: StatusTask, q: StatusQuestion, label: string) {
+  const key = groupKey(t.id, q.id)
+  const had = (await readQ($)).changes[key]
+  const pick = isMulti(q) ? togglePick(had ? had.pick : q.answer, label) : label
+  await setChange($, key, { pick, custom: null })
+}
+
+async function typeChange($: EngineInterface, t: StatusTask, q: StatusQuestion, text: string) {
+  const key = groupKey(t.id, q.id)
+  const had = (await readQ($)).changes[key]
+  await setChange($, key, { pick: had?.pick ?? null, custom: text.trim() || null })
+}
+
+// `Keep it`: the change-view pick is forgotten and the next row comes into view.
+async function keepAnswer($: EngineInterface, t: StatusTask, qid: string) {
+  await setChange($, groupKey(t.id, qid), null)
+  const v = await viewNow($, t)
+  const next = v.nav[v.nav.findIndex(x => x.id === qid) + 1]
+  if (next) return viewQuestion($, t, next)
+  await setQ($, t.id, { current: null, viewing: null, pinned: null, error: null })
+  await ensureFull($, t.id)
+}
+
+// `Change answer`: `orch answer --change`, then what follows a Send, with a wake that names the question only.
+async function changeSent($: EngineInterface, t: StatusTask, qid: string) {
+  if ((await readQ($)).sending[t.id]) return
+  const q = (await viewNow($, t)).current
+  if (!q || q.id !== qid || !isSent(q)) return
+  const key = groupKey(t.id, qid)
+  const text = changeAnswerOf(q, (await readQ($)).changes[key])
+  if (text === null || !differs(q, text)) return
+  await setQ($, t.id, { sending: true, error: null })
+  const r = await runChange($, t.id, qid, text)
+  if (!r.ok) {
+    if (r.stale) await setChange($, key, null)
+    await setQ($, t.id, { sending: false, error: r.stale ? `${r.error}. The change for ${r.stale} was dropped.` : r.error })
     return
   }
-  // Compact, then send: with the option on, the conversation is compacted after the answers are on disk and
-  // before the wake. A refusal (something runs) skips the compaction and still wakes.
-  if ((await read($, compactSend)) === true) {
-    const why = await compactNow($, COMPACT_SEND_NOTE)
-    if (why) $.ui.toast(`Not compacted: ${why}`)
-  }
-  const woke = await wake($)
-  await setQ($, t.id, { sending: false, error: woke ? `The answers are saved; the agent could not be woken: ${woke}` : null })
-  await fetchStatus($)
-  $.ui.toast(`${plural(pairs.length, 'answer')} sent${woke ? '' : ', agent woken'}`)
+  await setChange($, key, null)
+  await patchQ($, s => {
+    const { [key]: _stale, ...full } = s.full
+    return { ...s, full }
+  })
+  await afterWrite($, t, CHANGE_WAKE_TEXT(qid), 'answer changed; that task\'s session reads it at its next checkpoint',
+    'The change is saved; the agent could not be woken', 'answer changed')
 }
 
 // -- drawing helpers -----------------------------------------------------------------------------
@@ -1470,39 +1644,78 @@ export const registerPane: Register = on => {
       )
     }
 
-    // The Needs you section of a task's card: one open question at a time, its group's queue, and Send. Only a
-    // confirmed answer (Next, or Accept) is sent; the typed or picked one before that is a draft.
+    // The Needs you section of a task's card: Previous and Next over the group's list, the question in view (to answer,
+    // or, once sent, to change), Send, and the list. An open answer counts once confirmed (leaving it with Previous or
+    // Next, Accept, or Send for the one in view); before that it is a draft.
     const needsYou = (t: StatusTask): RenderChildren[] => {
       const qq = t.questions
-      if (!qq || qq.counts.open === 0) return []
+      if (!qq) return []
       const v = viewOf(t, qs, ds)
+      const cur = v.current
+      // A question opened from History keeps the section while it is in view, with nothing open.
+      if (qq.counts.open === 0 && !(v.pinned !== null && cur !== null && isSent(cur))) return []
       const foldKey = `needs:${t.id}`
       const folded = isExpanded(foldKey)
-      const pending = qq.counts.open
-      const confirmedAll = confirmedOf(v.mine).length
-      const stay = pending - confirmedAll
+      const asking = cur && !isSent(cur) ? cur : null
+      const pairs = sendPairs(v.known, v.mine, asking, v.sent)
+      const ready = new Set(pairs.map(p => p[0]))
+      // The CLI counts what its answers show; a follow-up the drafts reveal counts too.
+      const shownOpen = qq.counts.open + v.nav.filter(x => !isSent(x) && visibilityOf(x) === 'hidden').length
+      const readyCount = Math.min(ready.size, shownOpen)
+      const counts = [readyCount ? `${readyCount} ready to send` : null, shownOpen > readyCount ? `${shownOpen - readyCount} open` : null]
+        .filter(Boolean).join(', ')
       const grouped = qq.groups.some(g => g.group !== null && g.counts.open > 0)
       const sending = qs.sending[t.id] === true
       const err = qs.error[t.id]
       const title = (
         <Button key={`needs-fold:${t.id}`} plain onPress={toggle(foldKey)}>
-          {divider(folded ? '▸ Needs you' : 'Needs you', `${pending} pending`, 'warning')}
+          {divider(folded ? '▸ Needs you' : 'Needs you', counts || undefined, 'warning')}
         </Button>
       )
       if (folded) return [blank, title]
 
-      // A row's text: its mark, and under a group two more columns of indent, then `Question n: topic`.
-      const labelRoom = inner - 2 - (grouped ? 2 : 0)
-      const label = (q: StatusQuestion, suffix = 0) => clip(`Question ${q.n}: ${q.topic ?? q.text}`, labelRoom - suffix)
+      // The columns a computed row has: under a group two fewer.
+      const rowW = inner - (grouped ? 2 : 0)
+      const questionTitle = (q: StatusQuestion) => `Question ${q.n}${q.topic ? `: ${q.topic}` : ''}`
+      const box = (multi: boolean, chosen: boolean) => (multi ? (chosen ? '☑ ' : '☐ ') : (chosen ? '● ' : '○ '))
+      const earlier = (q: StatusQuestion, shown: number) => {
+        const old = [...(q.old_answers ?? [])].reverse()
+        return [
+          ...old.slice(0, shown).map(o => <Text dimColor>{`Earlier answer: "${answerText(q, o.answer)}"`}</Text>),
+          ...(shown > 1 && old.length > shown ? [<Text dimColor>{`· ${old.length - shown} more earlier`}</Text>] : []),
+        ]
+      }
+      const typedInput = (q: StatusQuestion, key: string, value: string | undefined, submit: (text: string) => unknown) =>
+        Input && !isMulti(q) ? (
+          <Box marginTop={1}>
+            <Input key={key} placeholder="Or type your own answer…" submitLabel="use" value={value} onSubmit={text => submit(text)} />
+          </Box>
+        ) : null
+
+      // `‹ Previous    k of N    Next ›`: an end of the list has no button there, and the count keeps its place.
+      const navRow = (q: StatusQuestion) => {
+        const at = v.nav.findIndex(x => x.id === q.id)
+        return head(
+          at > 0
+            ? <Button key={`nav-prev:${t.id}`} plain onPress={() => moveBy($, t, -1)}><Text color="suggestion">‹ Previous</Text></Button>
+            : <Text> </Text>,
+          <Box flexDirection="row" columnGap={4}>
+            <Text dimColor>{`${at + 1} of ${v.nav.length}`}</Text>
+            {at < v.nav.length - 1
+              ? <Button key={`nav-next:${t.id}`} plain onPress={() => moveBy($, t, 1)}><Text color="suggestion">Next ›</Text></Button>
+              : <Text>{'      '}</Text>}
+          </Box>,
+        )
+      }
+
       const optionRows = (q: StatusQuestion) => {
         const multi = isMulti(q)
-        const mark = (chosen: boolean) => (multi ? (chosen ? '☑ ' : '☐ ') : (chosen ? '● ' : '○ '))
         return q.options.map((o, i) => {
           const selected = isChosen(q, v.mine[q.id], o.label)
           return (
             <Box flexDirection="column" marginTop={1}>
               <Button key={`${t.id}:${q.id}:o${i}`} plain onPress={() => chooseOption($, t.id, q.id, o.label, multi)}>
-                <Text color={selected ? 'suggestion' : undefined}>{mark(selected)}</Text>
+                <Text color={selected ? 'suggestion' : undefined}>{box(multi, selected)}</Text>
                 <Text bold={selected ? true : undefined}>{o.label}</Text>
                 {o.recommended ? <Text dimColor> · Recommended</Text> : null}
               </Button>
@@ -1526,82 +1739,145 @@ export const registerPane: Register = on => {
         )
       }
 
-      const questionOpen = (q: StatusQuestion) => {
-        const d = v.mine[q.id]
-        const answer = answerOf(q, d)
-        const ready = answer !== null
-        const others = nextInQueue(v.order, v.mine, q.id)
-        const count = confirmedAll + (ready ? 1 : 0)
-        const critical = isCritical(q)
+      // The row of buttons under an open question; with nothing in view, only Send.
+      const sendRow = (q: StatusQuestion | null) => {
+        // What a skip would move to; with nothing, there is no Skip (as for a last question).
+        const others = q ? nextInQueue(v.askable(), v.mine, q.id) : null
+        if (!q && pairs.length === 0) return null
         return (
-          <Box flexDirection="column" paddingLeft={2} marginTop={1}>
-            <Text>{q.text}</Text>
-            <Text color={critical ? 'warning' : undefined} dimColor={critical ? undefined : true}>{metaText(q)}</Text>
-            {isMulti(q) ? <Text dimColor>Pick one or more.</Text> : null}
-            {hasOptions(q) ? optionRows(q) : <Box marginTop={1}><Text dimColor>Loading the options…</Text></Box>}
-            {needsHoldRow(q) ? holdRow(q) : null}
-            {Input && !isMulti(q) ? (
-              <Box marginTop={1}>
-                <Input key={`${t.id}:${q.id}:own`} placeholder="Or type your own answer…" submitLabel="use"
-                  value={d?.custom ?? undefined} onSubmit={value => typeAnswer($, t.id, q.id, value)} />
-              </Box>
-            ) : null}
-            {d?.custom ? <Text color="suggestion">{`● Your answer: ${d.custom}`}</Text> : null}
-            <Box flexDirection="row" marginTop={1} columnGap={2}>
-              {!ready
-                ? <Text color="warning">Choose an option first</Text>
-                : others === null
-                  ? <Button key={`send:${t.id}`} variant="primary" onPress={() => sendTask($, t, q)}>{`Send ${plural(count, 'answer')}`}</Button>
-                  : <Button key={`next:${t.id}`} variant="primary" onPress={() => confirmQuestion($, t, q, true)}>Next</Button>}
-              {others !== null ? <Button key={`skip:${t.id}`} onPress={() => skipQuestion($, t, q)}>Skip for now</Button> : null}
-              {ready && others === null ? <Text dimColor>{afterSend(t)}</Text> : null}
-            </Box>
+          <Box flexDirection="row" marginTop={1} paddingLeft={2} columnGap={6}>
+            {pairs.length > 0
+              ? <Button key={`send:${t.id}`} variant="primary" onPress={() => sendTask($, t)}>{`Send ${plural(pairs.length, 'answer')}`}</Button>
+              : <Text color="warning">Choose an option first</Text>}
+            {q && others !== null ? <Button key={`skip:${t.id}`} onPress={() => skipQuestion($, t, q)}>Skip for now</Button> : null}
+            {pairs.length > 0 && others === null ? <Text dimColor>{afterSend(t)}</Text> : null}
           </Box>
         )
       }
 
-      const rowFor = (q: StatusQuestion) => {
+      const openView = (q: StatusQuestion) => {
         const d = v.mine[q.id]
-        const isCurrent = v.current?.id === q.id
-        const mark = d?.confirmed ? '✓ ' : isCurrent ? '▾ ' : '▸ '
-        const skippedNote = d?.skipped && !d.confirmed ? '  skipped' : ''
-        const answerNote = d?.confirmed ? clip(`  → ${d.answer ?? ''}`, 24) : ''
+        const critical = isCritical(q)
+        const because = asksBecause(q, v.known, v.sent, v.mine, q.id)
+        return [
+          <Box flexDirection="column" marginTop={1}>
+            <Text bold>{questionTitle(q)}</Text>
+            <Text>{q.text}</Text>
+            {because ? <Text dimColor>{because}</Text> : null}
+            <Text color={critical ? 'warning' : undefined} dimColor={critical ? undefined : true}>{metaText(q)}</Text>
+            {isMulti(q) ? <Text dimColor>Pick one or more.</Text> : null}
+            {q.old_answers?.length ? <Box flexDirection="column" marginTop={1}>{earlier(q, 1)}</Box> : null}
+            {hasOptions(q) ? optionRows(q) : <Box marginTop={1}><Text dimColor>Loading the options…</Text></Box>}
+            {needsHoldRow(q) ? holdRow(q) : null}
+            {typedInput(q, `${t.id}:${q.id}:own`, d?.custom ?? undefined, text => typeAnswer($, t.id, q.id, text))}
+            {d?.custom ? <Text color="suggestion">{`● Your answer: ${d.custom}`}</Text> : null}
+          </Box>,
+          sendRow(q),
+        ]
+      }
+
+      // A sent question: its answer, what a change would do to the follow-ups, and Change answer or Keep it.
+      const changeView = (q: StatusQuestion) => {
+        const draft = qs.changes[groupKey(t.id, q.id)]
+        const multi = isMulti(q)
+        const sentAnswer = q.answer ?? ''
+        const wanted = changeAnswerOf(q, draft)
+        const changed = wanted !== null && differs(q, wanted) ? wanted : null
+        const typed = draft?.custom ?? null
+        const picked = draft ? (typed ? null : draft.pick) : sentAnswer
+        const isIn = (answer: string, label: string) => (multi ? answer.split(MULTI_SEP) : [answer]).includes(label)
+        const labels = [...q.options.map(o => o.label), ...(needsHoldRow(q) ? [HOLD_LABEL] : [])]
+        // An answer in the person's own words is none of the options.
+        const own = hasOptions(q) && !(multi ? sentAnswer.split(MULTI_SEP) : [sentAnswer]).every(a => labels.includes(a))
+        const mineW = Math.min(Math.max(...labels.map(l => l.length)) + 8, Math.max(8, inner - 13))
+        const options = q.options.length === 0 && !own ? [] : labels.map((label, i) => {
+          const selected = picked !== null && isIn(picked, label)
+          const sentOne = isIn(sentAnswer, label)
+          return (
+            <Button key={`chg:${t.id}:${q.id}:o${i}`} plain onPress={() => pickChange($, t, q, label)}>
+              <Text color={selected ? 'suggestion' : undefined}>{box(multi, selected)}</Text>
+              <Text bold={selected ? true : undefined}>{sentOne ? label.padEnd(mineW) : label}</Text>
+              {sentOne ? <Text dimColor>your answer</Text> : null}
+            </Button>
+          )
+        })
+        // The preview speaks of the pick, or, before one, of every other option.
+        const tried = changed !== null ? [changed] : multi ? [] : q.options.map(o => o.label).filter(l => l !== sentAnswer)
+        const effects = tried.flatMap(a => changeEffects(q, a, v.known, v.sent))
+        const when = ago(q.answered, now)
+        const sentWords = when ? `sent ${when}` : 'sent'
+        const old = earlier(q, EARLIER_SHOWN)
+        return [
+          <Box flexDirection="column" marginTop={1}>
+            {head(<Text bold>{clip(questionTitle(q), Math.max(8, rowW - sentWords.length - 2))}</Text>, <Text dimColor>{sentWords}</Text>)}
+            <Box flexDirection="column" marginTop={1}>
+              {hasOptions(q) ? options : <Text dimColor>Loading the options…</Text>}
+              {hasOptions(q) && (own || q.options.length === 0) ? <Text>{`Sent: ${answerText(q, sentAnswer)}`}</Text> : null}
+              {hasOptions(q) && (own || q.options.length === 0) ? typedInput(q, `chg:${t.id}:${q.id}:own`, typed ?? undefined, text => typeChange($, t, q, text)) : null}
+              {typed ? <Text color="suggestion">{`● Your answer: ${typed}`}</Text> : null}
+            </Box>
+            {old.length > 0 ? <Box flexDirection="column" marginTop={1}>{old}</Box> : null}
+            <Box flexDirection="column" marginTop={1}>
+              <Text color="warning">The agent may already have acted on this answer.</Text>
+              {effects.slice(0, PREVIEW_SHOWN).map(line => <Text>{line}</Text>)}
+              {effects.length > PREVIEW_SHOWN ? <Text dimColor>{`· ${effects.length - PREVIEW_SHOWN} more`}</Text> : null}
+            </Box>
+          </Box>,
+          <Box flexDirection="row" marginTop={1} paddingLeft={2} columnGap={6}>
+            {changed !== null ? <Button key={`chg-send:${t.id}`} variant="primary" onPress={() => changeSent($, t, q.id)}>Change answer</Button> : null}
+            <Button key={`chg-keep:${t.id}`} onPress={() => keepAnswer($, t, q.id)}>Keep it</Button>
+          </Box>,
+        ]
+      }
+
+      // One row of the list: mark, number, topic, and its state at the card's inner edge. The one in view is bold.
+      const listRow = (q: StatusQuestion, numberW: number) => {
+        const kind = kindOf(q, ready)
+        const mark = kind === 'sent' ? '✓' : kind === 'ready' ? '▸' : '○'
+        const state = kind === 'sent' ? 'sent' : kind === 'ready' ? 'ready to send' : v.mine[q.id]?.skipped ? 'skipped' : 'open'
+        const answer = kind === 'sent' ? clip(answerText(q, q.answer ?? ''), Math.max(6, Math.floor(rowW / 3))) : ''
+        const right = answer ? `${answer}   ${state}` : state
+        const number = String(q.n).padEnd(numberW)
+        const lead = mark.length + 1 + number.length + 2
+        const topic = clip(q.topic ?? q.text, Math.max(4, rowW - lead - right.length - 2))
+        const gap = ' '.repeat(Math.max(2, rowW - lead - topic.length - right.length))
+        const isCurrent = cur?.id === q.id
         return (
           <Button key={`row:${t.id}:${q.id}`} plain onPress={() => openQuestion($, t, q)}>
-            <Text color={d?.confirmed ? 'success' : 'subtle'}>{mark}</Text>
-            <Text bold={isCurrent ? true : undefined}>{label(q, skippedNote.length + answerNote.length)}</Text>
-            {skippedNote ? <Text dimColor>{skippedNote}</Text> : null}
-            {answerNote ? <Text dimColor>{answerNote}</Text> : null}
+            <Text color={kind === 'sent' ? 'success' : kind === 'ready' ? 'suggestion' : 'subtle'}>{mark}</Text>
+            <Text bold={isCurrent ? true : undefined}>{` ${number}  ${topic}`}</Text>
+            {gap}
+            <Text bold={isCurrent ? true : undefined} dimColor={isCurrent ? undefined : true}>{right}</Text>
           </Button>
         )
       }
 
-      // The open group's queue: every row when it is short, else the open question, the next one and a count.
-      const queue = v.order.flatMap(id => v.byId.get(id) ?? [])
-      const waiting = queue.filter(q => !v.mine[q.id]?.confirmed && !v.mine[q.id]?.skipped && q.id !== v.current?.id)
-      const queueRows = () => {
-        if (!grouped && queue.length <= ROWS_SHOWN) {
-          return queue.map(q => (
-            <Box flexDirection="column" marginTop={1}>
-              {rowFor(q)}
-              {v.current?.id === q.id ? questionOpen(q) : null}
-            </Box>
-          ))
-        }
-        const cur = v.current
-        return [
-          cur ? <Box flexDirection="column" marginTop={1}><Text bold><Text color="subtle">▾ </Text>{label(cur)}</Text>{questionOpen(cur)}</Box> : null,
-          ...waiting.slice(0, 1).map(q => <Box marginTop={1}>{rowFor(q)}</Box>),
-          waiting.length > 1 ? <Text dimColor>{`· ${waiting.length - 1} more`}</Text> : null,
-        ]
+      // The list: every row when it is short, else the rows around the one in view between two counts.
+      const listRows = () => {
+        const { start, end } = listWindow(v.nav.length, Math.max(0, v.nav.findIndex(x => x.id === cur?.id)), ROWS_SHOWN)
+        const shown = v.nav.slice(start, end)
+        const numberW = Math.max(0, ...shown.map(q => String(q.n).length))
+        return shown.length === 0 ? null : (
+          <Box flexDirection="column" marginTop={1}>
+            {start > 0 ? <Text dimColor>{`· ${start} earlier`}</Text> : null}
+            {shown.map(q => listRow(q, numberW))}
+            {end < v.nav.length ? <Text dimColor>{`· ${v.nav.length - end} more`}</Text> : null}
+          </Box>
+        )
       }
 
-      const groupRows = () => qq.groups.filter(g => g.counts.open > 0).map(g => {
+      const groupBody = () => [
+        ...(cur ? [<Box flexDirection="column" marginTop={grouped ? 1 : 0}>{navRow(cur)}</Box>, ...(isSent(cur) ? changeView(cur) : openView(cur))] : [sendRow(null)]),
+        listRows(),
+      ]
+
+      // A group's header; the one in view carries the list under it (also when it only holds the question from History).
+      const groupRows = () => qq.groups.filter(g => g.counts.open > 0 || g.label === v.label).map(g => {
         const mine = Object.values(v.mine).filter(d => (d.group ?? UNGROUPED) === g.label)
-        const ready = mine.filter(d => d.confirmed).length
+        const confirmed = mine.filter(d => d.confirmed).length
         const skipped = mine.filter(d => d.skipped && !d.confirmed).length
         const isActive = g.label === v.label
-        const right = [`${g.counts.open - ready} left`, skipped ? `${skipped} skipped` : null, ready ? `${ready} ready` : null].filter(Boolean).join(' · ')
+        const right = [`${Math.max(0, g.counts.open - confirmed)} left`, skipped ? `${skipped} skipped` : null, confirmed ? `${confirmed} ready` : null].filter(Boolean).join(' · ')
         return (
           <Box flexDirection="column" marginTop={1}>
             {head(
@@ -1611,29 +1887,20 @@ export const registerPane: Register = on => {
               </Button>,
               <Text dimColor>{right}</Text>,
             )}
-            {isActive ? <Box flexDirection="column" paddingLeft={2}>{queueRows()}</Box> : null}
+            {isActive ? <Box flexDirection="column" paddingLeft={2}>{groupBody()}</Box> : null}
           </Box>
         )
       })
 
-      const sent = qq.counts.answered + qq.counts.assumed
-      const canAccept = v.list.filter(q => acceptable(q, v.mine)).length
+      const sentCount = qq.counts.answered + qq.counts.assumed
+      const filled = barCells((sentCount / Math.max(1, sentCount + shownOpen)) * 100, 16)
+      const canAccept = v.nav.filter(q => acceptable(q, v.mine)).length
       const acceptText = grouped ? `Accept recommended in ${v.label ?? ''} (${canAccept})` : `Accept all recommended (${canAccept})`
-      const sendText = stay > 0 ? `Send ${confirmedAll} now · ${stay} stay open` : `Send ${plural(confirmedAll, 'answer')}`
-      return [blank, title, indented([
+      return [blank, title, blank, indented([
         ...(grouped
-          ? [blank, <Text>{'█'.repeat(barCells((sent / Math.max(1, sent + pending)) * 100, 16))}<Text dimColor>{'░'.repeat(16 - barCells((sent / Math.max(1, sent + pending)) * 100, 16))}{`  ${sent} of ${sent + pending} sent`}</Text></Text>, ...groupRows()]
-          : queueRows()),
-        v.current === null && confirmedAll > 0
-          ? <Box marginTop={1} flexDirection="row" columnGap={2}>
-              <Button key={`send:${t.id}`} variant="primary" onPress={() => sendTask($, t)}>{`Send ${plural(confirmedAll, 'answer')}`}</Button>
-              <Text dimColor>{stay > 0 ? `${stay} stay open` : afterSend(t)}</Text>
-            </Box>
-          : null,
+          ? [<Text>{'█'.repeat(filled)}<Text dimColor>{'░'.repeat(16 - filled)}{`  ${sentCount} of ${sentCount + shownOpen} sent`}</Text></Text>, ...groupRows()]
+          : groupBody()),
         canAccept > 0 ? <Box marginTop={1}><Button key={`accept:${t.id}`} plain onPress={() => acceptGroup($, t)}><Text dimColor>{acceptText}</Text></Button></Box> : null,
-        confirmedAll > 0 && v.current !== null
-          ? <Box marginTop={1}><Button key={`send-now:${t.id}`} plain onPress={() => sendTask($, t)}><Text dimColor>{sendText}</Text></Button></Box>
-          : null,
         sending ? <Text color="claude">{`${spin} sending…`}</Text> : null,
         err ? <Text color="warning">{clip(err, room * 2)}</Text> : null,
       ])]
@@ -1693,9 +1960,12 @@ export const registerPane: Register = on => {
             {head(
               <Button key={key} plain onPress={toggle(key)}>
                 <Text color="subtle">{isExpanded(key) ? '▾ ' : '▸ '}</Text>
-                {clip(`Question ${q.n}: ${q.topic ?? q.text}`, room - 14)}
+                {clip(`Question ${q.n}: ${q.topic ?? q.text}`, Math.max(12, room - 29))}
               </Button>,
-              auto_ ? <Text color="permission">◆ Auto</Text> : <Text color="success">✓ Answered</Text>,
+              <Box flexDirection="row" columnGap={2}>
+                {primary ? <Button key={`hist-change:${q.id}`} plain onPress={() => openSent($, primary, q)}><Text color="suggestion">Change answer</Text></Button> : null}
+                {auto_ ? <Text color="permission">◆ Auto</Text> : <Text color="success">✓ Answered</Text>}
+              </Box>,
             )}
             {isExpanded(key) ? (
               <Box flexDirection="column" paddingLeft={2} marginBottom={1}>

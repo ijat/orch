@@ -1,5 +1,5 @@
 // Pure logic of the pane: no `$`, no JSX. register.tsx draws with it; the tests call it directly.
-import type { Draft, DoctorReport, IndexStatus, StatusOption, StatusQuestion, StatusTask } from '../../types'
+import type { ChangeDraft, Draft, DoctorReport, IndexStatus, ShowIf, StatusOption, StatusQuestion, StatusTask, Visibility } from '../../types'
 
 // -- small text helpers ---------------------------------------------------------------------------
 
@@ -573,6 +573,10 @@ export const overallTail = (percent: number, estimate: boolean) =>
 export const WAKE_TEXT =
   'orch-pane: the user answered parked questions. Read the answers with `orch status --json` (the questions block, history) or the task\'s questions.md, then carry on.'
 
+// The wake after a changed answer: fixed too, naming only the question. `orch checkpoint` prints what changed.
+export const CHANGE_WAKE_TEXT = (qid: string) =>
+  `orch-pane: the user changed the answer to ${qid}. Run \`orch checkpoint\` and follow SKILL.md § Checkpoints and questions on changed answers.`
+
 // The prompt the "Move memory to orch lessons" row sends: fixed, so the session loads the skill and nothing else rides in it.
 export const MEMORY_PROMPT =
   'orch-pane: the user pressed "Move memory to orch lessons". Load the `orch:memory` skill and go through Claude\'s auto-memory for this project with the user, asking before every change.'
@@ -661,14 +665,6 @@ export function metaText(q: StatusQuestion): string {
   return `${blocks} · ${rev}`
 }
 
-// The queue's order: questions still open keep the place they joined at; new ones go to the end, in data order.
-export function mergeOrder(prev: readonly string[] | undefined, open: readonly string[]): string[] {
-  const still = new Set(open)
-  const kept = (prev ?? []).filter(id => still.has(id))
-  const have = new Set(kept)
-  return [...kept, ...open.filter(id => !have.has(id))]
-}
-
 // The next question to ask after `from`: open, not confirmed, not skipped; the rest of the queue first, then the start.
 export function nextInQueue(order: readonly string[], drafts: Record<string, Draft> | undefined, from: string | null): string | null {
   const ok = (id: string) => id !== from && !drafts?.[id]?.confirmed && !drafts?.[id]?.skipped
@@ -684,19 +680,32 @@ export function answersArgv(windows: boolean, orch: string, taskId: string, pair
   ]
 }
 
+// `orch answer --change` for one sent question: the new answer is an element of its own, after `--`.
+export function changeArgv(windows: boolean, orch: string, taskId: string, qid: string, text: string): string[] {
+  return [...(windows ? ['python'] : []), orch, 'answer', '-t', taskId, '--change', '--via', 'pane', '--', qid, text]
+}
+
+// "Q3 is open: answer it without --change" and "no question Q3" name a change whose question is no longer a sent one.
+export function staleChange(stderr: string): string | null {
+  const m = /\b(Q\d+) is open:|no question (Q\d+)/.exec(stderr)
+  return m ? (m[1] ?? m[2] ?? null) : null
+}
+
 // "Q3 is answered, not open; nothing written" names a draft that went stale; "no question Q3" too.
 export function staleQuestion(stderr: string): string | null {
   const m = /\b(Q\d+) is \w+, not open|no question (Q\d+)/.exec(stderr)
   return m ? (m[1] ?? m[2] ?? null) : null
 }
 
-// Open questions an auto-answer may take: reversible, a recommendation to take, options loaded, no draft of the person's.
+// Open questions an auto-answer may take: shown (as the CLI sees it), reversible, a recommendation to take, options
+// loaded, no draft of the person's.
 export function autoPairs(open: readonly StatusQuestion[], drafts: Record<string, Draft> | undefined): [string, string][] {
   return open.flatMap((q): [string, string][] => {
     const rec = recommendedOf(q)
     const d = drafts?.[q.id]
     const touched = d && (d.confirmed || d.pick !== null || d.custom !== null || d.skipped)
-    return q.status === 'open' && q.reversible === 'yes' && !isMulti(q) && hasOptions(q) && rec && !touched ? [[q.id, rec.label]] : []
+    return q.status === 'open' && visibilityOf(q) === 'shown' && q.reversible === 'yes' && !isMulti(q) && hasOptions(q) && rec && !touched
+      ? [[q.id, rec.label]] : []
   })
 }
 
@@ -706,6 +715,167 @@ export const acceptable = (q: StatusQuestion, drafts: Record<string, Draft> | un
 
 export const confirmedOf = (drafts: Record<string, Draft> | undefined) =>
   Object.entries(drafts ?? {}).filter(([, d]) => d.confirmed && d.answer)
+
+// -- dependent questions --------------------------------------------------------------------------
+// `orch status` says what is shown from the answers on disk. The pane refines it with its drafts, so a pick on a
+// parent reveals the follow-ups before anything is sent. An orch from before this has neither field: all shown.
+
+export const visibilityOf = (q: StatusQuestion): Visibility => q.visibility ?? 'shown'
+
+export const isSent = (q: StatusQuestion) => q.status === 'answered' || q.status === 'assumed'
+
+const isHold = (answer: string) => answer.trim().toLowerCase() === HOLD_LABEL.toLowerCase()
+
+// The labels an answer chooses: a multi-select one's parts, else the whole answer.
+const partsOf = (q: StatusQuestion, answer: string) => (isMulti(q) ? answer.split(MULTI_SEP).map(p => p.trim()) : [answer])
+
+const holds = (parent: StatusQuestion, answer: string, any: readonly string[]) => partsOf(parent, answer).some(p => any.includes(p))
+
+// What an open parent's answer counts as: the confirmed one; for the question in view, what Next would record (the
+// preselection too); else a pick or typed text. Null: not decided yet.
+function countedAnswer(p: StatusQuestion, d: Draft | undefined, inView: boolean): string | null {
+  if (d?.confirmed) return d.answer
+  if (inView) return answerOf(p, d)
+  const typed = isMulti(p) ? undefined : d?.custom?.trim()
+  if (typed) return typed
+  return d?.pick && (!hasOptions(p) || isOption(p, d.pick)) ? d.pick : null
+}
+
+// Every open question's visibility under the drafts. Lowest number first: a parent always has the lower one.
+export function paneStates(list: readonly StatusQuestion[], drafts: Record<string, Draft> | undefined, currentId: string | null,
+  sent: readonly StatusQuestion[] = []): Map<string, Visibility> {
+  const open = new Map(list.filter(q => q.status === 'open').map(q => [q.id, q]))
+  const done = new Map(sent.map(q => [q.id, q]))
+  const states = new Map<string, Visibility>()
+  const stateOf = (q: StatusQuestion): Visibility => {
+    const server = visibilityOf(q)
+    if (server !== 'hidden') return server
+    let refined = false
+    let result: Visibility = 'shown'
+    for (const c of q.show_if ?? []) {
+      const p = open.get(c.id)
+      let verdict: Visibility = 'shown'   // a sent parent: the CLI has settled it, unless it holds the question
+      if (p) {
+        refined = true
+        verdict = states.get(p.id) ?? 'hidden'
+        if (verdict === 'shown') {
+          const a = countedAnswer(p, drafts?.[p.id], p.id === currentId)
+          verdict = a === null || isHold(a) ? 'hidden' : holds(p, a, c.any) ? 'shown' : 'not_needed'
+        }
+      } else if (isHold(done.get(c.id)?.answer ?? '')) verdict = 'hidden'
+      if (verdict === 'not_needed') return 'not_needed'
+      if (verdict === 'hidden') result = 'hidden'
+    }
+    // No open parent for the drafts to speak for: the CLI's word stands.
+    return refined ? result : server
+  }
+  for (const q of [...open.values()].sort((a, b) => a.n - b.n)) states.set(q.id, stateOf(q))
+  return states
+}
+
+export const paneVisibility = (q: StatusQuestion, list: readonly StatusQuestion[], drafts: Record<string, Draft> | undefined,
+  currentId: string | null, sent: readonly StatusQuestion[] = []): Visibility =>
+  paneStates(list.some(x => x.id === q.id) ? list : [...list, q], drafts, currentId, sent).get(q.id) ?? visibilityOf(q)
+
+// How many of a group's newest sent questions the list always holds.
+export const SENT_ROWS = 5
+
+// The rows of the list, and what Previous and Next move over, by number: the shown open questions, the group's newest
+// sent ones, the sent parents of any listed question, and the sent ones named in `pinned`.
+export function navList(list: readonly StatusQuestion[], history: readonly StatusQuestion[], group: string | null,
+  drafts: Record<string, Draft> | undefined, pinned: readonly (string | null)[], currentId: string | null): StatusQuestion[] {
+  const states = paneStates(list, drafts, currentId, history)
+  const mine = history.filter(h => isSent(h) && (h.group ?? UNGROUPED) === group)
+  const byId = new Map(mine.map(h => [h.id, h]))
+  const keep = new Set([...mine.slice(0, SENT_ROWS).map(h => h.id), ...pinned.flatMap(id => (id !== null && byId.has(id) ? [id] : []))])
+  const rows = [...list.filter(q => states.get(q.id) === 'shown'), ...mine.filter(h => keep.has(h.id))]
+  // Grows while it is walked, so a parent's parent joins too.
+  for (const row of rows) {
+    for (const c of row.show_if ?? []) {
+      const parent = byId.get(c.id)
+      if (parent && !keep.has(parent.id)) {
+        keep.add(parent.id)
+        rows.push(parent)
+      }
+    }
+  }
+  return rows.sort((a, b) => a.n - b.n)
+}
+
+// What a Send takes: the confirmed answers, and `current`'s (counted as confirmed) when it is given, leaving out a
+// question those answers do not themselves show.
+export function sendPairs(known: readonly StatusQuestion[], drafts: Record<string, Draft> | undefined,
+  current: StatusQuestion | null = null, sent: readonly StatusQuestion[] = []): [string, string][] {
+  const taken: Record<string, Draft> = Object.fromEntries(confirmedOf(drafts))
+  const answer = current && !taken[current.id] ? answerOf(current, drafts?.[current.id]) : null
+  if (current && answer !== null) taken[current.id] = { ...NO_DRAFT, confirmed: true, answer }
+  const states = paneStates(known, taken, null, sent)
+  return Object.entries(taken).flatMap(([id, d]): [string, string][] => ((states.get(id) ?? 'shown') === 'shown' && d.answer ? [[id, d.answer]] : []))
+}
+
+export type RowKind = 'sent' | 'ready' | 'open'
+
+// `ready`: the ids a Send would take now.
+export const kindOf = (q: StatusQuestion, ready: ReadonlySet<string>): RowKind =>
+  q.status !== 'open' ? 'sent' : ready.has(q.id) ? 'ready' : 'open'
+
+// The window of a long list around the row in view.
+export function listWindow(count: number, at: number, size: number) {
+  const start = clamp(at - 3, 0, Math.max(0, count - size))
+  return { start, end: Math.min(count, start + size) }
+}
+
+// "Asked because you chose "Add a limit" in Question 7." for a question an earlier answer brought up.
+export function asksBecause(q: StatusQuestion, open: readonly StatusQuestion[], history: readonly StatusQuestion[],
+  drafts: Record<string, Draft> | undefined, currentId: string | null): string | null {
+  const entries = new Map([...history, ...open].map(x => [x.id, x]))
+  const parts = (q.show_if ?? []).flatMap(c => {
+    const p = entries.get(c.id)
+    const answer = !p ? null : p.status === 'open' ? countedAnswer(p, drafts?.[p.id], p.id === currentId) : p.answer
+    const label = (p && answer ? partsOf(p, answer).find(x => c.any.includes(x)) : undefined) ?? (c.any.length === 1 ? c.any[0] : undefined)
+    return label ? [`"${label}" in Question ${c.id.slice(1)}`] : []
+  })
+  return parts.length > 0 ? `Asked because you chose ${parts.join(' and ')}.` : null
+}
+
+export const answerText = (q: StatusQuestion, answer: string) => partsOf(q, answer).join(', ')
+
+// What changing the sent question `q` to `answer` would do to its direct follow-ups.
+export function changeEffects(q: StatusQuestion, answer: string, open: readonly StatusQuestion[], history: readonly StatusQuestion[]): string[] {
+  const entries = new Map([...history, ...open].map(x => [x.id, x]))
+  const holdsNow = (c: ShowIf) => {
+    const p = entries.get(c.id)
+    return p !== undefined && isSent(p) && !isHold(p.answer ?? '') && holds(p, p.answer ?? '', c.any)
+  }
+  const says = (what: string, n: number) => [`Choosing "${answerText(q, answer)}" ${what} Question ${n}.`]
+  return [...entries.values()].sort((a, b) => a.n - b.n).flatMap(child => {
+    const own = child.show_if?.find(c => c.id === q.id)
+    if (!own || child.status === 'withdrawn') return []
+    const keeps = !isHold(answer) && holds(q, answer, own.any)
+    const gone = visibilityOf(child) === 'not_needed'
+    if (!gone && !keeps) return says('removes', child.n)
+    if (gone && keeps && (child.show_if ?? []).every(c => c.id === q.id || holdsNow(c))) return says('brings back', child.n)
+    return []
+  })
+}
+
+// The answer the change view would send: the typed text, else the picked option. Null: nothing picked.
+export function changeAnswerOf(q: StatusQuestion, c: ChangeDraft | undefined): string | null {
+  return (isMulti(q) ? undefined : c?.custom?.trim()) || c?.pick || null
+}
+
+// Whether `answer` differs from the sent one; a multi-select answer is a set.
+export function differs(q: StatusQuestion, answer: string): boolean {
+  const key = (a: string) => (isMulti(q) ? partsOf(q, a).sort().join(MULTI_SEP) : a)
+  return key(answer) !== key(q.answer ?? '')
+}
+
+// A sent question as drawn: the entry fetched in full (with its options) while it still describes the same answer.
+export function sentEntry(listed: StatusQuestion, full: StatusQuestion | undefined): StatusQuestion {
+  const same = full !== undefined && hasOptions(full) && full.status === listed.status && full.answered === listed.answered
+    && full.changed === listed.changed && (full.old_answers?.length ?? 0) === (listed.old_answers?.length ?? 0)
+  return same ? { ...full, visibility: listed.visibility } : listed
+}
 
 // -- compaction -----------------------------------------------------------------------------------
 
@@ -750,10 +920,12 @@ export const groupKey = (taskId: string, group: string) => `${taskId}\n${group}`
 // What `orch status --json` calls the questions that have no group.
 export const UNGROUPED = '(ungrouped)'
 
-// The group being answered: the one the person picked while it still has open questions, else the data's first.
-export function activeGroupOf(t: StatusTask, picked: string | null): string | null {
+// The group being answered: that of a question opened from History (`pinned`), else the one the person picked while it
+// still has open questions, else the data's first.
+export function activeGroupOf(t: StatusTask, picked: string | null, pinned: string | null = null): string | null {
   const qq = t.questions
   if (!qq) return null
+  if (pinned !== null) return pinned
   const open = (label: string) => qq.groups.some(g => g.label === label && g.counts.open > 0)
   return picked !== null && open(picked) ? picked : qq.open_group
 }
@@ -761,12 +933,16 @@ export function activeGroupOf(t: StatusTask, picked: string | null): string | nu
 // The active group's open questions: the status block's own, or the ones fetched for that group. An entry drawn
 // without its options (a long list's tail) is replaced by its full entry once one was fetched for it.
 export function openListOf(t: StatusTask, picked: string | null, fetched: Record<string, StatusQuestion[]>,
-  full: Record<string, StatusQuestion> = {}): StatusQuestion[] {
+  full: Record<string, StatusQuestion> = {}, pinned: string | null = null): StatusQuestion[] {
   const qq = t.questions
-  const label = activeGroupOf(t, picked)
+  const label = activeGroupOf(t, picked, pinned)
   if (!qq || label === null) return []
   const list = label === qq.open_group ? qq.open : fetched[groupKey(t.id, label)] ?? []
-  return list.map(e => (hasOptions(e) ? e : full[groupKey(t.id, e.id)] ?? e))
+  // The fetched entry stands in only for the same status; what is shown and what was answered before stay the list's.
+  return list.map(e => {
+    const f = hasOptions(e) ? undefined : full[groupKey(t.id, e.id)]
+    return f && f.status === e.status ? { ...f, visibility: e.visibility, old_answers: e.old_answers?.length ? e.old_answers : f.old_answers } : e
+  })
 }
 
 // Where `--question-skip` should start to give the open question and the next one their options: the index in the
@@ -778,10 +954,13 @@ export function skipFor(list: readonly StatusQuestion[], order: readonly string[
   return lacking.length === 0 ? null : Math.min(...lacking)
 }
 
-// The open question: the wanted one while it is not confirmed, else the first still to ask.
-export function pickCurrent(order: readonly string[], drafts: Record<string, Draft> | undefined, wanted: string | null): string | null {
-  if (wanted !== null && order.includes(wanted) && !drafts?.[wanted]?.confirmed) return wanted
-  return nextInQueue(order, drafts, null)
+// The question in view: the wanted row while it is listed (a sent one only when the person went to it, `viewing`),
+// else the first open one still to ask.
+export function pickCurrent(nav: readonly StatusQuestion[], drafts: Record<string, Draft> | undefined, wanted: string | null,
+  viewing: string | null = null): string | null {
+  const row = nav.find(q => q.id === wanted)
+  if (row && (row.status === 'open' || row.id === viewing)) return row.id
+  return nextInQueue(nav.filter(q => q.status === 'open').map(q => q.id), drafts, null)
 }
 
 // -- model helpers --------------------------------------------------------------------------------
