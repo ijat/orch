@@ -2,6 +2,7 @@
 status` / `list --json` over records."""
 import json
 import os
+import shutil
 import unittest
 from unittest import mock
 
@@ -319,6 +320,12 @@ class Notices(StoreBase):
 
 class Verbs(StoreBase):
     EMPTY = '{"v":1,"sessions":"unknown","agents":[],"unmanaged":null,"unreadable":[]}\n'
+
+    def setUp(self):
+        super().setUp()
+        sessions = os.path.join(self.usage_home, "sessions")    # an empty registry: the sessions are unknown
+        shutil.rmtree(sessions)
+        os.makedirs(sessions)
 
     def test_list_of_nothing(self):
         out, err = self.ok("project-agents", "list", "--json")

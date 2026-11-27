@@ -3,22 +3,29 @@
     orch project-agents status [ID]     one line per record
     orch project-agents list --json     every record, with what is derived from it
 
-Neither reads Claude Code's session files or calls a terminal yet, so `list` reports the sessions as unknown.
+`list` adds what Claude Code's session files say (sessionfacts.py): "sessions" is `ok` or `unknown`, each agent is
+live or not (null when unknown) and `twin` or not, and "unmanaged" lists the live sessions that are no agent's.
+Neither verb calls a terminal.
 """
 import json
 
-from . import pa_store
+from . import pa_store, sessionfacts
 from .paths import OrchError
 
 
-def _derived(rec):
-    return {"shown": pa_store.shown_state(rec), "twin": False, "live": None, "close_blocked": rec.get("close_blocked")}
+def _derived(rec, facts, live):
+    return {"shown": pa_store.shown_state(rec), "twin": rec["session_id"] in facts.twins,
+            "live": rec["session_id"] in live if facts.state == sessionfacts.OK else None,
+            "close_blocked": rec.get("close_blocked")}
 
 
 def cmd_list(ns):
     records, unreadable = pa_store.load_records()
-    agents = [dict(records[i], derived=_derived(records[i])) for i in sorted(records)]
-    print(json.dumps({"v": 1, "sessions": "unknown", "agents": agents, "unmanaged": None, "unreadable": unreadable},
+    facts = sessionfacts.read()
+    live = {entry.session_id for entry in facts.live}
+    agents = [dict(records[i], derived=_derived(records[i], facts, live)) for i in sorted(records)]
+    print(json.dumps({"v": 1, "sessions": facts.state, "agents": agents,
+                      "unmanaged": sessionfacts.unmanaged(facts, records), "unreadable": unreadable},
                      separators=(",", ":")))
     return 0
 

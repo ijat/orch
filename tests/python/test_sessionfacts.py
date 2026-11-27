@@ -1,0 +1,264 @@
+"""Session facts from Claude Code's registry files: live, twins, unknown, the unmanaged sessions of a repo's main
+checkout, and what `orch project-agents list --json` adds from them. The liveness functions are mocked."""
+import contextlib
+import json
+import os
+import shutil
+import unittest
+from unittest import mock
+
+import pa_testbase as base
+from pa_testbase import record
+
+from orchlib import merge, pa_store as store, sessionfacts, usage
+
+MAIN, OTHER, TWIN, KEYED = ["11111111-1111-4111-8111-%012d" % n for n in (1, 2, 3, 6)]
+STARTED = 1767225600.0    # the fixtures' startedAt, in seconds
+PIDS = (99990001, 99990002, 99990003, 99990004)
+
+
+@contextlib.contextmanager
+def alive(*pids, started=0.0, ps=True):
+    """Only `pids` are live, each process started at `started`; with ps=False their start times cannot be read."""
+    with mock.patch.object(usage, "pid_alive", lambda pid: pid in pids), \
+            mock.patch.object(usage, "proc_starts",
+                              lambda asked: {p: started for p in asked if p in pids} if ps else None):
+        yield
+
+
+class Registry(base.PABase):
+    def setUp(self):
+        super().setUp()
+        self.sessions = os.path.join(self.usage_home, "sessions")
+
+    def clear(self):
+        shutil.rmtree(self.sessions)
+        os.makedirs(self.sessions)
+
+    def put(self, number, drop=(), file=None, **fields):
+        """Write `<number>.json`, an entry for pid `number`; `fields` replace its keys, `drop` removes some."""
+        entry = {"pid": number, "sessionId": MAIN, "cwd": "/tmp/x/main", "startedAt": int(STARTED * 1000),
+                 "name": "probe"}
+        entry.update(fields)
+        for key in drop:
+            del entry[key]
+        with open(os.path.join(self.sessions, file or "%d.json" % number), "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(entry, fh)
+
+    def ids(self, facts):
+        return sorted(e.session_id for e in facts.live)
+
+
+class Read(Registry):
+    def test_the_fixture_registry(self):
+        with alive(*PIDS):
+            facts = sessionfacts.read()
+        self.assertEqual(facts.state, "ok")
+        self.assertEqual(self.ids(facts), [MAIN, OTHER, TWIN, TWIN])
+        self.assertEqual(facts.twins, frozenset([TWIN]))
+        first = [e for e in facts.live if e.session_id == MAIN]
+        self.assertEqual(first, [sessionfacts.Entry(99990001, MAIN, "/tmp/x/main", "probe")])
+
+    def test_the_key_file_is_never_opened(self):
+        key = os.path.join(self.sessions, "99990006.abc123.key")
+        self.assertTrue(os.path.isfile(key))
+        real_open = open
+
+        def guarded(path, *args, **kwargs):
+            if str(path).endswith(".key"):
+                raise AssertionError("a .key file was opened")
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch("builtins.open", guarded):
+            with self.assertRaises(AssertionError):
+                sessionfacts._entry(key)    # the guard bites when the file is read
+            with alive(99990006, *PIDS):
+                self.assertNotIn(KEYED, self.ids(sessionfacts.read()))
+
+    def test_only_live_entries_count_and_a_twin_needs_two(self):
+        with alive(99990001, 99990003):
+            facts = sessionfacts.read()
+        self.assertEqual((self.ids(facts), facts.twins), ([MAIN, TWIN], frozenset()))
+        with alive():
+            self.assertEqual(sessionfacts.read(), sessionfacts.Facts("ok", (), frozenset()))
+
+    def test_the_same_pid_twice_is_no_twin(self):
+        self.clear()
+        self.put(101)
+        self.put(101, file="copy.json")
+        with alive(101):
+            self.assertEqual(sessionfacts.read().twins, frozenset())
+
+    def test_a_reused_pid_is_not_the_session(self):
+        self.clear()
+        self.put(101)
+        with alive(101, started=STARTED + usage.START_SLACK):
+            self.assertEqual(len(sessionfacts.read().live), 1)
+        with alive(101, started=STARTED + usage.START_SLACK + 1):
+            self.assertEqual(sessionfacts.read().live, ())
+
+    def test_without_startedAt_or_ps_the_pid_alone_decides(self):
+        self.clear()
+        self.put(101, drop=("startedAt",))
+        with alive(101, started=STARTED + 100):
+            self.assertEqual(len(sessionfacts.read().live), 1)
+        self.put(101)
+        with alive(101, ps=False):
+            self.assertEqual(len(sessionfacts.read().live), 1)
+        with alive(ps=False):
+            self.assertEqual(sessionfacts.read().live, ())
+
+    def test_an_unusable_entry_is_skipped(self):
+        self.clear()
+        self.put(101)
+        bad = [{"sessionId": "not-a-uuid"}, {"sessionId": MAIN + "\n"}, {"sessionId": 5}, {"cwd": "rel/dir"},
+               {"cwd": ""}, {"cwd": None}, {"cwd": "/tmp/\0x"}, {"cwd": "/tmp/\ud800"}, {"pid": "102"},
+               {"pid": True}, {"pid": 0}, {"pid": -1}, {"startedAt": 10 ** 400}]
+        for n, fields in enumerate(bad):
+            self.put(200 + n, **dict({"sessionId": OTHER}, **fields))
+        for key in ("pid", "sessionId", "cwd"):
+            self.put(300, drop=(key,), file="no-%s.json" % key)
+        os.makedirs(os.path.join(self.sessions, "dir.json"))
+        for name, text in (("list.json", "[1]"), ("text.json", '"x"'), ("deep.json", "[" * 100000)):
+            with open(os.path.join(self.sessions, name), "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(text)
+        everyone = [101, 102, 0, -1, 300] + list(range(200, 200 + len(bad)))
+        with alive(*everyone):
+            facts = sessionfacts.read()
+        self.assertEqual((facts.state, self.ids(facts)), ("ok", [MAIN]))
+
+    def test_the_name(self):
+        self.clear()
+        self.put(101, drop=("name",))
+        self.put(102, name=7)
+        self.put(103, name="a\x1b[2J\n‮b" + "c" * 300)
+        with alive(101, 102, 103):
+            names = [e.name for e in sessionfacts.read().live]
+        self.assertEqual(names[:2], ["", ""])
+        self.assertEqual(names[2], ("a[2Jb" + "c" * 300)[:200])
+
+    def test_unknown(self):
+        unknown = sessionfacts.Facts("unknown", (), frozenset())
+        self.clear()
+        with alive(*PIDS):
+            self.assertEqual(sessionfacts.read(), unknown)    # empty
+            with open(os.path.join(self.sessions, "99990005.json"), "w", encoding="utf-8", newline="\n") as fh:
+                fh.write("{")
+            self.assertEqual(sessionfacts.read(), unknown)    # only unparsable files
+            self.put(99990001, sessionId="x")
+            self.assertEqual(sessionfacts.read(), unknown)    # nothing usable: a changed format is not "no sessions"
+            shutil.rmtree(self.sessions)
+            self.assertEqual(sessionfacts.read(), unknown)    # no directory
+
+    def test_a_home_with_pattern_characters(self):
+        home = os.path.join(self.tmp, "a[1]*")
+        os.makedirs(os.path.join(home, "sessions"))
+        self.sessions = os.path.join(home, "sessions")
+        self.put(101)
+        with mock.patch.dict(os.environ, {"ORCH_USAGE_HOME": home}), alive(101):
+            self.assertEqual(self.ids(sessionfacts.read()), [MAIN])
+
+
+class Unmanaged(Registry):
+    def setUp(self):
+        super().setUp()
+        self.repo = self.make_repo()
+        self.clear()
+
+    def found(self, records=None, repo=None):
+        with alive(*range(100, 120)):
+            got = sessionfacts.unmanaged_in_main_checkout(repo or self.repo, records or {})
+        return None if got is None else sorted(s["session_id"] for s in got)
+
+    def test_a_session_in_the_repo_is_listed_until_a_record_names_it(self):
+        self.put(101, cwd=self.repo)
+        with alive(101):
+            self.assertEqual(sessionfacts.unmanaged_in_main_checkout(self.repo, {}),
+                             [{"session_id": MAIN, "name": "probe", "cwd": self.repo}])
+        rec = record(1, session_id=MAIN)
+        self.assertEqual(self.found({rec["id"]: rec}), [])
+        other = record(1)    # its owners and root are other sessions' ids, not this one's
+        self.assertEqual(self.found({other["id"]: other}), [MAIN])
+
+    def test_where_the_session_is(self):
+        sub = os.path.join(self.repo, "src", "deep")
+        os.makedirs(sub)
+        inside = os.path.join(self.repo, ".claude", "worktrees", "pa-x")
+        outside = os.path.join(self.tmp, "side")
+        self.git(self.repo, "worktree", "add", "-q", inside, "-b", "pa/x")
+        self.git(self.repo, "worktree", "add", "-q", outside, "-b", "side")
+        os.makedirs(os.path.join(inside, "sub"))
+        cases = [(self.repo, True), (sub, True), (os.path.join(self.repo, "gone"), True), (inside, False),
+                 (os.path.join(inside, "sub"), False), (outside, False), (self.tmp, False),
+                 (self.make_repo("elsewhere"), False), (self.repo + "-sibling", False)]
+        for cwd, listed in cases:
+            self.put(101, cwd=cwd)
+            self.assertEqual(self.found(), [MAIN] if listed else [], cwd)
+
+    def test_a_link_to_the_repo_counts(self):
+        if os.name == "nt":
+            self.skipTest("symlinks need a privilege on Windows")
+        link = os.path.join(self.tmp, "link")
+        os.symlink(self.repo, link)
+        self.put(101, cwd=link)
+        self.assertEqual(self.found(), [MAIN])
+        self.assertEqual(self.found(repo=link), [MAIN])
+
+    def test_a_twin_is_listed_once(self):
+        self.put(101, cwd=self.tmp)    # the first entry is elsewhere
+        self.put(102, cwd=self.repo)
+        self.put(103, cwd=self.repo)
+        with alive(101, 102, 103):
+            got = sessionfacts.unmanaged_in_main_checkout(self.repo, {})
+        self.assertEqual(got, [{"session_id": MAIN, "name": "probe", "cwd": self.repo}])
+
+    def test_an_unknown_registry_is_none(self):
+        self.assertIsNone(self.found())
+
+    def test_a_git_failure_is_none(self):
+        self.put(101, cwd=self.repo)
+        self.assertIsNone(self.found(repo=os.path.join(self.tmp, "nowhere")))
+        with mock.patch.object(merge, "_exec", return_value=(124, "", "git timed out")) as run:
+            self.assertIsNone(self.found())
+        self.assertEqual(run.call_args[0][1], 10)
+        self.assertEqual(run.call_args[0][0][3:], ["worktree", "list", "--porcelain"])
+
+    def test_the_callers_git_variables_do_not_redirect_it(self):
+        self.put(101, cwd=self.repo)
+        other = self.make_repo("elsewhere")
+        with mock.patch.dict(os.environ, {"GIT_DIR": os.path.join(other, ".git")}):
+            self.assertEqual(self.found(), [MAIN])
+
+
+class Listing(Registry):
+    def list(self):
+        return json.loads(self.ok("project-agents", "list", "--json")[0])
+
+    def put_records(self):
+        with store.lock():
+            for rec in (record(1, session_id=MAIN), record(2, session_id=TWIN), record(3)):
+                store.write_record(rec)
+
+    def test_list_says_who_is_live_who_is_a_twin_and_who_is_unmanaged(self):
+        self.put_records()
+        with alive(*PIDS):
+            got = self.list()
+        self.assertEqual(got["sessions"], "ok")
+        self.assertEqual([(a["derived"]["live"], a["derived"]["twin"]) for a in got["agents"]],
+                         [(True, False), (True, True), (False, False)])
+        self.assertEqual(got["unmanaged"], [{"session_id": OTHER, "name": "probe", "cwd": "/tmp/x/other"}])
+
+    def test_list_with_an_unknown_registry(self):
+        self.put_records()
+        self.clear()
+        got = self.list()
+        self.assertEqual((got["sessions"], got["unmanaged"]), ("unknown", None))
+        self.assertEqual([(a["derived"]["live"], a["derived"]["twin"]) for a in got["agents"]], [(None, False)] * 3)
+
+    def test_nothing_live_is_not_unknown(self):
+        got = self.list()    # unmocked: the fixtures' pids belong to no process
+        self.assertEqual((got["sessions"], got["unmanaged"]), ("ok", []))
+
+
+if __name__ == "__main__":
+    unittest.main()
