@@ -41,7 +41,7 @@ class LessonBase(core.Base):
 
     def write(self, path, text):
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as fh:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
 
     def check(self, code=0):
@@ -157,7 +157,7 @@ class TestCheck(LessonBase):
 
     def test_a_hand_edited_index_fails(self):
         self.clean_global()
-        with open(os.path.join(self.root, "LESSONS.md"), "a", encoding="utf-8") as fh:
+        with open(os.path.join(self.root, "LESSONS.md"), "a", encoding="utf-8", newline="\n") as fh:
             fh.write("- 2026-03-09 · planner · sneaked in → lessons/none.md\n")
         out = self.check(1)
         self.assertIn("global: LESSONS.md differs from the files", out)
@@ -410,7 +410,7 @@ class TestMigrate(LessonBase):
 
     def summaries(self, data, name="summaries.json"):
         path = os.path.join(self.tmp, name)
-        with open(path, "w", encoding="utf-8") as fh:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
             json.dump(data, fh)
         return path
 
@@ -722,7 +722,7 @@ class TestCiteAndUsage(LessonBase):
     def guard_log(self, *recs):
         d = os.path.join(self.home, ".claude", "orch-data", "logs")
         os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, "tier-guard.jsonl"), "w") as fh:
+        with open(os.path.join(d, "tier-guard.jsonl"), "w", encoding="utf-8", newline="\n") as fh:
             for r in recs:
                 fh.write(json.dumps(r) + "\n")
 

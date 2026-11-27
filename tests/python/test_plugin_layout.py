@@ -42,7 +42,7 @@ def instruction_files():
             glob.glob(os.path.join(AGENTS_DIR, "*.md"))):
         if os.path.isfile(path) and "__pycache__" not in path and not path.endswith(".DS_Store"):
             with open(path, encoding="utf-8") as fh:
-                out.append((os.path.relpath(path, PLUGIN), fh.read()))
+                out.append((os.path.relpath(path, PLUGIN).replace(os.sep, "/"), fh.read()))
     return out
 
 
@@ -161,7 +161,7 @@ class Layout(unittest.TestCase):
 
     def test_agents_are_rendered_from_roles(self):
         r = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "build-agents.py"), ROLES_DIR, AGENTS_DIR,
-                            "--check"], capture_output=True, text=True)
+                            "--check"], capture_output=True, encoding="utf-8", errors="replace")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 

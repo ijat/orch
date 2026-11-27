@@ -8,18 +8,31 @@ root="${ORCH_DIR:-${ORCH_DATA:-$HOME/.claude/orch-data}/tasks}"
 out="$root/ACTIVE.md"
 [ "${1:-}" = "--stdout" ] && out=/dev/stdout
 [ "${1:-}" = "-h" ] && { sed -n 2,3p "$0"; exit 0; }
-py=$(command -v python3 || command -v python || echo python3)  # Windows installs often name it python
+# The interpreter: POSIX python3 with no probe; Git Bash on Windows the first of python3, python, py -3 that runs
+# (the Microsoft Store python3 stub does not). Prints the command (may be "py -3"); fails when none works.
+find_python() {
+  case $(uname -s 2>/dev/null) in
+  MINGW*|MSYS*|CYGWIN*)
+    for c in python3 python "py -3"; do
+      if $c -c 'import sys; sys.exit(sys.version_info < (3, 9))' >/dev/null 2>&1; then echo "$c"; return 0; fi
+    done
+    return 1 ;;
+  *) command -v python3 ;;
+  esac
+}
+py=$(find_python) || { echo "orch-index.sh: no working Python 3.9+ found (tried python3, python, py -3)" >&2; exit 127; }
 
 generate() {
-  body=$("$py" -I - "$root" <<'PY'
+  body=$($py -I - "$root" <<'PY'
 import sys, os, re, glob, time, datetime
+sys.stdout.reconfigure(encoding="utf-8", newline="\n")   # not the ANSI code page / CRLF of a Windows pipe
 root = sys.argv[1]
 ENUM = {"planning","awaiting_approval","implementing","reviewing","awaiting_merge","paused_usage_limit","paused_user","done","abandoned"}
 TERMINAL = {"done","abandoned","merged"}
 rows = []
 for sf in sorted(glob.glob(os.path.join(root, "*", "*", "status.md"))):
     d = os.path.dirname(sf); repo = os.path.basename(os.path.dirname(d)); slug = os.path.basename(d)
-    txt = open(sf, errors="replace").read()
+    txt = open(sf, encoding="utf-8", errors="replace").read()
     def field(k):
         m = re.search(r"^- %s:\s*(.*)$" % k, txt, re.M)
         return m.group(1).strip() if m else ""
@@ -37,7 +50,7 @@ for sf in sorted(glob.glob(os.path.join(root, "*", "*", "status.md"))):
     log = os.path.join(d, "log.md")
     last = ""
     if os.path.exists(log):
-        ls = [l.strip() for l in open(log, errors="replace") if l.strip().startswith("-")]
+        ls = [l.strip() for l in open(log, encoding="utf-8", errors="replace") if l.strip().startswith("-")]
         last = ls[-1].lstrip("- ").replace("|", "/")[:140] if ls else ""
     mt = max(os.path.getmtime(p) for p in (sf, log) if os.path.exists(p))
     age = (time.time() - mt) / 86400

@@ -103,12 +103,14 @@ class MemoryBase(unittest.TestCase):
 
     def write(self, path, text):
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as fh:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
 
     def transcript(self, sid, ts, memory_loaded, folder=None, cwd=None):
-        line = INSTRUCTIONS_LINE.replace("{CLAUDE_HOME}", self.ch).replace("{PROJECT}", cwd or self.proj) \
-            .replace("{FOLDER}", os.path.basename(folder or self.folder)).replace("{TS}", ts)
+        def esc(text):                                                  # a Windows path holds backslashes: JSON-escape it
+            return json.dumps(text)[1:-1]
+        line = INSTRUCTIONS_LINE.replace("{CLAUDE_HOME}", esc(self.ch)).replace("{PROJECT}", esc(cwd or self.proj)) \
+            .replace("{FOLDER}", esc(os.path.basename(folder or self.folder))).replace("{TS}", ts)
         o = json.loads(line)
         if not memory_loaded:
             o["attachment"]["files"] = [f for f in o["attachment"]["files"] if f["type"] != "AutoMem"]
@@ -277,7 +279,7 @@ class TestClearRestore(MemoryBase):
         self.refuse(1, "memory", "restore", "nope")
         self.ok("memory", "clear", "--project", self.proj, "--reason", "x")
         name = os.listdir(self.backups())[0]
-        with open(os.path.join(self.backups(), name, "complete.md"), "a") as fh:
+        with open(os.path.join(self.backups(), name, "complete.md"), "a", encoding="utf-8", newline="\n") as fh:
             fh.write("tampered")
         self.refuse(2, "memory", "restore", name)
         self.assertEqual(os.listdir(self.mem), [])
@@ -301,12 +303,14 @@ class TestSwitch(MemoryBase):
         self.assertEqual(data["env"]["API_TOKEN"], SECRET)
         self.assertIs(data["autoMemoryEnabled"], False)
         self.assertIn('\n    "env"', text)                       # the file's own indent is kept
-        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        if os.name != "nt":   # Windows keeps no POSIX mode bits (only a read-only flag)
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
         out, err = self.ok("memory", "auto-on", "--project", self.proj)
         self.assertNotIn(SECRET, out + err)
         data = self.load(path)
         self.assertEqual(list(data), ["env", "model", "permissions"])
-        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        if os.name != "nt":   # Windows keeps no POSIX mode bits (only a read-only flag)
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
 
     def test_auto_off_creates_the_local_file_and_global_writes_claude_home(self):
         self.ok("memory", "auto-off", "--project", self.proj)

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import shexec
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORKTREE = os.path.dirname(os.path.dirname(HERE))
@@ -25,7 +26,7 @@ def tree_hash(root):
             p = os.path.join(d, name)
             h.update(os.path.relpath(p, root).encode() + b"\0")
             if os.path.islink(p):
-                h.update(b"L" + os.readlink(p).encode())
+                h.update(b"L" + shexec.readlink(p).encode())
             elif os.path.isfile(p):
                 with open(p, "rb") as fh:
                     h.update(fh.read())
@@ -68,8 +69,8 @@ class LiveRule(unittest.TestCase):
         return e
 
     def run_bin(self, plugin_root, script, *argv, **env):
-        return subprocess.run([os.path.join(plugin_root, "bin", script)] + list(argv), env=self.env(**env),
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+        return subprocess.run(shexec.argv([os.path.join(plugin_root, "bin", script)] + list(argv)), env=self.env(**env),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace", timeout=60)
 
     def role(self, plugin_root, **env):
         return self.run_bin(plugin_root, "orch", "-t", "t/x", "role", "planner", "in_progress", "--note", "n", **env)
@@ -89,7 +90,7 @@ class LiveRule(unittest.TestCase):
         self.assertEqual(tree_hash(self.data), before, "a dev copy wrote under orch-data")
         r = self.session_start(plugin_root)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(os.readlink(self.pointer), self.fixture)
+        self.assertEqual(shexec.readlink(self.pointer), self.fixture)
         self.assertEqual(tree_hash(self.data), before, "a dev copy's session start wrote under orch-data")
 
     def test_the_worktree_is_a_dev_copy(self):
@@ -112,19 +113,22 @@ class LiveRule(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         r = self.role(v1)
         self.assertEqual(r.returncode, 0, r.stderr)
-        with open(os.path.join(self.data, "tasks", "t", "x", "status.md")) as fh:
+        with open(os.path.join(self.data, "tasks", "t", "x", "status.md"), encoding="utf-8") as fh:
             self.assertIn("| planner | in_progress |", fh.read())
         r = self.session_start(v1)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertTrue(os.path.islink(self.pointer))
-        self.assertEqual(os.readlink(self.pointer), v1)
+        if os.name == "nt":   # a directory junction there: a symlink would need Developer Mode or a privilege
+            self.assertTrue(os.path.isjunction(self.pointer))
+        else:
+            self.assertTrue(os.path.islink(self.pointer))
+        self.assertEqual(shexec.readlink(self.pointer), v1)
         self.assertTrue(os.path.isfile(os.path.join(self.data, "tasks", "ACTIVE.md")))
         # a second version replaces the link and leaves the first dir untouched
         v1_hash = tree_hash(v1)
         v2 = copy_plugin(os.path.join(self.cache, "ba9876543210"))
         r = self.session_start(v2)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(os.readlink(self.pointer), v2)
+        self.assertEqual(shexec.readlink(self.pointer), v2)
         self.assertEqual(tree_hash(v1), v1_hash)
         self.assertEqual([n for n in os.listdir(self.data) if n.startswith("plugin")], ["plugin"])  # no temp link left
 
@@ -132,7 +136,7 @@ class LiveRule(unittest.TestCase):
         v1 = copy_plugin(os.path.join(self.cache, "0123456789ab"))
         r = self.run_bin(v1, "orch-session-start.sh", PLUGIN)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(os.readlink(self.pointer), self.fixture)
+        self.assertEqual(shexec.readlink(self.pointer), self.fixture)
 
     def test_dev_copy_with_orch_dir_writes_there_and_never_moves_the_pointer(self):
         scratch2 = os.path.join(self.tmp, "scratch2")
@@ -142,12 +146,12 @@ class LiveRule(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         r = self.role(PLUGIN, ORCH_DIR=scratch2)
         self.assertEqual(r.returncode, 0, r.stderr)
-        with open(os.path.join(scratch2, "t", "x", "status.md")) as fh:
+        with open(os.path.join(scratch2, "t", "x", "status.md"), encoding="utf-8") as fh:
             self.assertIn("| planner | in_progress |", fh.read())
         for env in ({"ORCH_DIR": scratch2}, {"ORCH_DATA": os.path.join(self.tmp, "data2")}):
             r = self.session_start(PLUGIN, **env)
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertEqual(os.readlink(self.pointer), self.fixture)
+            self.assertEqual(shexec.readlink(self.pointer), self.fixture)
         self.assertFalse(os.path.lexists(os.path.join(self.tmp, "data2", "plugin")))
         self.assertEqual(tree_hash(self.data), before)
 
@@ -164,7 +168,7 @@ class LiveRule(unittest.TestCase):
         # control: the installed copy does record it
         r = self.run_bin(v1, "orch", "resume", "t/x", CLAUDE_CODE_SESSION_ID=SID)
         self.assertEqual(r.returncode, 0, r.stderr)
-        with open(status) as fh:
+        with open(status, encoding="utf-8") as fh:
             self.assertIn(SID, fh.read())
 
 

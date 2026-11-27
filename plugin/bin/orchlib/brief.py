@@ -5,7 +5,6 @@ import glob
 import os
 import re
 import shlex
-import shutil
 import sys
 
 from . import cli
@@ -20,7 +19,8 @@ from . import policy as pol
 from . import questions as qs
 from . import status as st
 from . import tiers
-from .paths import BIN_DIR, OrchError, TaskLock, orch_root, require_write_allowed, task_names, write_atomic
+from .paths import exec_path_dirs, expanduser, native, user_home, which
+from .paths import BIN_DIR, OrchError, TaskLock, decode_text, orch_root, require_write_allowed, task_names, write_atomic
 
 SUPERSEDE_RE = re.compile(r"restat|replaces|replaced|supersed|\bnew block\b", re.I)
 NO_WORKTREE = ("not yet created", "unknown", "removed after merge")
@@ -57,7 +57,7 @@ def target_plan(c, ns):
     """(path, milestone or None) of the document a planner revises or a plan reviewer reviews: --plan; in a program the
     current milestone's plan when it exists, else roadmap.md; in a single-plan task plan.md."""
     if ns.plan:
-        return os.path.abspath(os.path.expanduser(ns.plan)), None
+        return os.path.abspath(expanduser(ns.plan)), None
     if c.program:
         if c.ms is not None:
             hits = [h for h in sorted(glob.glob(os.path.join(glob.escape(c.task_dir), "m%02d-*" % c.ms))) if os.path.isdir(h)]
@@ -83,7 +83,7 @@ def load_ctx(ns, infer=False, target=False):
         c.plan_path, c.target_ms = target_plan(c, ns)
         c.review_dir = os.path.dirname(c.plan_path)
     elif ns.plan:
-        c.plan_path = os.path.abspath(os.path.expanduser(ns.plan))
+        c.plan_path = os.path.abspath(expanduser(ns.plan))
         if c.program:
             c.review_dir = os.path.dirname(c.plan_path)
     elif c.program:
@@ -121,17 +121,27 @@ def work_dir(c):
 
 def to_worktree(c, path):
     rel = pl.relative_to(path, c.repo_path) if c.repo_path != "unknown" else None
-    return os.path.join(c.wt, rel) if (rel and c.wt) else path
+    return os.path.join(c.wt, native(rel)) if (rel and c.wt) else path
+
+
+def which_orch():
+    """The `orch` a shell would run. Windows: the extensionless launcher on PATH too (shutil.which wants an extension)."""
+    if os.name == "nt":
+        for d in exec_path_dirs():      # never the current directory (exec_path_dirs)
+            p = os.path.join(d, "orch")
+            if os.path.isfile(p):
+                return p
+    return which("orch")
 
 
 def orch_cli():
     """`orch` when PATH resolves to the copy writing this brief (D3), else that copy's absolute path, shell-quoted only
     when it needs it: a dev session's PATH holds the installed copy first, which lacks newer verbs."""
     mine = os.path.join(BIN_DIR, "orch")
-    found = shutil.which("orch")
+    found = which_orch()
     if found and os.path.realpath(found) == os.path.realpath(mine):
         return "orch"
-    return shlex.quote(mine)
+    return shlex.quote(mine.replace("\\", "/"))        # the role's shell is bash: a quoted `C:\x` would not run, `C:/x` does
 
 
 def orch_head(c):
@@ -165,7 +175,7 @@ def read_extra(path):
         raise OrchError("cannot read --extra %s: %s" % (path, exc), 1)
     if len(data) > EXTRA_LIMIT:
         raise OrchError("--extra %s is larger than %d bytes" % (path, EXTRA_LIMIT), 1)
-    return data.decode("utf-8", "surrogateescape").rstrip("\n")
+    return decode_text(data).rstrip("\n")
 
 
 def section(title, body):
@@ -280,7 +290,7 @@ def rel_fields(c, text):
     if mode is None:
         return text
     roots = [r for r in ((c.wt if mode == "wt" else None), c.repo_path if c.repo_path != "unknown" else None) if r]
-    home = os.path.expanduser("~").rstrip("/") + "/"
+    home = user_home().rstrip("/\\") + "/"
     lines = text.split("\n")
     mask = pl.fence_mask(lines)
     cur = None
@@ -295,7 +305,7 @@ def rel_fields(c, text):
         if cur in ("files", "context"):
             l = re.sub(BOUNDARY + r"~/", lambda _: home, l)
             for r in roots:
-                l = re.sub(BOUNDARY + re.escape(r.rstrip("/") + "/"), "", l)
+                l = re.sub(BOUNDARY + re.escape(r.rstrip("/\\")) + (r"[/\\]" if os.sep != "/" else "/"), "", l)
             lines[i] = l
     return "\n".join(lines)
 
@@ -357,13 +367,13 @@ def where_text(c, role, tier, escalation, steps, extra_lines=()):
         if sk and not re.match(r"^none\b", sk, re.I):
             path = sk.split()[0].strip("`")
             if not os.path.isabs(path):
-                path = os.path.join(c.task_dir, path)
+                path = os.path.join(c.task_dir, native(path))
             out.append("- sketch for step %s (non-binding): %s%s" % (s.id, path, "" if os.path.exists(path) else " (missing)"))
         gd = s.field_text("guide")
         if gd and not re.match(r"^none\b", gd, re.I):
             path = gd.split()[0].strip("`")
             if not os.path.isabs(path):
-                path = os.path.join(os.path.dirname(c.plan_path), path)
+                path = os.path.join(os.path.dirname(c.plan_path), native(path))
             out.append("- guide for step %s (the planner's map of the pattern to copy; read it first, work its Checklist): %s%s"
                        % (s.id, path, "" if os.path.exists(path) else " (missing)"))
     out.append("- role row: %s" % role)

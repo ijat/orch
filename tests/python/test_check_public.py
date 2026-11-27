@@ -7,6 +7,8 @@ import sys
 import tempfile
 import unittest
 
+import shexec
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 CHECK = os.path.join(REPO, "scripts", "check-public.py")
@@ -44,14 +46,14 @@ class Fixture(unittest.TestCase):
 
     def git(self, *args, cwd=None, check=True):
         res = subprocess.run(["git"] + list(args), cwd=cwd or self.repo, env=self.env(), stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, universal_newlines=True)
+                             stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
         if check and res.returncode != 0:
             self.fail("git %s: %s" % (args[0], res.stderr.strip()[:200]))
         return res
 
     def write(self, path, text, binary=False):
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "wb" if binary else "w") as fh:
+        with open(path, "wb" if binary else "w", **({} if binary else {"encoding": "utf-8", "newline": "\n"})) as fh:
             fh.write(text)
 
     def commit(self, files=None, message="update", remove=()):
@@ -68,7 +70,7 @@ class Fixture(unittest.TestCase):
         if deny:
             argv += ["--denylist", self.deny]
         return subprocess.run(argv, cwd=self.repo, env=env or self.env(), stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, universal_newlines=True)
+                              stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
 
 
 class Scanner(Fixture):
@@ -120,7 +122,7 @@ class Scanner(Fixture):
         self.assertEqual(self.check("--tree", ".").returncode, 0)
         os.chmod(os.path.join(self.repo, "a.txt"), 0)
         self.addCleanup(os.chmod, os.path.join(self.repo, "a.txt"), 0o644)
-        if os.geteuid() != 0:
+        if os.name != "nt" and os.geteuid() != 0:   # Windows: chmod sets only the read-only flag, a file stays readable
             res = self.check("--tree", ".")
             self.assertEqual(res.returncode, 2)
             self.assertIn("cannot read a.txt", res.stderr)
@@ -232,7 +234,7 @@ class Scanner(Fixture):
         # an unreadable new file is exit 2, not a fallback
         os.chmod(new, 0)
         self.addCleanup(os.chmod, new, 0o644)
-        if os.geteuid() != 0:
+        if os.name != "nt" and os.geteuid() != 0:   # Windows: chmod sets only the read-only flag, a file stays readable
             self.assertEqual(self.check("--tree", ".", deny=False).returncode, 2)
         # an explicit file that is missing never falls back, even though the legacy file exists
         res = self.check("--tree", ".", "--denylist", os.path.join(self.tmp, "nope.txt"), deny=False)
@@ -245,7 +247,7 @@ class Scanner(Fixture):
     def test_real_denylist_over_head(self):
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         res = subprocess.run([sys.executable, CHECK, "--rev", "HEAD"], cwd=REPO, env=env, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, universal_newlines=True)
+                             stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
         self.assertEqual(res.returncode, 0, "check-public --rev HEAD exit %d (counts only: %s)" % (
             res.returncode, res.stdout.strip().splitlines()[-1] if res.stdout.strip() else "no output"))
 
@@ -265,7 +267,7 @@ class PrePushHook(Fixture):
 
     def remote_head(self):
         res = subprocess.run(["git", "-C", self.bare, "rev-parse", "--verify", "-q", "refs/heads/main"],
-                             env=self.env(), stdout=subprocess.PIPE, universal_newlines=True)
+                             env=self.env(), stdout=subprocess.PIPE, encoding="utf-8", errors="replace")
         return res.stdout.strip()
 
     def test_clean_push_passes_and_a_planted_hit_is_refused(self):
@@ -314,8 +316,8 @@ class PrePushHook(Fixture):
     def test_remote_sha_missing_locally_asks_to_fetch_first(self):
         self.commit({"a.txt": "fine\n"})
         stdin = "refs/heads/main %s refs/heads/main %s\n" % (self.git("rev-parse", "HEAD").stdout.strip(), "2" * 40)
-        res = subprocess.run([HOOK, "origin", self.bare], cwd=self.repo, env=self.env(), input=stdin,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        res = subprocess.run(shexec.argv([HOOK, "origin", self.bare]), cwd=self.repo, env=self.env(), input=stdin,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
         self.assertEqual(res.returncode, 2)
         self.assertIn("fetch first", res.stderr)
 

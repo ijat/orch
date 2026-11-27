@@ -1,5 +1,33 @@
-#!/usr/bin/env python3
-"""role-cost.py — transcript-based cost per orchestration role.
+#!/bin/sh
+''':'
+# sh/Python launcher: sh picks the interpreter and runs this same file with it; Python reads the block as a string.
+# POSIX: python3, no probe. Git Bash on Windows: the first of python3, python, py -3 that runs (the Microsoft Store
+# python3 stub does not). No backslash and no three quotes in a row in this block (Python reads it as a string).
+# --orch-launcher-probe (only as the first argument): exit 0 when a Python would start, 127 when not; runs nothing else.
+# The git hook shims ask before they exec the launcher, so "no Python" can never be mistaken for a chained hook's 127.
+probe=
+[ "${1:-}" = --orch-launcher-probe ] && probe=1
+case $(uname -s 2>/dev/null) in
+MINGW*|MSYS*|CYGWIN*)
+    f=$0
+    command -v cygpath >/dev/null 2>&1 && f=$(cygpath -w "$0")
+    for py in python3 python "py -3"; do
+        if $py -c 'import sys; sys.exit(sys.version_info < (3, 9))' >/dev/null 2>&1; then
+            [ -n "$probe" ] && exit 0
+            exec $py "$f" "$@"
+        fi
+    done
+    echo "${0##*/}: no working Python 3.9+ found (tried python3, python, py -3)" >&2
+    exit 127 ;;
+esac
+if [ -n "$probe" ]; then    # no Python is started here
+    command -v python3 >/dev/null 2>&1 && exit 0
+    echo "${0##*/}: python3 not found" >&2
+    exit 127
+fi
+exec python3 "$0" "$@"
+'''
+__doc__ = """role-cost.py — transcript-based cost per orchestration role.
 
 Reads Claude Code transcripts (default ~/.claude/projects). Each subagent run is
 <session>/subagents/agent-<id>.jsonl beside agent-<id>.meta.json, which names its agentType.
@@ -27,6 +55,11 @@ Runs are dated by their first request. Exits 1 when no run matches: silence is n
 """
 import argparse, glob, json, os, re, statistics, sys
 from collections import Counter, defaultdict
+for _s in (sys.stdout, sys.stderr):    # UTF-8 and "\n" on the output streams (Windows defaults to the ANSI code page and CRLF)
+    try:
+        _s.reconfigure(encoding="utf-8", errors=_s.errors if _s is sys.stdout else "replace", newline="\n")
+    except (AttributeError, ValueError):
+        pass
 
 # List prices, $/MTok: (input, output, cache-read multiplier). Cache writes: 1.25x (5 min), 2x (1 h).
 # Source: Claude API model pages (checked 2026-11-04). Update when prices change — audit step 5a.
@@ -91,7 +124,7 @@ def read_run(path, stats):
     """-> (first date, [(prompt, $)], tier, index in the list where the phase-2 message came, or None)"""
     seen, reqs, first, split = set(), [], None, None
     models, efforts = Counter(), Counter()
-    with open(path, errors='replace') as fh:
+    with open(path, encoding='utf-8', errors='replace') as fh:
         for line in fh:
             if not line.strip():
                 continue
@@ -138,7 +171,7 @@ def main():
     by_session = defaultdict(lambda: defaultdict(float))
     for path in glob.glob(os.path.join(a.root, '**', 'subagents', 'agent-*.jsonl'), recursive=True):
         try:
-            with open(path[:-len('.jsonl')] + '.meta.json') as fh:
+            with open(path[:-len('.jsonl')] + '.meta.json', encoding='utf-8') as fh:
                 typ = agent_key(json.load(fh).get('agentType') or 'unknown')
         except (OSError, ValueError):
             typ = 'unknown(no meta)'

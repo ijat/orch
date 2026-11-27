@@ -11,6 +11,8 @@ import sys
 import tempfile
 import time
 import unittest
+
+import shexec
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -99,7 +101,7 @@ class TestLauncherAndGuard(Base):
         e = {"PATH": os.environ.get("PATH", ""), "HOME": self.home, "PYTHONDONTWRITEBYTECODE": "1"}
         e.update(env)
         return subprocess.run([sys.executable, LAUNCHER] + list(argv), env=e, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, universal_newlines=True)
+                              stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
 
     def test_version_and_commands(self):
         r = self.run_launcher("--version")
@@ -136,7 +138,7 @@ class TestLauncherAndGuard(Base):
              "ORCH_DIR": self.root, "ORCH_NO_INDEX": "1"}
         r = subprocess.run([sys.executable, link, "init", "myapp", "linked", "--repo-path", "/home/u/p", "--base",
                             "main", "--request", "x"], env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           universal_newlines=True)
+                           encoding="utf-8", errors="replace")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(paths.TEMPLATES_DIR.startswith(os.path.realpath(os.path.join(BIN, ".."))))
         with open(os.path.join(self.tdir("myapp", "linked"), "status.md"), encoding="utf-8") as fh:
@@ -209,7 +211,8 @@ class TestInit(Base):
         self.assertEqual(roles["planner"]["state"], "pending")
         self.assertEqual(roles["security-reviewer"]["state"], "not_offered")
         self.assertTrue(text.startswith("# Status: add-login\n"))
-        self.assertEqual(os.stat(os.path.join(d, "status.md")).st_mode & 0o777, 0o644)
+        if os.name != "nt":   # Windows keeps no POSIX mode bits (only a read-only flag)
+            self.assertEqual(os.stat(os.path.join(d, "status.md")).st_mode & 0o777, 0o644)
         log = self.read(d, "log.md").decode()
         self.assertTrue(log.startswith("# Log: add-login\n"))
         self.assertRegex(log.splitlines()[-1], r"^- 2026-03-01T10:00Z orchestrator: task dir created")
@@ -365,6 +368,7 @@ class TestStatusFidelity(Base):
         self.assertIn("no change", out)
         self.assertEqual(os.stat(p).st_mtime, 1000000)
 
+    @unittest.skipIf(os.name == "nt", "Windows keeps no POSIX mode bits (only a read-only flag)")
     def test_mode_is_kept(self):
         d = self.init()
         p = os.path.join(d, "status.md")
@@ -404,7 +408,7 @@ class TestSet(Base):
     def test_enum_is_read_from_the_template_not_hardcoded(self):
         tpl = os.path.join(self.tmp, "tpl")
         os.makedirs(tpl)
-        with open(os.path.join(tpl, "status.md"), "w") as fh:
+        with open(os.path.join(tpl, "status.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("# Status: x\n\n- task_state: alpha | beta\n")
         self.assertEqual(st.task_state_enum(tpl), ["alpha", "beta"])
 
@@ -431,7 +435,7 @@ class TestSet(Base):
 
     def test_field_in_free_text_after_table_is_not_a_field(self):
         d = self.fixture_task("status_variant_a.md")
-        with open(os.path.join(d, "status.md"), "a") as fh:
+        with open(os.path.join(d, "status.md"), "a", encoding="utf-8", newline="\n") as fh:
             fh.write("- mode: mentioned in prose\n")
         self.refuse(1, "set", "mode=lite", "-t", "myapp/fix-menu")
 
@@ -568,7 +572,7 @@ class TestRole(Base):
         d = self.fixture_task("status_variant_a.md")
         text = self.read(d, "status.md").decode().replace("| implementer | pending |  |  |  |",
                                                            "| implementer (fix round 1) | pending |  |  |  |")
-        with open(os.path.join(d, "status.md"), "w") as fh:
+        with open(os.path.join(d, "status.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
         self.ok("role", "implementer (fix round 1)", "done", "-t", "myapp/fix-menu")
 
@@ -877,7 +881,7 @@ class TestJournal(Base):
     def test_journal_template_table_edit_is_picked_up(self):
         tpl = os.path.join(self.tmp, "tpl")
         os.makedirs(tpl)
-        with open(os.path.join(tpl, "journal.md"), "w") as fh:
+        with open(os.path.join(tpl, "journal.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("| kind | when | extra fields |\n|---|---|---|\n| `ping` | x | `a`, `b` (`x`/`y`) |\n\n"
                      "- integer: `ping.a`\n")
         sch = jr.load_schema(tpl)
@@ -931,7 +935,7 @@ class TestConcurrency(Base):
         e = dict(os.environ)
         e.update(self.env)
         return subprocess.Popen([sys.executable, LAUNCHER] + list(argv), env=e, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, universal_newlines=True)
+                                stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
 
     def test_parallel_journal_log_and_role_writers(self):
         d = self.init()
@@ -991,7 +995,7 @@ class TestIndexAndShow(Base):
         fake = os.path.join(self.tmp, "fakebin")
         os.makedirs(fake)
         script = os.path.join(fake, "orch-index.sh")
-        with open(script, "w") as fh:
+        with open(script, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("#!/bin/sh\necho broken >&2\nexit 7\n")
         os.chmod(script, 0o755)
         warnings = []
@@ -1017,14 +1021,14 @@ class TestIndexAndShow(Base):
         self.assertNotIn("line 6\n", out)
         self.assertIn("open questions: 0", out)
         self.assertIn("plan: none", out)
-        with open(os.path.join(d, "plan.md"), "w") as fh:
+        with open(os.path.join(d, "plan.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("# Plan\n")
         out, _ = self.ok("show", "-t", "myapp/add-login")
         self.assertIn("plan: %s" % os.path.join(d, "plan.md"), out)
 
     def test_show_counts_open_questions(self):
         d = self.init()
-        with open(os.path.join(d, "questions.md"), "w") as fh:
+        with open(os.path.join(d, "questions.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("# Questions\n\n## Q1 \u2014 first\n- status: open\n\n## Q2 \u2014 second\n- status: answered\n\n"
                      "## Q3 \u2014 third\n- status: open\n")
         out, _ = self.ok("show", "-t", "myapp/add-login")
@@ -1059,18 +1063,18 @@ class TestIndexAndShow(Base):
             d = os.path.join(self.root, "myapp", slug)
             os.makedirs(d)
             orch_row = "done" if slug == "t-nostate-orch-done" else "in_progress"
-            with open(os.path.join(d, "status.md"), "w") as fh:
+            with open(os.path.join(d, "status.md"), "w", encoding="utf-8", newline="\n") as fh:
                 fh.write("# Status: %s\n\n%s\n\n| role | state | notes |\n|---|---|---|\n| orchestrator | %s | |\n"
                          % (slug, line, orch_row))
-            with open(os.path.join(d, "log.md"), "w") as fh:
+            with open(os.path.join(d, "log.md"), "w", encoding="utf-8", newline="\n") as fh:
                 fh.write("# Log\n- 2026-03-01T10:00Z orchestrator: hello | pipe\n")
             if slug == "t-nostate-retro":
-                open(os.path.join(d, "retro.md"), "w").close()
+                open(os.path.join(d, "retro.md"), "w", encoding="utf-8", newline="\n").close()
 
     def test_show_alone_matches_orch_index(self):
         self.make_states()
-        res = subprocess.run([os.path.join(BIN, "orch-index.sh"), "--stdout"], stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, universal_newlines=True,
+        res = subprocess.run(shexec.argv([os.path.join(BIN, "orch-index.sh"), "--stdout"]), stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
                              env=dict(os.environ, ORCH_DIR=self.root))
         self.assertEqual(res.returncode, 0, res.stderr)
         index_tasks = {}
@@ -1090,6 +1094,34 @@ class TestIndexAndShow(Base):
                 self.assertIn("myapp/" + slug, mine, slug)
             elif expect is False:
                 self.assertNotIn("myapp/" + slug, mine, slug)
+
+
+class TestNativePaths(Base):
+    """A repo and a worktree whose paths hold a space (and, on Windows, a drive letter and backslashes) go through
+    `orch init --repo-path`, `orch set worktree=` and `orch resume` and come back as the same native paths."""
+
+    def test_a_path_with_a_space_round_trips(self):
+        repo = os.path.join(self.tmp, "my projects", "app")
+        wt = os.path.join(self.tmp, "my projects", "app-worktrees", "orch-add-login")
+        os.makedirs(repo)
+        os.makedirs(wt)
+        self.ok("init", "app", "add-login", "--repo-path", repo, "--base", "main", "--request", "r")
+        d = self.tdir("app", "add-login")
+        self.assertEqual(st.Status.load(os.path.join(d, "status.md")).get("repo"), paths.tilde(repo))
+        self.ok("set", "worktree=%s" % wt, "-t", "app/add-login")
+        got = st.Status.load(os.path.join(d, "status.md"))
+        self.assertEqual(st.clean_value("worktree", got.get("worktree")).value, wt)
+        self.assertEqual(st.clean_value("repo", got.get("repo")).value, repo)
+        self.ok("resume", "app/add-login")
+        self.ok("resume", d)                                  # the task dir itself, absolute (a drive letter on Windows)
+        self.ok("resume", "add-login")
+        self.ok("-t", d, "resume")
+
+    def test_tilde_is_the_slash_form_on_every_os(self):
+        home = paths.user_home()
+        self.assertEqual(paths.tilde(os.path.join(home, ".claude", "x")), "~/.claude/x")
+        self.assertEqual(paths.expanduser("~/.claude/x"), os.path.normpath(os.path.join(home, ".claude", "x")))
+        self.assertEqual(paths.expanduser("~"), home)
 
 
 if __name__ == "__main__":

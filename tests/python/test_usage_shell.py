@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+import shexec
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.join(os.path.dirname(os.path.dirname(HERE)), "plugin", "bin")
@@ -31,7 +32,7 @@ HAVE_JQ = shutil.which('jq') is not None
 
 
 def sh(cmd, env, inp=None, timeout=20):
-    return subprocess.run(cmd, input=inp, env=env, capture_output=True, text=True, timeout=timeout)
+    return subprocess.run(shexec.argv(cmd) if isinstance(cmd, list) else cmd, input=inp, env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout)
 
 
 def clean_env(home, **extra):
@@ -76,7 +77,7 @@ def make_writer_tests(label):
 
         def set_raw(self, body):
             """Write $HOME/.claude.json verbatim (valid or not)."""
-            with open(os.path.join(self.home, '.claude.json'), 'w') as fh:
+            with open(os.path.join(self.home, '.claude.json'), 'w', encoding="utf-8", newline="\n") as fh:
                 fh.write(body)
 
         def accts(self):
@@ -84,7 +85,7 @@ def make_writer_tests(label):
 
         def lines(self):
             try:
-                with open(self.log) as fh:
+                with open(self.log, encoding="utf-8") as fh:
                     return fh.read().splitlines()
             except OSError:
                 return []
@@ -159,7 +160,7 @@ def make_writer_tests(label):
             self.run_writer()
             self.assertEqual(self.accts(), ['0a1b2c3d.-'])               # inherited and deduped: no new line
             old = int(time.time()) - 61
-            with open(self.log, 'w') as fh:
+            with open(self.log, 'w', encoding="utf-8", newline="\n") as fh:
                 fh.write('%d 53.0 %d 57 %d sid-a 0a1b2c3d.-\n' % (old, self.r5, self.r7))
             self.run_writer()                                            # heartbeat: written, still the old tag
             self.assertEqual(self.accts(), ['0a1b2c3d.-', '0a1b2c3d.-'])
@@ -168,7 +169,7 @@ def make_writer_tests(label):
 
         def test_an_old_8_char_tag_is_still_inherited(self):
             self.set_acct('ffeedd00-2222', '5e5e5e5e-1')
-            with open(self.log, 'w') as fh:
+            with open(self.log, 'w', encoding="utf-8", newline="\n") as fh:
                 fh.write('%d 53.0 %d 57 %d sid-a 0a1b2c3d\n' % (int(time.time()) - 61, self.r5, self.r7))
             self.run_writer()                                            # same payload: the old tag is kept, not re-keyed
             self.assertEqual(self.accts(), ['0a1b2c3d', '0a1b2c3d'])
@@ -179,7 +180,7 @@ def make_writer_tests(label):
             self.set_acct('ffeedd00-2222')
             self.run_writer(sid='sid-b')                                 # same numbers, other sid: its own account
             self.assertEqual(self.accts(), ['0a1b2c3d.-', 'ffeedd00.-'])
-            with open(self.log, 'w') as fh:                              # last line untagged: nothing to inherit
+            with open(self.log, 'w', encoding="utf-8", newline="\n") as fh:                              # last line untagged: nothing to inherit
                 fh.write('%d 53.0 %d 57 %d sid-a -\n' % (int(time.time()) - 5, self.r5, self.r7))
             self.run_writer(sid='sid-a')                                 # appended with the file's account
             self.assertEqual(self.accts(), ['-', 'ffeedd00.-'])
@@ -187,7 +188,7 @@ def make_writer_tests(label):
         def test_inherit_looks_past_many_other_sid_lines(self):
             # an idle session: its last line is far back, behind other sessions' lines (the old tail -n 20 window missed it)
             t = int(time.time()) - 3600
-            with open(self.log, 'w') as fh:
+            with open(self.log, 'w', encoding="utf-8", newline="\n") as fh:
                 fh.write('%d 53.0 %d 57 %d sid-a 0a1b2c3d\n' % (t, self.r5, self.r7))
                 for i in range(200):
                     fh.write('%d %d %d 10 %d sid-b ffeedd00\n' % (t + 10 + i, i % 90, self.r5 + 7, self.r7))
@@ -200,7 +201,7 @@ def make_writer_tests(label):
             self.assertEqual(len(self.lines()), n)
 
         def test_untagged_last_line_dedups_against_dash(self):
-            with open(self.log, 'w') as fh:
+            with open(self.log, 'w', encoding="utf-8", newline="\n") as fh:
                 fh.write('%d 53.0 %d 57 %d sid-a\n' % (int(time.time()) - 5, self.r5, self.r7))
             self.run_writer()                          # no .claude.json -> acct '-': same as an untagged line
             self.assertEqual(len(self.lines()), 1)
@@ -220,14 +221,14 @@ def make_writer_tests(label):
 
         def test_heartbeat_after_60s(self):
             old = int(time.time()) - 61
-            with open(self.log, 'w') as fh:
+            with open(self.log, 'w', encoding="utf-8", newline="\n") as fh:
                 fh.write('%d 53.0 %d 57 %d sid-a\n' % (old, self.r5, self.r7))
             self.run_writer()
             self.assertEqual(len(self.lines()), 2)
 
         def test_oversize_log_pruned_to_26h(self):
             now = int(time.time())
-            with open(self.log, 'w') as fh:
+            with open(self.log, 'w', encoding="utf-8", newline="\n") as fh:
                 for i in range(6000):                      # ~ 30 h old, then fresh ones
                     fh.write('%d 40.0 %d 50 %d sid-old\n' % (now - 30 * 3600 + i, self.r5, self.r7))
                 for i in range(100):
@@ -247,7 +248,7 @@ def make_writer_tests(label):
             os.mkdir(self.log)                              # a directory where the file should be
             self.run_writer()                               # asserts exit 0
             legacy = os.path.join(self.home, '.claude', '.statusline-ratelimit-5h')
-            with open(legacy) as fh:
+            with open(legacy, encoding="utf-8") as fh:
                 self.assertTrue(fh.read().split()[-1].startswith('53'))
 
         def test_no_rate_limits_writes_nothing(self):
@@ -283,19 +284,19 @@ class ShellBase(unittest.TestCase):
 
     def stub_orch(self, body):
         p = os.path.join(self.bindir, 'orch')
-        with open(p, 'w') as fh:
+        with open(p, 'w', encoding="utf-8", newline="\n") as fh:
             fh.write('#!/usr/bin/env bash\n' + body + '\n')
         os.chmod(p, 0o755)
 
     def write_log(self, p5):
-        with open(os.path.join(self.claude, '.statusline-usage-log'), 'w') as fh:
+        with open(os.path.join(self.claude, '.statusline-usage-log'), 'w', encoding="utf-8", newline="\n") as fh:
             fh.write('%d %s %d 57 %d sid-a\n' % (self.now - 20, p5, self.r5, self.r7))
 
     def write_legacy(self, p5):
         for name, body in (('.statusline-ratelimit-5h', '%d %s\n' % (self.now - 20, p5)),
                            ('.statusline-ratelimit-7d', '%d 57\n' % (self.now - 20)),
                            ('.statusline-reset-5h', '%d\n' % self.r5)):
-            with open(os.path.join(self.claude, name), 'w') as fh:
+            with open(os.path.join(self.claude, name), 'w', encoding="utf-8", newline="\n") as fh:
                 fh.write(body)
 
     def env(self, **extra):
@@ -361,7 +362,7 @@ class CheckTests(ShellBase):
 
     def test_stale_old_sample_matches_orch(self):
         self.link_orch()
-        with open(os.path.join(self.claude, '.statusline-usage-log'), 'w') as fh:
+        with open(os.path.join(self.claude, '.statusline-usage-log'), 'w', encoding="utf-8", newline="\n") as fh:
             fh.write('%d 53.0 %d 57 %d sid-a\n' % (self.now - 7200, self.r5, self.r7))
         direct = sh([ORCH, 'usage'], self.env())
         out, code = self.run_check()
@@ -382,7 +383,7 @@ class WatchTests(ShellBase):
 class SyntaxTests(unittest.TestCase):
     def test_bash_n(self):
         for f in (CHECK, WATCH):
-            p = subprocess.run(['bash', '-n', f], capture_output=True, text=True)
+            p = subprocess.run(['bash', '-n', f], capture_output=True, encoding="utf-8", errors="replace")
             self.assertEqual(p.returncode, 0, p.stderr)
 
 

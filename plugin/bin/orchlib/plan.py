@@ -9,7 +9,8 @@ import re
 import subprocess
 import sys
 
-from .paths import BIN_DIR, OrchError, resolve_task
+from .paths import expanduser, native
+from .paths import BIN_DIR, OrchError, decode_text, resolve_task
 
 FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 HEAD_RE = re.compile(r"^(#{1,6})[ \t]+(.*?)[ \t]*$")
@@ -30,6 +31,12 @@ LITE_OMITTED_RE = re.compile(r"^\s*lite:\s*omitted\b", re.I)
 DECISION_RE = re.compile(r"decision|^questions \(decided|\bgate\b")
 PATH_TOKEN_RE = re.compile(r"[^\s,;`'\"()<>\[\]{}|]+")
 PLACEHOLDER_RE = re.compile(r"^<.*>$")
+WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def drive_path(tok):
+    """True for a Windows absolute path token (`C:\\x`, `C:/x`) on Windows; never elsewhere (there it is a relative name)."""
+    return os.name == "nt" and bool(WIN_DRIVE_RE.match(tok))
 
 
 def norm_title(title):
@@ -280,7 +287,7 @@ def parse_file(path):
             raw = fh.read()
     except OSError as exc:
         raise OrchError("cannot read %s: %s" % (path, exc), 1)
-    return Plan(raw.decode("utf-8", "surrogateescape"))
+    return Plan(decode_text(raw))
 
 
 # -- step references ----------------------------------------------------------------------------
@@ -338,18 +345,22 @@ def path_tokens(text, repo=None):
     for tok in PATH_TOKEN_RE.findall(text):
         tok = tok.rstrip(".:")
         if tok.startswith("~/"):
-            tok = os.path.expanduser(tok)
-        if tok.startswith("/"):
+            tok = expanduser(tok)
+        if drive_path(tok):
+            out.append(native(tok))
+        elif tok.startswith("/"):
             if len(tok) > 1 and ("/" in tok[1:] or "." in tok):
                 out.append(tok)
         elif repo and "/" in tok and not tok.startswith(("http:", "https:")) and re.search(r"[A-Za-z0-9]", tok):
-            out.append(os.path.join(repo, tok))
+            out.append(os.path.join(repo, native(tok)))
     return out
 
 
 def relative_to(path, root):
     if not root:
         return None
+    if os.sep != "/":                    # a Windows path: either separator, the result keeps `/` like a plan's own paths
+        path, root = path.replace("\\", "/"), root.replace("\\", "/")
     root = root.rstrip("/")
     if path.startswith(root + "/"):
         return path[len(root) + 1:]
@@ -528,7 +539,7 @@ def check_plan(plan, lite=False):
         bad = []
         for tok in PATH_TOKEN_RE.findall(files):
             tok = tok.rstrip(".:")
-            if not tok or tok.startswith(("/", "~")) or tok.lower() in ("none", "n/a"):
+            if not tok or tok.startswith(("/", "~")) or drive_path(tok) or tok.lower() in ("none", "n/a"):
                 continue
             if "/" in tok or re.search(r"\.\w{1,6}$", tok):
                 bad.append(tok)
@@ -569,7 +580,7 @@ def _repo_files(root):
         return None
     try:
         out = subprocess.run(["git", "-C", root, "ls-files", "--cached", "--others", "--exclude-standard"],
-                             capture_output=True, text=True, timeout=60)
+                             capture_output=True, encoding="utf-8", errors="replace", timeout=60)
         if out.returncode == 0:
             return set(l for l in out.stdout.splitlines() if l)
     except (OSError, subprocess.SubprocessError):
@@ -594,7 +605,7 @@ def _cited_path(tok):
     """The file path a backticked token names, or None when it isn't one (commands, flags, symbols, routes, globs)."""
     t = tok.strip()
     if not t or " " in t or "..." in t or t.startswith(("-", "$", "http://", "https://", ".")) \
-            or any(c in t for c in "*<>{}|=\"'^$[]()\\"):
+            or any(c in t for c in "*<>{}|=\"'^$[]()" + ("" if drive_path(t) else "\\")):
         return None
     t = re.sub(r"(?::\d+(?:-\d+)?|::?[A-Za-z_][\w.]*)$", "", t).rstrip(",.;:")
     last = t.rstrip("/").split("/")[-1]
@@ -610,7 +621,7 @@ def _cited_path(tok):
 
 def _path_known(path, files):
     if os.path.isabs(path) or path.startswith("~"):
-        return os.path.exists(os.path.expanduser(path))
+        return os.path.exists(expanduser(path))
     p = path.lstrip("./")
     if p.endswith("/"):
         p = p.rstrip("/")

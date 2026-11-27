@@ -25,6 +25,17 @@ cat "$FAKE_STATE"
 INDEXED = "commit abcdef0123\nfiles     12\nnames     5\n"
 EMPTY_STATE = "commit (none)\nfiles     0\nnames     0\n"
 SECRET = "needle_zq_secret_pattern"
+WIN = os.name == "nt"
+# On Windows the fake index binary is a .cmd (CreateProcess runs it through cmd.exe) that starts this Python script:
+# the same behaviour as FAKE, without sh.
+FAKE_PY = """import os, sys, time
+with open(os.environ["FAKE_CALLS"], "a", encoding="utf-8", newline="\\n") as f:
+    f.write(" ".join(sys.argv[1:]) + "\\n")
+if os.environ.get("FAKE_SLEEP"):
+    time.sleep(float(os.environ["FAKE_SLEEP"]))
+with open(os.environ["FAKE_STATE"], encoding="utf-8") as f:
+    sys.stdout.write(f.read())
+"""
 
 
 def git(cwd, *args):
@@ -42,19 +53,17 @@ class HookCase(unittest.TestCase):
         os.makedirs(os.path.join(self.repo, "src"))
         os.makedirs(self.outside)
         for p in ("a.txt", os.path.join("src", "b.py")):
-            with open(os.path.join(self.repo, p), "w") as f:
+            with open(os.path.join(self.repo, p), "w", encoding="utf-8", newline="\n") as f:
                 f.write("x\n")
-        with open(os.path.join(self.outside, "o.txt"), "w") as f:
+        with open(os.path.join(self.outside, "o.txt"), "w", encoding="utf-8", newline="\n") as f:
             f.write("x\n")
         git(self.repo, "init", "-q")
         git(self.repo, "add", "a.txt", "src/b.py")
         git(self.repo, "commit", "-qm", "init")
         self.state = os.path.join(self.tmp, "state")
         self.calls = os.path.join(self.tmp, "calls")
-        self.fake = os.path.join(self.tmp, "orch-index")
-        with open(self.fake, "w") as f:
-            f.write(FAKE)
-        os.chmod(self.fake, 0o755)
+        self.fake = os.path.join(self.tmp, "orch-index.cmd" if WIN else "orch-index")
+        self.write_fake()
         self.data_dir = os.path.join(self.tmp, "orchdata")
         os.makedirs(self.data_dir)
         self.orch_dir = os.path.join(self.data_dir, "logs")   # where delegate-hook.jsonl lands
@@ -77,8 +86,22 @@ class HookCase(unittest.TestCase):
         self.addCleanup(restore)
 
     # -- helpers --
+    def write_fake(self, exit_code=None):
+        """The fake index binary: prints the state file and logs its calls; with exit_code, only exits with it."""
+        if WIN:
+            script = os.path.join(self.tmp, "fake-orch-index.py")
+            body = "import sys\nsys.exit(%d)\n" % exit_code if exit_code is not None else FAKE_PY
+            with open(script, "w", encoding="utf-8", newline="\n") as f:
+                f.write(body)
+            with open(self.fake, "w", encoding="utf-8", newline="\r\n") as f:
+                f.write('@"%s" "%s" %%*\r\n' % (sys.executable, script))
+            return
+        with open(self.fake, "w", encoding="utf-8", newline="\n") as f:
+            f.write(FAKE if exit_code is None else "#!/bin/sh\nexit %d\n" % exit_code)
+        os.chmod(self.fake, 0o755)
+
     def set_state(self, text):
-        with open(self.state, "w") as f:
+        with open(self.state, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
 
     def db_path(self):
@@ -86,7 +109,7 @@ class HookCase(unittest.TestCase):
 
     def make_db(self, content="db"):
         os.makedirs(os.path.dirname(self.db_path()), exist_ok=True)
-        with open(self.db_path(), "w") as f:
+        with open(self.db_path(), "w", encoding="utf-8", newline="\n") as f:
             f.write(content)
 
     def payload(self, tool, tool_input, agent="orch:implementer", cwd=None):
@@ -118,13 +141,13 @@ class HookCase(unittest.TestCase):
         path = os.path.join(self.orch_dir, "delegate-hook.jsonl")
         if not os.path.exists(path):
             return []
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             return [json.loads(line) for line in f if line.strip()]
 
     def n_calls(self):
         if not os.path.exists(self.calls):
             return 0
-        with open(self.calls) as f:
+        with open(self.calls, encoding="utf-8") as f:
             return len(f.read().splitlines())
 
 
@@ -167,7 +190,7 @@ class BroadSearches(HookCase):
     def test_allowed_with_index(self):
         for cmd in self.ALLOWED:
             with self.subTest(cmd=cmd):
-                self.assertAllowed(self.bash(cmd.replace("OUTSIDE", self.outside)), cmd)
+                self.assertAllowed(self.bash(cmd.replace("OUTSIDE", self.outside.replace("\\", "/"))), cmd)  # a shell word: / on Windows
 
     def test_broad_allowed_without_index(self):
         os.remove(self.db_path())
@@ -288,8 +311,7 @@ class FailOpen(HookCase):
         self.assertAllowed(self.bash("rg foo"))
 
     def test_binary_fails(self):
-        with open(self.fake, "w") as f:
-            f.write("#!/bin/sh\nexit 2\n")
+        self.write_fake(exit_code=2)
         self.assertAllowed(self.bash("rg foo"))
 
     def test_stats_timeout(self):
@@ -304,7 +326,7 @@ class FailOpen(HookCase):
         self.assertEqual(self.n_calls(), 2)
 
     def test_log_failure_does_not_break_the_decision(self):
-        with open(self.orch_dir, "w") as f:  # the logs dir is a file: the log cannot be written
+        with open(self.orch_dir, "w", encoding="utf-8", newline="\n") as f:  # the logs dir is a file: the log cannot be written
             f.write("x")
         self.assertDenied(self.bash("rg foo"))
 
@@ -343,19 +365,65 @@ class IndexCheck(HookCase):
         self.assertAllowed(self.bash("rg foo"))
         self.assertEqual(self.n_calls(), 1)
         self.set_state(INDEXED)
-        with open(self.db_path() + "-wal", "w") as f:
+        with open(self.db_path() + "-wal", "w", encoding="utf-8", newline="\n") as f:
             f.write("w")
         self.assertDenied(self.bash("rg foo"))
         self.assertEqual(self.n_calls(), 2)
 
     def test_stats_runs_against_the_repo(self):
         self.bash("rg foo")
-        with open(self.calls) as f:
+        with open(self.calls, encoding="utf-8") as f:
             self.assertEqual(f.read().split(), ["stats", "--repo", self.repo])
 
     def test_non_broad_search_never_asks(self):
         self.bash("rg foo a.txt")
         self.assertEqual(self.n_calls(), 0)
+
+
+class BinaryLookup(HookCase):
+    """_binary(): ORCH_INDEX_BIN, then PATH, then the data bin dir; the Windows names are the .exe one only."""
+    def touch(self, *parts):
+        path = os.path.join(*parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write("x")
+        os.chmod(path, 0o755)
+        return path
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(os.environ.__setitem__, "PATH", os.environ.get("PATH", ""))   # HookCase restores ORCH_INDEX_BIN
+        os.environ.pop("ORCH_INDEX_BIN")
+        self.pathdir = os.path.join(self.tmp, "pathdir")
+        os.makedirs(self.pathdir)
+        os.environ["PATH"] = self.pathdir
+
+    def test_exe_name_on_path_and_in_the_data_bin_dir(self):
+        saved = hook.INDEX_NAMES
+        hook.INDEX_NAMES = ("orch-index.exe",)   # what Windows uses
+        self.addCleanup(setattr, hook, "INDEX_NAMES", saved)
+        self.assertIsNone(hook._binary())
+        self.touch(self.pathdir, "orch-index")   # the sh launcher: not runnable by CreateProcess, never picked
+        self.assertIsNone(hook._binary())
+        in_data = self.touch(self.data_dir, "bin", "orch-index.exe")
+        self.assertEqual(hook._binary(), in_data)
+        on_path = self.touch(self.pathdir, "orch-index.exe")
+        self.assertEqual(hook._binary(), on_path)
+
+    def test_bare_name_off_windows(self):
+        saved = hook.INDEX_NAMES
+        hook.INDEX_NAMES = ("orch-index",)
+        self.addCleanup(setattr, hook, "INDEX_NAMES", saved)
+        self.touch(self.pathdir, "orch-index.exe")
+        self.assertIsNone(hook._binary())
+        on_path = self.touch(self.pathdir, "orch-index")
+        self.assertEqual(hook._binary(), on_path)
+
+    def test_env_wins_and_a_missing_file_means_none(self):
+        os.environ["ORCH_INDEX_BIN"] = self.fake
+        self.assertEqual(hook._binary(), self.fake)
+        os.environ["ORCH_INDEX_BIN"] = os.path.join(self.tmp, "nope")
+        self.assertIsNone(hook._binary())
 
 
 class DecisionLog(HookCase):
@@ -371,7 +439,7 @@ class DecisionLog(HookCase):
         self.assertEqual([r["form"] for r in recs], ["rg", "grep", "rg"])
         self.assertEqual(recs[1]["agent_type"], "orch-code-reviewer")
         self.assertEqual(recs[0]["repo"], self.repo)
-        with open(os.path.join(self.orch_dir, "delegate-hook.jsonl")) as f:
+        with open(os.path.join(self.orch_dir, "delegate-hook.jsonl"), encoding="utf-8") as f:
             self.assertNotIn(SECRET, f.read())
         for r in recs:
             self.assertTrue(r["ts"])
@@ -381,7 +449,7 @@ class CommandLine(HookCase):
     def run_cli(self, stdin_text):
         env = dict(os.environ)
         return subprocess.run([sys.executable, os.path.join(BIN, "orch"), "hook", "delegate"], input=stdin_text,
-                              capture_output=True, text=True, env=env, cwd=self.tmp, timeout=30)
+                              capture_output=True, encoding="utf-8", errors="replace", env=env, cwd=self.tmp, timeout=30)
 
     def test_deny_through_the_launcher(self):
         r = self.run_cli(json.dumps(self.payload("Bash", {"command": "rg foo"})))
@@ -395,7 +463,7 @@ class CommandLine(HookCase):
             self.assertEqual((r.returncode, r.stdout), (0, ""))
 
     def test_listed_among_the_commands(self):
-        r = subprocess.run([sys.executable, os.path.join(BIN, "orch"), "commands"], capture_output=True, text=True)
+        r = subprocess.run([sys.executable, os.path.join(BIN, "orch"), "commands"], capture_output=True, encoding="utf-8", errors="replace")
         self.assertIn("hook", r.stdout.split())
 
 

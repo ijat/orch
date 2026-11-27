@@ -13,8 +13,10 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import zlib
 
+from .paths import expanduser
 from .paths import agent_key, data_bin, logs_dir
 
 ENFORCED = ("orch-implementer", "orch-code-reviewer")
@@ -26,6 +28,7 @@ MARKER_RE = re.compile(r"#\s*orch-self-search:\s*\S")
 STATS_TIMEOUT = 2
 GIT_TIMEOUT = 2
 WILDCARD_RE = re.compile(r"[*?\[{]")
+SEP_RE = re.compile("[" + re.escape(os.sep + (os.altsep or "")) + "]")   # path separators: `\` and `/` on Windows
 ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 PUNCT = ";&|()<>\n"
 SEPARATORS = (";", "&&", "||", "&", "\n", ";;", "(", ")")
@@ -64,7 +67,7 @@ def _inside(path, root):
 
 
 def _resolve(raw, cwd):
-    raw = os.path.expandvars(os.path.expanduser(raw))
+    raw = os.path.expandvars(expanduser(raw))
     if not os.path.isabs(raw):
         raw = os.path.join(cwd, raw)
     return _real(os.path.normpath(raw))
@@ -72,7 +75,7 @@ def _resolve(raw, cwd):
 
 def _dirs_of(raw, cwd):
     """The existing directories a path argument names (a shell glob expands to its matches)."""
-    full = os.path.expandvars(os.path.expanduser(raw))
+    full = os.path.expandvars(expanduser(raw))
     if not os.path.isabs(full):
         full = os.path.join(cwd, full)
     if WILDCARD_RE.search(full):
@@ -215,7 +218,7 @@ def _classify_git(args, cwd, repo):
     while i < len(args):
         a = args[i]
         if a == "-C" and i + 1 < len(args):
-            nxt = os.path.expandvars(os.path.expanduser(args[i + 1]))
+            nxt = os.path.expandvars(expanduser(args[i + 1]))
             cwd = _real(os.path.normpath(nxt if os.path.isabs(nxt) else os.path.join(cwd, nxt)))
             i += 2
         elif a in ("-c", "--namespace", "--git-dir", "--work-tree", "--super-prefix", "--config-env") and i + 1 < len(args):
@@ -238,7 +241,7 @@ def _classify_git(args, cwd, repo):
         return _inside(_real(cwd), repo)
     for k, p in enumerate(rest):
         after_dd = rest_dd is not None and k >= rest_dd
-        full = os.path.expandvars(os.path.expanduser(p))
+        full = os.path.expandvars(expanduser(p))
         full = full if os.path.isabs(full) else os.path.join(cwd, full)
         if os.path.exists(full) or after_dd:
             explicit.append(p)
@@ -309,16 +312,17 @@ def classify(tool, tool_input, cwd, repo):
         if not isinstance(pattern, str) or not WILDCARD_RE.search(pattern):
             return None
         base = tool_input.get("path") or cwd
-        if os.path.isabs(os.path.expanduser(pattern)):
-            full = os.path.expanduser(pattern)
+        if os.path.isabs(expanduser(pattern)):
+            full = expanduser(pattern)
         else:
             full = os.path.join(_resolve(base, cwd), pattern)
         keep = []
-        for comp in full.split(os.sep):
+        drive, rest = os.path.splitdrive(full)   # Windows: a pattern may mix `\` and `/`; POSIX: drive is ""
+        for comp in SEP_RE.split(rest):
             if WILDCARD_RE.search(comp):
                 break
             keep.append(comp)
-        prefix = _real(os.path.normpath(os.sep.join(keep) or os.sep))
+        prefix = _real(os.path.normpath(drive + (os.sep.join(keep) or os.sep)))
         return "Glob" if _inside(prefix, repo) else None
     return None
 
@@ -333,16 +337,26 @@ def _stat_key(path):
         return None
 
 
+# The file name of the index binary. On Windows it is `orch-index.exe`; the bare `orch-index` there is the sh launcher
+# (bin/orch-index), which CreateProcess cannot run, so it is never picked from PATH or the data bin dir.
+INDEX_NAMES = ("orch-index.exe",) if os.name == "nt" else ("orch-index",)
+
+
+def _runnable(path):
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
 def _binary():
     env = os.environ.get("ORCH_INDEX_BIN")
     if env:
-        return env if os.path.isfile(env) and os.access(env, os.X_OK) else None
-    for d in os.environ.get("PATH", "").split(os.pathsep):
-        cand = os.path.join(d, "orch-index")
-        if d and os.path.isfile(cand) and os.access(cand, os.X_OK):
-            return cand
-    home = os.path.join(data_bin(), "orch-index")
-    return home if os.path.isfile(home) and os.access(home, os.X_OK) else None
+        return env if _runnable(env) else None
+    dirs = [d for d in os.environ.get("PATH", "").split(os.pathsep) if d] + [data_bin()]
+    for d in dirs:
+        for name in INDEX_NAMES:
+            cand = os.path.join(d, name)
+            if _runnable(cand):
+                return cand
+    return None
 
 
 def _parse_stats(text):
@@ -367,10 +381,10 @@ def index_exists(common_dir, repo):
     if key[0] is None:
         return False
     name = re.sub(r"[^A-Za-z0-9]+", "_", os.path.basename(os.path.dirname(common_dir)))[:40]
-    cache = os.path.join(os.environ.get("TMPDIR") or "/tmp",
+    cache = os.path.join(os.environ.get("TMPDIR") or (tempfile.gettempdir() if os.name == "nt" else "/tmp"),
                          "orch-delegate-%08x-%s.json" % (zlib.crc32(common_dir.encode("utf-8", "replace")), name))
     try:
-        with open(cache, "r") as f:
+        with open(cache, "r", encoding="utf-8") as f:
             data = json.load(f)
         if data.get("key") == key and data.get("common") == common_dir and isinstance(data.get("index"), bool):
             return data["index"]
@@ -381,7 +395,7 @@ def index_exists(common_dir, repo):
         return False
     try:
         res = subprocess.run([binary, "stats", "--repo", repo], stdin=subprocess.DEVNULL, capture_output=True,
-                             text=True, timeout=STATS_TIMEOUT)
+                             encoding="utf-8", errors="replace", timeout=STATS_TIMEOUT)
     except Exception:
         return False
     if res.returncode != 0:
@@ -389,7 +403,7 @@ def index_exists(common_dir, repo):
     answer = _parse_stats(res.stdout)
     try:
         tmp = "%s.%d" % (cache, os.getpid())
-        with open(tmp, "w") as f:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
             json.dump({"key": key, "common": common_dir, "index": answer}, f)
         os.replace(tmp, cache)
     except Exception:
@@ -402,8 +416,8 @@ def index_exists(common_dir, repo):
 def _repo_of(cwd):
     try:
         res = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel", "--path-format=absolute",
-                              "--git-common-dir"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                             timeout=GIT_TIMEOUT)
+                              "--git-common-dir"], stdin=subprocess.DEVNULL, capture_output=True,
+                             encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT)
     except Exception:
         return None
     lines = res.stdout.splitlines()
@@ -421,7 +435,7 @@ def _log(decision, payload, tool, form, repo):
         rec = {"ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                "decision": decision, "agent_type": payload.get("agent_type"), "tool": tool, "form": form,
                "repo": repo, "session_id": payload.get("session_id")}
-        with open(os.path.join(root, "delegate-hook.jsonl"), "a") as f:
+        with open(os.path.join(root, "delegate-hook.jsonl"), "a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(rec, sort_keys=True) + "\n")
     except Exception:
         pass

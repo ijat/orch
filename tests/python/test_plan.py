@@ -431,7 +431,7 @@ class TestPlanCheckCommand(core.Base):
     def write(self, name, text):
         path = os.path.join(self.tmp, name)
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as fh:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
         return path
 
@@ -461,7 +461,7 @@ class TestPlanCheckCommand(core.Base):
 
     def test_task_plan_is_found_from_the_task(self):
         d = self.init()
-        with open(os.path.join(d, "plan.md"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(d, "plan.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write(fixture("standard.md"))
         rc, out, err = self.run_orch("plan-check", "-t", "myapp/add-login")
         self.assertEqual(rc, 0, out + err)
@@ -471,7 +471,7 @@ class TestPlanCheckCommand(core.Base):
 
     def test_plan_check_writes_nothing(self):
         d = self.init()
-        with open(os.path.join(d, "plan.md"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(d, "plan.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write(fixture("standard.md"))
         before = core.tree_hash(self.home)
         self.run_orch("plan-check", "-t", "myapp/add-login")
@@ -483,7 +483,7 @@ class TestPlanCheckCommand(core.Base):
                            ("other/anything.md", "# Roadmap\n\n## Milestones\n\n| M | goal | depends on | mode | tiers | sensitive | review | merge | you | size | confidence |\n|---|---|---|---|---|---|---|---|---|---|---|\n| 1 | auth | - | standard | opus/high | none | skip | merge | merge | S | high |\n")):
             path = self.write(name, text)
             direct = subprocess.run([sys.executable, checker, path], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    universal_newlines=True)
+                                    encoding="utf-8", errors="replace")
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 rc, out, err = self.run_orch("plan-check", path)
@@ -502,7 +502,7 @@ class TestPlanCheckCommand(core.Base):
             row = f"| 1 | auth | - | {mode} | {tiers} | - | skip | yes | merge | M | high |\n"
             path = self.write("tier/roadmap.md", head + row)
             r = subprocess.run([sys.executable, checker, path], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               universal_newlines=True)
+                               encoding="utf-8", errors="replace")
             self.assertEqual(r.returncode, 0, r.stdout)
             return [l for l in r.stdout.splitlines() if "milestone planner tier" in l]
 
@@ -526,7 +526,7 @@ class TestPlanCheckCommand(core.Base):
         def shape_warns(head):
             path = self.write("shape/roadmap.md", head + table)
             r = subprocess.run([sys.executable, checker, path], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               universal_newlines=True)
+                               encoding="utf-8", errors="replace")
             self.assertEqual(r.returncode, 0, r.stdout)
             return [l for l in r.stdout.splitlines() if "shape" in l.lower() and l.startswith("WARN")]
 
@@ -545,7 +545,7 @@ class TestPlanCheckCommand(core.Base):
         head = ("# Roadmap\n\n- shape: roadmap \u2014 user asked: \"milestones\"\n\n## Milestones\n\n| M | goal | depends on | mode | tiers | sensitive | review | merge | you | size | confidence |\n"
                 "|---|---|---|---|---|---|---|---|---|---|---|\n")
         path = self.write("keep/roadmap.md", head + "| 1 | auth | - | standard | opus/high | - | code | yes | merge | M | high |\n")
-        r = subprocess.run([sys.executable, checker, path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        r = subprocess.run([sys.executable, checker, path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
         self.assertIn("WARN only 1 milestone(s) \u2014 consider a single plan", r.stdout)
         self.assertNotIn("neither", r.stdout)
 
@@ -560,7 +560,7 @@ class TestPlanCheckCommand(core.Base):
                        for i, (rv, mg, you, sz, sp) in enumerate(rows, 1))
         text = self.SPLIT_HEAD + body + ("\n## Contracts between milestones\n\n" + contracts if contracts else "")
         r = subprocess.run([sys.executable, checker, self.write("split/roadmap.md", text)], stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, universal_newlines=True)
+                           stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
         return r.returncode, [l for l in r.stdout.splitlines() if l.startswith(("FAIL ", "WARN "))]
 
     def test_program_checker_accepts_valid_split_reasons(self):
@@ -621,7 +621,7 @@ class TestPlanCheckCommand(core.Base):
                 "|---|---|---|---|---|---|---|---|---|---|---|\n")
         rows = "".join(f"| {i} | g | {'-' if i == 1 else i - 1} | standard | opus/high | - | code | yes | merge | M | high |\n" for i in (1, 2, 3))
         r = subprocess.run([sys.executable, checker, self.write("old/roadmap.md", head + rows)], stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, universal_newlines=True)
+                           stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertEqual([l for l in r.stdout.splitlines() if "split" in l],
                          ["WARN milestone table has no `split` column \u2014 old format; add it so each milestone names what forces the split"])
@@ -630,7 +630,7 @@ class TestPlanCheckCommand(core.Base):
     def test_roadmap_template_passes_the_header_check(self):
         checker = os.path.join(BIN, "orch-program-check.py")
         tpl = os.path.join(BIN, "..", "skills", "orchestrate", "templates", "roadmap.md")
-        r = subprocess.run([sys.executable, checker, tpl], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        r = subprocess.run([sys.executable, checker, tpl], stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
         self.assertNotIn("header must be", r.stdout)
         self.assertNotIn("no `split` column", r.stdout)
         self.assertNotIn("split", "".join(l for l in r.stdout.splitlines() if l.startswith("FAIL")))
@@ -667,16 +667,16 @@ class TestGuides(core.Base):
         self.repo = os.path.join(self.tmp, "repo")
         for f in ("src/auth/logout.py", "docs/usage.md", "src/session/store.py"):
             os.makedirs(os.path.dirname(os.path.join(self.repo, f)), exist_ok=True)
-            open(os.path.join(self.repo, f), "w").close()
+            open(os.path.join(self.repo, f), "w", encoding="utf-8", newline="\n").close()
         subprocess.run(["git", "init", "-q", self.repo], check=True)
         self.pdir = os.path.join(self.tmp, "task")
         os.makedirs(os.path.join(self.pdir, "guides"))
         self.plan = os.path.join(self.pdir, "plan.md")
-        with open(self.plan, "w", encoding="utf-8") as fh:
+        with open(self.plan, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(fixture("standard.md").replace("### Step 1 — Auth module\n\n", "### Step 1 — Auth module\n\n- guide: guides/step-1.md\n", 1))
 
     def guide(self, text):
-        with open(os.path.join(self.pdir, "guides", "step-1.md"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(self.pdir, "guides", "step-1.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
 
     def check(self, *extra):
@@ -729,10 +729,10 @@ class TestGuides(core.Base):
     def test_guide_none_is_ignored_and_long_guides_warn(self):
         with open(self.plan, encoding="utf-8") as fh:
             text = fh.read()
-        with open(self.plan, "w", encoding="utf-8") as fh:
+        with open(self.plan, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text.replace("- guide: guides/step-1.md", "- guide: none"))
         self.assertEqual(self.check("--repo", self.repo), (0, []))
-        with open(self.plan, "w", encoding="utf-8") as fh:
+        with open(self.plan, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
         self.guide(GUIDE_OK + "\n" + " word" * 700)
         rc, lines = self.check("--repo", self.repo)

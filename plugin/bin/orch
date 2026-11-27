@@ -1,9 +1,45 @@
-#!/usr/bin/env python3
+#!/bin/sh
+''':'
+# sh/Python launcher: sh picks the interpreter and runs this same file with it; Python reads the block as a string.
+# POSIX: python3, no probe. Git Bash on Windows: the first of python3, python, py -3 that runs (the Microsoft Store
+# python3 stub does not). No backslash and no three quotes in a row in this block (Python reads it as a string).
+# --orch-launcher-probe (only as the first argument): exit 0 when a Python would start, 127 when not; runs nothing else.
+# The git hook shims ask before they exec the launcher, so "no Python" can never be mistaken for a chained hook's 127.
+probe=
+[ "${1:-}" = --orch-launcher-probe ] && probe=1
+case $(uname -s 2>/dev/null) in
+MINGW*|MSYS*|CYGWIN*)
+    f=$0
+    command -v cygpath >/dev/null 2>&1 && f=$(cygpath -w "$0")
+    for py in python3 python "py -3"; do
+        if $py -c 'import sys; sys.exit(sys.version_info < (3, 9))' >/dev/null 2>&1; then
+            [ -n "$probe" ] && exit 0
+            exec $py "$f" "$@"
+        fi
+    done
+    echo "${0##*/}: no working Python 3.9+ found (tried python3, python, py -3)" >&2
+    exit 127 ;;
+esac
+if [ -n "$probe" ]; then    # no Python is started here
+    command -v python3 >/dev/null 2>&1 && exit 0
+    echo "${0##*/}: python3 not found" >&2
+    exit 127
+fi
+exec python3 "$0" "$@"
+'''
 """orch — orchestration bookkeeping CLI (launcher). Code lives in orchlib/ next to this file."""
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+# UTF-8 and "\n" on every std stream (a Windows console or pipe defaults to the ANSI code page and CRLF).
+for _s, _kw in ((sys.stdin, {}), (sys.stdout, {"newline": "\n"}), (sys.stderr, {"errors": "replace", "newline": "\n"})):
+    try:
+        _kw.setdefault("errors", _s.errors)
+        _s.reconfigure(encoding="utf-8", **_kw)
+    except (AttributeError, ValueError):    # no such stream, or one the caller replaced
+        pass
 
 if sys.argv[1:2] == ["session-start"]:  # SessionStart hook (orch-session-start.sh ROOT): ACTIVE.md and the pointer
     from orchlib.paths import refresh_index, update_pointer, warn_stderr, writes_allowed  # noqa: E402
