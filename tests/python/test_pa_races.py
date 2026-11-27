@@ -20,7 +20,8 @@ class TestRaces(tpa.Env):
     def start(self, repo, caller, key="general"):
         env = dict(os.environ)
         env.update(self.env)
-        env.update({"FAKE_LUNETERM_DELAY": "0.7", "PYTHONDONTWRITEBYTECODE": "1"})
+        env.update({"FAKE_LUNETERM_DELAY": "0.7", "PYTHONDONTWRITEBYTECODE": "1",
+                    "FAKE_LUNETERM_TIMES": os.path.join(self.tmp, "lt-times.jsonl")})
         return subprocess.Popen([sys.executable, LAUNCHER, "project-agents", "open", repo, "--task", key,
                                  "--caller", caller], cwd=self.main, env=env, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
@@ -31,6 +32,16 @@ class TestRaces(tpa.Env):
             stdout, stderr = p.communicate(timeout=60)
             out.append((p.returncode, stdout, stderr))
         return out
+
+    def assert_overlapped(self):
+        """The two processes ran at once: the other process's `status` began before the `tab new` returned, so its
+        phase A met a live reservation rather than a finished open (F12)."""
+        with open(os.path.join(self.tmp, "lt-times.jsonl"), encoding="utf-8") as fh:
+            calls = [json.loads(line) for line in fh if line.strip()]
+        (new,) = [c for c in calls if c["argv"][:3] == ["ctl", "tab", "new"]]
+        others = [c for c in calls if c["argv"][:2] == ["ctl", "status"]]
+        (other,) = [c for c in others if c["ppid"] != new["ppid"]]    # the process that made no tab
+        self.assertLess(other["start"], new["end"], "the second open started after the first tab was made: %r" % calls)
 
     def test_two_opens_of_one_pair_share_one_record_and_tab(self):
         first = self.start(self.proj, uid(1))
@@ -46,6 +57,7 @@ class TestRaces(tpa.Env):
         self.assertEqual(len(self.calls("ctl", "tab", "new")), 1)
         self.assertIsNotNone(rec["terminal"]["tab_id"])
         self.assertEqual(self.branches(self.proj), ["pa/general"])
+        self.assert_overlapped()
 
     def test_one_slot_left_opens_exactly_one(self):
         self.ok("setting", "set", "project_agents_max", "1")
@@ -58,6 +70,7 @@ class TestRaces(tpa.Env):
         self.assertEqual(len(store.load_records()[0]), 1)
         self.assertEqual(len(self.calls("ctl", "tab", "new")), 1)
         self.assertEqual(sorted(self.branches(self.proj) + self.branches(self.lib)), ["pa/general"])
+        self.assert_overlapped()
 
 
 if __name__ == "__main__":

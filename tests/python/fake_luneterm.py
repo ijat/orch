@@ -8,6 +8,8 @@ State (FAKE_LUNETERM_STATE, required; without a readable file there is no runnin
 left has quit (exit 4).
 
 FAKE_LUNETERM_LOG      each call's argument list, appended as one JSON line
+FAKE_LUNETERM_TIMES    each call's {"ppid", "argv", "start", "end"} (time.time() as it began and as it answered),
+                       appended as one JSON line when the call ends
 FAKE_LUNETERM_CONTROL  "off": every command but `status` exits 3
 FAKE_LUNETERM_DELAY    seconds slept before the call acts
 FAKE_LUNETERM_BAD      exit:<n>   fail with exit n and a two-line stderr
@@ -194,6 +196,19 @@ def spoil(out, how):
 
 
 def main(argv):
+    start = time.time()
+    try:
+        return answer(argv)
+    finally:
+        times = os.environ.get("FAKE_LUNETERM_TIMES")
+        if times:
+            sys.stdout.flush()
+            line = {"ppid": os.getppid(), "argv": argv, "start": start, "end": time.time()}
+            with open(times, "ab") as fh:
+                fh.write((json.dumps(line) + "\n").encode("utf-8"))
+
+
+def answer(argv):
     log = os.environ.get("FAKE_LUNETERM_LOG")
     if log:
         with open(log, "ab") as fh:
