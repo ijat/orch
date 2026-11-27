@@ -1,0 +1,95 @@
+"""The launcher of a project agent's tab: it marks the environment and starts `claude`.
+
+    <python> -I <this file> --agent <id> [--env ORCH_DIR=<v>] [--env ORCH_DATA=<v>] -- <program> [<arg>...]
+
+The program gets this process's environment plus ORCH_PROJECT_AGENT=<id> and the given pairs. On POSIX it replaces this
+process; on Windows, which has no exec that keeps the process, this one waits for it and exits with its code. Anything
+else in the arguments, or a program that cannot be run, is one line on stderr, exit 2 and nothing run.
+
+Run it with -I, so that neither the working directory nor a PYTHON* variable can plant a module. It uses the standard
+library only, never orch's own code, and never reads stdin.
+"""
+import os
+import re
+import sys
+
+AGENT_ID_RE = re.compile(r"pa-[0-9a-f]{12}")
+ENV_NAMES = ("ORCH_DIR", "ORCH_DATA")
+BATCH = (".bat", ".cmd")    # cmd.exe would re-read the arguments as a command line
+COERCED = ("C.UTF-8", "C.utf8", "UTF-8")
+
+
+def refuse(reason):
+    sys.stderr.write("orch-pa-exec: %s\n" % reason)
+    sys.exit(2)
+
+
+def parse(argv):
+    """(the variables to set, [program, argument, ...]), or refuse()."""
+    agent, pairs, i = None, {}, 0
+    while i < len(argv) and argv[i] != "--":
+        option = argv[i]
+        if option not in ("--agent", "--env"):
+            refuse("unknown argument %.80r" % option)
+        if i + 1 == len(argv):
+            refuse("%s needs a value" % option)
+        value = argv[i + 1]
+        if option == "--agent":
+            if agent is not None:
+                refuse("--agent is given twice")
+            if not AGENT_ID_RE.fullmatch(value):
+                refuse("not a project agent id: %.80r" % value)
+            agent = value
+        else:
+            name, _, setting = value.partition("=")
+            if name not in ENV_NAMES or not setting:
+                refuse("--env takes ORCH_DIR=<value> or ORCH_DATA=<value>, not %.80r" % name)
+            if name in pairs:
+                refuse("--env %s is given twice" % name)
+            pairs[name] = setting
+        i += 2
+    if agent is None:
+        refuse("--agent is missing")
+    command = argv[i + 1:]
+    if not command:
+        refuse("no program after --")
+    program = command[0]
+    if not os.path.isabs(program):
+        refuse("the program is not an absolute path: %.200r" % program)
+    if program.rstrip(". ").lower().endswith(BATCH):    # Windows drops trailing dots and spaces from a file name
+        refuse("the program is a batch file: %.200r" % program)
+    if not os.path.isfile(program):
+        refuse("the program is not a file: %.200r" % program)
+    pairs["ORCH_PROJECT_AGENT"] = agent
+    return pairs, command
+
+
+def undo_locale_coercion():
+    """In the C or POSIX locale Python sets LC_CTYPE for itself before any code runs (PEP 538): take it out again, so
+    the program does not get it. UTF-8 mode, which -I leaves to the locale, tells that this happened (until 3.15, which
+    turns the mode on everywhere; there the variable stays)."""
+    if (os.name != "nt" and sys.version_info < (3, 15) and sys.flags.utf8_mode and "LC_ALL" not in os.environ
+            and os.environ.get("LC_CTYPE") in COERCED):
+        del os.environ["LC_CTYPE"]
+
+
+def main(argv):
+    pairs, command = parse(argv)
+    undo_locale_coercion()
+    os.environ.update(pairs)
+    try:
+        if os.name != "nt":
+            os.execv(command[0], command)
+        import signal
+        import subprocess
+        # Ctrl-C and Ctrl-Break reach the whole console: the program answers them, this process only waits.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGBREAK, signal.SIG_IGN)
+        code = subprocess.run(command).returncode
+    except OSError as exc:
+        refuse("cannot run %.200r: %s" % (command[0], exc.strerror))
+    sys.exit(code - (1 << 32) if code >= 1 << 31 else code)    # an NTSTATUS code goes through unchanged
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

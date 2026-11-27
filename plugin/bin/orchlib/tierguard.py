@@ -160,10 +160,13 @@ def run(stdin=None, stdout=None):
     stdin = stdin or sys.stdin
     stdout = stdout or sys.stdout
     try:
-        out = decide(json.loads(stdin.read()))
+        payload = json.loads(stdin.read())
+        out = decide(payload)
         if out is not None:
             stdout.write(json.dumps(out) + "\n")
             stdout.flush()
+        from . import pa_gate
+        pa_gate.note_mode(payload)    # never raises, writes nothing to stdout
     except BaseException:  # fail open
         pass
     return 0

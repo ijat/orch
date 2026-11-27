@@ -716,8 +716,9 @@ git -C <repo> worktree add .claude/worktrees/orch-<task-slug> -b orch/<task-slug
 ```
 
 When `orch setting get agent_docs` prints `on`, run `orch docs link -C <worktree>` after the worktree exists (after `checkout`, for a
-sparse one): it links `.agent/` and the repo's agent docs into it, and does nothing when the repo has no store entry. A worktree
-under `.claude/worktrees/` skips `CLAUDE.md` and `AGENTS.md`, which it already inherits from the main checkout.
+sparse one): it links `.agent/` and the repo's agent docs into it, and does nothing when the repo has no store entry. It links
+`CLAUDE.md` and `AGENTS.md` too: Claude Code does not load the main checkout's copies in a worktree under `.claude/worktrees/`,
+and instruction files that are neither tracked nor in the store do not reach a worktree.
 
 Base = the user's current branch unless they say otherwise. Record worktree, branch, and base in
 `status.md` (`orch set worktree=<path>`, before the first `orch brief`: a work, review or security brief with no worktree

@@ -10,7 +10,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "plugin", "bin"))
 
 import test_core as core  # noqa: E402
-from orchlib import settings  # noqa: E402
+from orchlib import doctor, settings  # noqa: E402
 
 
 class TestSetting(core.Base):
@@ -71,6 +71,74 @@ class TestSetting(core.Base):
         self.assertIn("must be one of", self.refuse(1, "setting", "set", "memory_global_offered", "maybe"))
         with open(self.file(), encoding="utf-8") as fh:
             self.assertEqual(json.load(fh), {"memory_global_offered": "yes"})
+
+    def stored(self):
+        with open(self.file(), encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def write(self, data):
+        with open(self.file(), "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(data, fh)
+
+    def get(self, name):
+        return self.ok("setting", "get", name)[0]
+
+    def test_the_project_agent_defaults(self):
+        self.assertEqual([self.get(n) for n in ("project_agents", "project_agents_max", "project_agent_idle_min")],
+                         ["off\n", "6\n", "30\n"])
+        self.assertFalse(os.path.exists(self.file()))
+
+    def test_project_agents_takes_auto_offer_off_and_exits_2_for_the_rest(self):
+        for value in ("auto", "offer", "off"):
+            self.assertEqual(self.ok("setting", "set", "project_agents", value)[0], value + "\n")
+            self.assertEqual(self.get("project_agents"), value + "\n")
+        before = self.stored()
+        for argv in (["on"], ["AUTO"], [""], []):
+            err = self.refuse(2, "setting", "set", "project_agents", *argv)
+            self.assertIn("must be one of: auto | offer | off", err)
+        self.assertEqual(self.stored(), before)
+
+    def test_the_integer_settings_take_their_bounds_and_are_stored_as_integers(self):
+        for name, low, high in (("project_agents_max", 1, 20), ("project_agent_idle_min", 5, 1440)):
+            for value in (low, high):
+                self.assertEqual(self.ok("setting", "set", name, str(value))[0], "%d\n" % value)
+                self.assertIs(type(self.stored()[name]), int)
+                self.assertEqual((self.stored()[name], self.get(name)), (value, "%d\n" % value))
+        self.assertEqual(self.ok("setting", "set", "project_agents_max", "007")[0], "7\n")
+        self.assertEqual(self.stored()["project_agents_max"], 7)
+
+    def test_a_bad_integer_exits_2_and_changes_nothing(self):
+        bad = {"project_agents_max": ["0", "21", "x", "5.0", "-1", "+5", " 5", "5\n", "\u0665", "1" * 5000, ""],
+               "project_agent_idle_min": ["4", "1441", "x", "30.0"]}
+        for name, values in bad.items():
+            for value in values:
+                self.assertIn("must be an integer from", self.refuse(2, "setting", "set", name, value), value)
+            self.refuse(2, "setting", "set", name)
+        self.assertFalse(os.path.exists(self.file()))
+        self.write({"project_agents_max": 3})
+        self.refuse(2, "setting", "set", "project_agents_max", "0")
+        self.assertEqual(self.stored(), {"project_agents_max": 3})
+
+    def test_a_stored_value_that_is_not_an_integer_in_range_reads_as_the_default(self):
+        for value in ("7", True, False, 7.0, 0, 21, None, [7], {"a": 7}):
+            self.write({"project_agents_max": value})
+            self.assertEqual(self.get("project_agents_max"), "6\n", repr(value))
+        for value in (4, 1441, "30"):
+            self.write({"project_agent_idle_min": value})
+            self.assertEqual(self.get("project_agent_idle_min"), "30\n", repr(value))
+        self.write({"project_agents": True})
+        self.assertEqual(self.get("project_agents"), "off\n")
+        self.write({"project_agents_max": 7, "project_agent_idle_min": 31})
+        self.assertEqual((settings.SETTINGS["project_agents_max"][0], self.get("project_agents_max"),
+                          self.get("project_agent_idle_min")), (6, "7\n", "31\n"))
+
+    def test_doctor_judges_the_integer_settings_the_same_way(self):
+        with mock.patch.dict(os.environ, self.env):
+            self.write({"project_agents_max": 20, "project_agent_idle_min": 5})
+            self.assertIn("readable", str(doctor.check_settings_orch(None)))
+            self.write({"project_agents_max": "7", "project_agent_idle_min": True})
+            self.assertIn("value not allowed for project_agent_idle_min, project_agents_max",
+                          str(doctor.check_settings_orch(None)))
 
     def test_unknown_name_and_bad_values_exit_1(self):
         self.assertIn("unknown setting", self.refuse(1, "setting", "get", "nope"))

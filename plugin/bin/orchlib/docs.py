@@ -328,13 +328,7 @@ def cmd_link(ctx):
         return 0
     point_agent_link(root, entry)
     exclude_local(ctx.cwd, ".agent")
-    # A worktree nested inside the main checkout (orch's .claude/worktrees/*) already gets the main checkout's
-    # CLAUDE.md/AGENTS.md as ancestors; linking them again would load them twice.
-    mc = os.path.realpath(main_checkout(ctx.cwd)).rstrip("/\\")
-    nested = os.path.realpath(root).startswith(mc + os.sep)
     for p in links_of(entry):
-        if nested and p in ("CLAUDE.md", "AGENTS.md"):
-            continue
         parts = p.split("/")
         if os.path.isabs(p) or ".." in parts or "" in parts:
             say("%s in .links is not a repo-relative path, skipped" % p)

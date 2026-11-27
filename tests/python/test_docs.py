@@ -203,30 +203,50 @@ class TestRoundTrip(Base):
 
 
 class TestNames(Base):
-    def test_nested_worktree_skips_claude_and_agents_md(self):
+    def test_nested_worktree_links_claude_and_agents_md(self):
         r = self.repo("nest")
         self.ok(r, "init")
         entry = os.path.join(self.store, "nest")
         os.makedirs(os.path.join(entry, "docs"))
-        for rel in ("CLAUDE.md", "AGENTS.md", "docs/STATE.md"):
+        linked = ("CLAUDE.md", "AGENTS.md", "docs/STATE.md")
+        for rel in linked:
             with open(os.path.join(entry, rel), "w", encoding="utf-8", newline="\n") as fh:
                 fh.write("x\n")
         with open(os.path.join(entry, ".links"), "w", encoding="utf-8", newline="\n") as fh:
-            fh.write("CLAUDE.md\nAGENTS.md\ndocs/STATE.md\n")
+            fh.write("".join(rel + "\n" for rel in linked))
         wt = os.path.join(r, ".claude", "worktrees", "wt")
         self.git(r, "worktree", "add", "-q", "-b", "wt", wt)
         out = self.ok(wt, "link")
         self.assertEqual(shexec.readlink(os.path.join(wt, ".agent")), entry)
-        self.assertFalse(os.path.lexists(os.path.join(wt, "CLAUDE.md")))
-        self.assertFalse(os.path.lexists(os.path.join(wt, "AGENTS.md")))
-        self.assertTrue(os.path.islink(os.path.join(wt, "docs", "STATE.md")))
-        self.assertIn("linked docs/STATE.md", out)
+        for rel in linked:
+            path = os.path.join(wt, rel)
+            self.assertTrue(os.path.islink(path), rel)
+            self.assertEqual(os.path.realpath(path), os.path.realpath(os.path.join(entry, rel)), rel)
+            self.assertIn("linked %s" % rel, out)
+        self.assertEqual(self.git(wt, "status", "--porcelain"), "")   # the links are excluded
+        # a real file already there is never replaced
+        own = os.path.join(r, ".claude", "worktrees", "own")
+        self.git(r, "worktree", "add", "-q", "-b", "own", own)
+        with open(os.path.join(own, "AGENTS.md"), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("mine\n")
+        out = self.ok(own, "link")
+        self.assertIn("AGENTS.md exists as a real file; not replaced", out)
+        self.assertFalse(os.path.islink(os.path.join(own, "AGENTS.md")))
+        with open(os.path.join(own, "AGENTS.md"), encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "mine\n")
         # a worktree outside the main checkout gets all of them
         far = os.path.join(self.tmp, "far-wt")
         self.git(r, "worktree", "add", "-q", "-b", "far", far)
         self.ok(far, "link")
         self.assertTrue(os.path.islink(os.path.join(far, "CLAUDE.md")))
         self.assertIn("  ok      docs/STATE.md", self.ok(wt, "status"))
+        # the links do not block a plain (non-forcing) removal
+        self.git(r, "worktree", "remove", wt)
+        if os.name == "nt":    # Git for Windows leaves a junction behind, and never follows it
+            self.assertEqual(os.listdir(wt), [".agent"])
+        else:
+            self.assertFalse(os.path.lexists(wt))
+        self.assertTrue(os.path.isfile(os.path.join(entry, "CLAUDE.md")))
 
     def test_name_by_origin_from_a_clone_in_another_dir(self):
         a = self.repo("alpha", "git@github.com:Own/Thing.git")
