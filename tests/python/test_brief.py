@@ -487,7 +487,7 @@ class TestImplementBrief(BriefBase):
         tip = self.git(self.wt, "rev-parse", "HEAD")
         self.put_plan(self.plan_text.replace(self.base_sha, tip))
         _, text = self.brief("implement", "1")
-        self.assertIn("docs/design.md — the sign-in flow [unchanged since planning]", sec(text, "Context files"))
+        self.assertIn(os.path.join("docs", "design.md") + " — the sign-in flow [unchanged since planning]", sec(text, "Context files"))
 
     def test_freshness_unknown_without_planned_against_or_a_bad_sha(self):
         self.put_plan(self.plan_text.replace("- planned against: %s\n" % self.base_sha, ""))
