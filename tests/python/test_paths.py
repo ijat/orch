@@ -86,7 +86,7 @@ class DataRoot(TmpHome):
             self.assertEqual(usage.home_dir(), os.path.join(self.home, ".claude"))
 
     def test_index_binary_default_is_in_the_data_bin(self):
-        binary = os.path.join(self.home, ".claude", "orch-data", "bin", "orch-index")
+        binary = os.path.join(self.home, ".claude", "orch-data", "bin", hook.INDEX_NAMES[0])   # orch-index.exe on Windows
         os.makedirs(os.path.dirname(binary))
         with open(binary, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("#!/bin/sh\n")

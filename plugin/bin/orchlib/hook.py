@@ -28,6 +28,7 @@ MARKER_RE = re.compile(r"#\s*orch-self-search:\s*\S")
 STATS_TIMEOUT = 2
 GIT_TIMEOUT = 2
 WILDCARD_RE = re.compile(r"[*?\[{]")
+SEP_RE = re.compile("[" + re.escape(os.sep + (os.altsep or "")) + "]")   # path separators: `\` and `/` on Windows
 ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 PUNCT = ";&|()<>\n"
 SEPARATORS = (";", "&&", "||", "&", "\n", ";;", "(", ")")
@@ -316,11 +317,12 @@ def classify(tool, tool_input, cwd, repo):
         else:
             full = os.path.join(_resolve(base, cwd), pattern)
         keep = []
-        for comp in full.split(os.sep):
+        drive, rest = os.path.splitdrive(full)   # Windows: a pattern may mix `\` and `/`; POSIX: drive is ""
+        for comp in SEP_RE.split(rest):
             if WILDCARD_RE.search(comp):
                 break
             keep.append(comp)
-        prefix = _real(os.path.normpath(os.sep.join(keep) or os.sep))
+        prefix = _real(os.path.normpath(drive + (os.sep.join(keep) or os.sep)))
         return "Glob" if _inside(prefix, repo) else None
     return None
 

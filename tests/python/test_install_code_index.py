@@ -759,7 +759,7 @@ class LauncherTest(unittest.TestCase):
         os.chmod(path, 0o755)
 
     def run_it(self, os_, arch, *args, **env):
-        e = {'PATH': ':'.join([os.path.join(self.tmp, 'fakebin'), os.path.join(self.tmp, 'pathbin'), SYS_PATH]),
+        e = {'PATH': os.pathsep.join([os.path.join(self.tmp, 'fakebin'), os.path.join(self.tmp, 'pathbin')] + SYS_PATH.split(':')),
              'HOME': os.path.join(self.tmp, 'home'), 'ORCH_DATA': os.path.join(self.tmp, 'data'),
              'FAKE_OS': os_, 'FAKE_ARCH': arch}
         e.update(env)

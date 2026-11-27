@@ -190,7 +190,7 @@ class BroadSearches(HookCase):
     def test_allowed_with_index(self):
         for cmd in self.ALLOWED:
             with self.subTest(cmd=cmd):
-                self.assertAllowed(self.bash(cmd.replace("OUTSIDE", self.outside)), cmd)
+                self.assertAllowed(self.bash(cmd.replace("OUTSIDE", self.outside.replace("\\", "/"))), cmd)  # a shell word: / on Windows
 
     def test_broad_allowed_without_index(self):
         os.remove(self.db_path())

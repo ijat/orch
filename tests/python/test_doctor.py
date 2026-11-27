@@ -30,6 +30,20 @@ case "$1" in
   *) exit 9 ;;
 esac
 """ % PIN
+# On Windows the fake index binary is a .cmd that starts this script (CreateProcess cannot run an sh script).
+FAKE_INDEX_PY = """import os, sys
+args = sys.argv[1:2]
+out = sys.stdout.buffer
+if args == ["--version"]:
+    if os.environ.get("FAKE_VERSION_RC"):
+        sys.exit(int(os.environ["FAKE_VERSION_RC"]))
+    out.write(("orch-index " + (os.environ.get("FAKE_VERSION") or "%s") + "\\n").encode())
+elif args == ["status"]:
+    out.write((os.environ.get("FAKE_STATUS", "") + "\\n").encode())
+    sys.exit(int(os.environ.get("FAKE_RC") or 0))
+else:
+    sys.exit(9)
+""" % PIN
 GIT = shutil.which("git")
 
 
@@ -85,7 +99,16 @@ class DoctorBase(core.Base):
         self.addCleanup(p.stop)
 
     def fake_index(self, **env):
-        path = make_exec(os.path.join(self.tmp, "fake", "orch-index"), FAKE_INDEX)
+        if POSIX:
+            path = make_exec(os.path.join(self.tmp, "fake", "orch-index"), FAKE_INDEX)
+        else:
+            script = os.path.join(self.tmp, "fake", "fake-orch-index.py")
+            path = os.path.join(self.tmp, "fake", "orch-index.cmd")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(script, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(FAKE_INDEX_PY)
+            with open(path, "w", encoding="utf-8", newline="\r\n") as fh:
+                fh.write('@"%s" "%s" %%*\r\n' % (sys.executable, script))
         self.env["ORCH_INDEX_REAL"] = path
         self.env.update({k.upper(): v for k, v in env.items()})
         return path
@@ -209,7 +232,6 @@ class TestReport(DoctorBase):
         self.assertEqual(snap(), before)
 
 
-@unittest.skipUnless(POSIX, "fake orch-index is a shell script")
 class TestIndex(DoctorBase):
     def test_binary_found_through_orch_index_real(self):
         path = self.fake_index()
