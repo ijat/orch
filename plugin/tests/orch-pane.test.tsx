@@ -2476,6 +2476,27 @@ test('a submitted typed answer counts at once, text taken back leaves the clicke
   await ui.unmount()
 })
 
+test('a skipped typed answer is confirmed by submitting it again, and the hint says so', async ($, on) => {
+  const { ui, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), mkq(3)])])
+  // Off the last row: type, skip, come back.
+  await ui.input({ key: 'app/build:Q1:own', text: 'first words' })
+  await ui.press({ key: 'skip:app/build' })
+  await ui.press({ key: 'row:app/build:Q1' })
+  expect(await allText(ui)).toContain('Next ›, or use, confirms it')
+  await ui.press({ key: 'skip:app/build' })
+  // The same on the last row.
+  await ui.press({ key: 'row:app/build:Q3' })
+  await ui.input({ key: 'app/build:Q3:own', text: 'my words' })
+  await ui.press({ key: 'skip:app/build' })
+  await ui.press({ key: 'row:app/build:Q3' })
+  expect(await allText(ui)).toContain('Press use to confirm your answer')
+  expect(await allText(ui)).not.toContain('Click an option to confirm it')
+  expect(draftsKept(store).Q3?.confirmed).toBe(false)
+  await ui.input({ key: 'app/build:Q3:own', text: 'my words' })
+  expect(draftsKept(store).Q3).toMatchObject({ confirmed: true, answer: 'my words' })
+  await ui.unmount()
+})
+
 test('on the last row with others open a preselection needs a click; Previous does not confirm it', async ($, on) => {
   const { ui, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), mkq(3)])])
   await ui.press({ key: 'row:app/build:Q3' })

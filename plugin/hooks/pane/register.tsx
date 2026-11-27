@@ -1763,7 +1763,10 @@ export const registerPane: Register = on => {
         const answered = q !== null && !ready.has(q.id) && answerOf(q, v.mine[q.id]) !== null
         const waits = answered ? unconfirmedParent(q, v.known, v.mine) : undefined
         const atEnd = q !== null && v.nav.at(-1)?.id === q.id
-        const how = atEnd ? 'Click an option to confirm it' : 'Next › or a click on an option confirms it'
+        // Typed text kept without counting (after a Skip) is confirmed by submitting it again: a click would replace it.
+        const typed = q !== null && Boolean(v.mine[q.id]?.custom)
+        const how = typed ? (atEnd ? 'Press use to confirm your answer' : 'Next ›, or use, confirms it')
+          : atEnd ? 'Click an option to confirm it' : 'Next › or a click on an option confirms it'
         // A hint has a line of its own: beside a button it would wrap.
         return (
           <Box flexDirection="column" marginTop={1} paddingLeft={2}>
