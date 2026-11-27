@@ -253,7 +253,8 @@ class TestPoll(Hand):
         self.modes(MAIN, A)
         self.send(aid(1), MAIN)
         for pid in (os.getpid(), os.getppid()):
-            with open(os.path.join(self.usage_home, "sessions", "%d.json" % pid), "w", encoding="utf-8") as fh:
+            path = os.path.join(self.usage_home, "sessions", "%d.json" % pid)
+            with open(path, "w", encoding="utf-8", newline="\n") as fh:
                 json.dump({"pid": pid, "sessionId": A, "cwd": self.tmp}, fh)
         for _ in range(2):
             got = self.poll(A)
@@ -291,7 +292,7 @@ class TestPoll(Hand):
                "5": json.dumps(dict(good, seq=5, text=7)), "6": json.dumps(dict(good, seq=6, **{"from": "me"})),
                "²": "x"}    # a digit to str.isdigit, not to int()
         for stem, body in bad.items():
-            with open(os.path.join(folder, stem + ".json"), "w", encoding="utf-8") as fh:
+            with open(os.path.join(folder, stem + ".json"), "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(body)
         os.mkdir(os.path.join(folder, "7.json"))
         self.assertEqual([m["seq"] for m in store.pending_messages(A)], [1])
@@ -304,7 +305,7 @@ class TestPoll(Hand):
         with store.lock():
             msg = store.queue_message(A, {"session_id": MAIN, "agent_id": None, "name": "m"}, "message", "t")
         msg["from"]["class"] = ["prompting"]
-        with open(os.path.join(store.inbox_dir(A), "1.json"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(store.inbox_dir(A), "1.json"), "w", encoding="utf-8", newline="\n") as fh:
             json.dump(msg, fh)
         self.assertEqual(self.poll(A)["held"][0]["reason"], "class-unknown")
 

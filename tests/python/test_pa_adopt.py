@@ -36,7 +36,8 @@ class AdoptEnv(Env):
     def live(self, session_id, cwd, pid=None):
         """A session file for a live process (this one by default)."""
         pid = os.getpid() if pid is None else pid
-        with open(os.path.join(self.sessions, "%d-%s.json" % (pid, session_id)), "w", encoding="utf-8") as fh:
+        path = os.path.join(self.sessions, "%d-%s.json" % (pid, session_id))
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
             json.dump({"pid": pid, "sessionId": session_id, "cwd": cwd, "name": "probe"}, fh)
 
     def group_of(self, tab_id):

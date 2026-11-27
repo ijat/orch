@@ -292,7 +292,7 @@ class TestOpen(Env):
 
         def create(repo, key, records=()):
             made = real_create(repo, key, records)
-            with open(os.path.join(made["path"], "dirt.txt"), "w", encoding="utf-8") as fh:
+            with open(os.path.join(made["path"], "dirt.txt"), "w", encoding="utf-8", newline="\n") as fh:
                 fh.write("x")
             return made
         with mock.patch.object(pa.pa_worktree, "create", side_effect=create), \
@@ -452,7 +452,7 @@ class TestForgetReportTask(Env):
     def test_forget_refuses_a_dirty_worktree_and_keeps_everything(self):
         a = self.open(self.proj)["id"]
         self.ok("project-agents", "close", a)
-        with open(os.path.join(self.rec(a)["cwd"], "new.txt"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(self.rec(a)["cwd"], "new.txt"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("x")
         err = self.refuse(2, "project-agents", "forget", a)
         self.assertIn("not forgotten", err)
