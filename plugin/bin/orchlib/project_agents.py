@@ -13,10 +13,16 @@
     orch project-agents report --session SID [--state S] [--question ask|permission --text T] [--reason R]
                                [--user-input] [--compacted]
     orch project-agents take-task --session SID
+    orch project-agents send TO (--text TEXT | --file PATH) [--caller SID]
+    orch project-agents poll --session SID [--ack SEQ] --json
 
 `list` adds what Claude Code's session files say (sessionfacts.py): "sessions" is `ok` or `unknown`, each agent is
 live or not (null when unknown) and `twin` or not, and "unmanaged" lists the live sessions that are no agent's.
 Neither `list` nor `status`'s records call a terminal.
+
+`send` queues a message inside a pair only: a main session and an agent it owns or is the root of, or two agents of
+which one owns the other. `poll` hands the receiver one message at a time, until `--ack` of it, and only between
+sessions of the same permission class (prompting or bypassing); anything else stays queued and is listed under `held`.
 
 `adopt SID` asks for a session the user opened: it stays `adopting` until that session runs `adopt --confirm` in its
 own tab (`adopt --self` does both). `release --all` gives it back: nothing of it is closed.
@@ -24,7 +30,7 @@ own tab (`adopt --self` does both). `release --all` gives it back: nothing of it
 Locking (D4): every read-modify-write runs under pa_store.lock(), which is never held across `git worktree add`,
 `docs link` or `ctl tab new`. `open` reserves under the lock (phase A), makes the worktree and the tab without it
 (phase B), then finishes or undoes under it (phase C). `close`, `focus`, `adopt --confirm` and `release --all` hold
-it across their bounded `ctl` calls.
+it across their bounded `ctl` calls. `poll` reads without it and takes it only to ack and to append notices.
 """
 import json
 import os
@@ -176,10 +182,15 @@ def _finish_close(rec, reason):
     pa_store.remove_file(pa_store.task_path(rec["id"]))
 
 
+def _name(rec):
+    name = rec.get("name")
+    return name if isinstance(name, str) else rec["id"]
+
+
 def _sender(records, session_id):
     rec = _by_session(records, session_id)
     return {"session_id": session_id, "agent_id": rec["id"] if rec else None,
-            "name": rec["name"] if rec else "main session"}
+            "name": _name(rec) if rec else "main session"}
 
 
 def _group_name(root):
@@ -188,29 +199,28 @@ def _group_name(root):
 
 # -- open --------------------------------------------------------------------------------------------------------
 
-def _read_for(ns):
-    """The first task's text (None when not given): at most 64 KiB of strict UTF-8, else exit 2."""
-    if ns.for_file is not None:
+def _read_text(text, path):
+    """The text given as an argument, or in the file `path`: at most 64 KiB of strict UTF-8, else exit 2."""
+    if path is not None:
         try:
-            with open(ns.for_file, "rb") as fh:
+            with open(path, "rb") as fh:
                 data = fh.read(pa_store.TASK_LIMIT + 1)
         except OSError as exc:
-            raise OrchError("cannot read %s: %s" % (ns.for_file, exc.strerror), 2)
+            raise OrchError("cannot read %s: %s" % (path, exc.strerror), 2)
         if len(data) > pa_store.TASK_LIMIT:
-            raise OrchError("the task text is over %d bytes (nothing was cut or written)" % pa_store.TASK_LIMIT, 2)
+            raise OrchError("the text is over %d bytes (nothing was cut or written)" % pa_store.TASK_LIMIT, 2)
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
-            raise OrchError("the task text is not valid UTF-8", 2)
-    elif ns.for_text is not None:
-        text = ns.for_text
-        try:
-            text.encode("utf-8")
-        except UnicodeError:
-            raise OrchError("the task text is not valid UTF-8", 2)
-    else:
+            raise OrchError("the text is not valid UTF-8", 2)
+    return pa_store.check_text(text)
+
+
+def _read_for(ns):
+    """The first task's text, None when not given or empty."""
+    if ns.for_text is None and ns.for_file is None:
         return None
-    return pa_store.check_text(text) if text else None
+    return _read_text(ns.for_text, ns.for_file) or None
 
 
 def _is_batch(path):
@@ -658,24 +668,11 @@ def _restore_group(drv, rec):
 
 def _undelivered(session_id):
     """{sender session id: the seq of its first queued message} for the messages still in the session's inbox."""
-    folder = pa_store.inbox_dir(session_id)
-    try:
-        names = os.listdir(folder)
-    except (FileNotFoundError, NotADirectoryError):
-        return {}
     first = {}
-    for name in names:
-        path = os.path.join(folder, name)
-        if name.startswith(".") or not name.endswith(".json") or not os.path.isfile(path):
-            continue
-        try:
-            with open(path, "rb") as fh:
-                msg = pa_store.strict_json(fh.read())
-            sender, seq = msg["from"]["session_id"], msg["seq"]
-        except (OSError, ValueError, KeyError, TypeError, RecursionError):
-            continue
-        if pa_store.is_uuid(sender) and sender != session_id and type(seq) is int:
-            first[sender] = min(seq, first.get(sender, seq))
+    for msg in pa_store.pending_messages(session_id):    # lowest seq first
+        sender = msg["from"]["session_id"]
+        if sender != session_id:
+            first.setdefault(sender, msg["seq"])
     return first
 
 
@@ -869,6 +866,122 @@ def cmd_take_task(ns):
     return 0
 
 
+# -- send and poll -----------------------------------------------------------------------------------------------
+
+def _owns(rec, session_id, agent):
+    """Whether `rec` names that session as a direct owner, as the agent `agent` (a record) or as a main session."""
+    agent_id = agent["id"] if agent else None
+    return any(o["session_id"] == session_id and o["agent_id"] == agent_id for o in rec["owners"])
+
+
+def _is_pair(records, a_sid, a, b_sid, b):
+    """C2: one session is a direct owner or a root of the other's record (`a` and `b` are their records, None for a
+    main session). Two agents are a pair by direct ownership only; two main sessions never are."""
+    if a_sid == b_sid or (a is None and b is None):
+        return False
+    if a and b:
+        return _owns(b, a_sid, a) or _owns(a, b_sid, b)
+    main_sid, rec = (a_sid, b) if a is None else (b_sid, a)
+    return _owns(rec, main_sid, None) or any(root["session_id"] == main_sid for root in pa_store.roots(records, rec))
+
+
+def cmd_send(ns):
+    caller = _caller(ns)
+    _require_on()
+    to_agent = pa_store.is_agent_id(ns.to)
+    if not (to_agent or pa_store.is_uuid(ns.to)):
+        raise OrchError("send takes an agent id or a session id, not %.80r" % (ns.to,), 2)
+    text = _read_text(ns.text, ns.file)
+    with pa_store.lock():
+        records = pa_store.load_records()[0]
+        them = records.get(ns.to) if to_agent else _by_session(records, ns.to)
+        receiver = them["session_id"] if them else None if to_agent else ns.to
+        if receiver is None or not _is_pair(records, caller, _by_session(records, caller), receiver, them):
+            raise OrchError("this session and %s are not a pair of orch's; nothing sent (use SendMessage)" % ns.to, 5)
+        msg = pa_store.queue_message(receiver, _sender(records, caller), "message", text)
+    print(json.dumps({"queued": True, "seq": msg["seq"], "state": them["state"] if them else "main"},
+                     separators=(",", ":")))
+    return 0
+
+
+def _ack(session_id, seq):
+    """Delete message `seq` when it is the next one; a seq that is not queued is a no-op, a later one exits 2."""
+    with pa_store.lock():
+        pending = pa_store.pending_messages(session_id)
+        msg = next((m for m in pending if m["seq"] == seq), None)
+        if msg is None:
+            return
+        if msg is not pending[0]:
+            raise OrchError("message %d is not the next one (%d); ack in order" % (seq, pending[0]["seq"]), 2)
+        if msg["kind"] in ("message", "task"):
+            rec = _by_session(pa_store.load_records()[0], session_id)
+            if rec:
+                rec["served_at"] = pa_store.timestamp()
+                pa_store.write_record(rec)
+        pa_store.remove_message(session_id, seq)
+
+
+def _hold_reason(receiver_class, msg):
+    """None when `msg` may be handed to a receiver of that class, else "class" or "class-unknown"."""
+    sender_class = msg["from"]["class"]
+    if receiver_class is None or sender_class not in pa_store.CLASS_NAMES:
+        return "class-unknown"
+    return None if sender_class == receiver_class else "class"
+
+
+def _held(msg, reason):
+    return {"seq": msg["seq"], "from": {"name": msg["from"]["name"]}, "reason": reason}
+
+
+def _roots_of(records, session_id):
+    """The roots of the session's chain; the session itself when it is a main session or an agent with no root."""
+    rec = _by_session(records, session_id)
+    return (pa_store.roots(records, rec) if rec else []) or [{"session_id": session_id}]
+
+
+def _notify(roots, kind, rec, text):
+    """One notice per root, once (D9)."""
+    with pa_store.lock():
+        pa_store.notice_roots(roots, kind, rec["id"] if rec else None, _name(rec) if rec else "", text, dedupe=True)
+
+
+def _notify_held(records, session_id, rec, msg, reason):
+    why = "permission classes differ" if reason == "class" else "a permission class is unknown"
+    text = "message %d held, %s: from %s to %s" % (msg["seq"], why, msg["from"]["name"],
+                                                    _name(rec) if rec else "session %s" % session_id)
+    _notify(_roots_of(records, session_id) + _roots_of(records, msg["from"]["session_id"]), "held", rec, text)
+
+
+def cmd_poll(ns):
+    session_id = ns.session
+    if not pa_store.is_uuid(session_id):
+        raise OrchError("not a session id (a UUID): %.80r" % (session_id,), 2)
+    if ns.ack is not None:
+        _ack(session_id, ns.ack)
+    facts = sessionfacts.read()    # outside the lock: it runs `ps`
+    records = pa_store.load_records()[0]
+    rec = _by_session(records, session_id)
+    pending = pa_store.pending_messages(session_id)
+    inbox, held = [], []
+    if facts.state == sessionfacts.OK and session_id in facts.twins:
+        held = [_held(m, "twin") for m in pending]
+        _notify(_roots_of(records, session_id), "twin", rec,
+                "two live processes use session %s; orch delivers nothing to it" % session_id)
+    elif pending and not (rec and rec["state"] == "closed"):    # a closed agent's messages wait for its reopen
+        mine = pa_store.session_class(session_id)
+        reason = _hold_reason(mine, pending[0])
+        if reason is None:
+            inbox = [pending[0]]
+        else:    # in order: nothing passes a held message
+            held = [_held(m, _hold_reason(mine, m) or reason) for m in pending]
+            _notify_held(records, session_id, rec, pending[0], reason)
+    out = {"inbox": inbox, "notices": pa_store.read_notices(session_id), "held": held}
+    if facts.state != sessionfacts.OK:
+        out["sessions"] = facts.state    # no twin check was possible
+    print(json.dumps(out, separators=(",", ":")))
+    return 0
+
+
 # -- registration ------------------------------------------------------------------------------------------------
 
 def cmd_project_agents(ns, extra):
@@ -878,7 +991,7 @@ def cmd_project_agents(ns, extra):
 def register(add):
     sp = add("project-agents", cmd_project_agents,
              "sessions orch runs in other repos: status | list | open | adopt | release | close | focus | forget | "
-             "report | take-task")
+             "report | take-task | send | poll")
     verbs = sp.add_subparsers(dest="verb", metavar="VERB", parser_class=type(sp))
     verbs.required = True
 
@@ -934,3 +1047,15 @@ def register(add):
 
     verb("take-task", cmd_take_task, "print an agent's first task once").add_argument(
         "--session", required=True, metavar="SESSION_ID")
+
+    p = verb("send", cmd_send, "queue a message for an agent or its main session")
+    p.add_argument("to", metavar="TO")
+    body = p.add_mutually_exclusive_group(required=True)
+    body.add_argument("--text", default=None)
+    body.add_argument("--file", default=None, metavar="PATH")
+    p.add_argument("--caller", default=None, metavar="SESSION_ID")
+
+    p = verb("poll", cmd_poll, "a session's next message and its notices, as JSON")
+    p.add_argument("--session", required=True, metavar="SESSION_ID")
+    p.add_argument("--ack", type=int, default=None, metavar="SEQ")
+    p.add_argument("--json", action="store_true", required=True)

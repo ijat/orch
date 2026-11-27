@@ -401,6 +401,11 @@ TASK_LIMIT = 64 * 1024              # bytes of UTF-8, for a first task and a mes
 MESSAGE_KINDS = ("message", "task", "adopted", "check", "check-result")
 CLASSES = {"default": "prompting", "acceptEdits": "prompting", "plan": "prompting", "auto": "prompting",
            "bypassPermissions": "bypassing"}    # D11 as revised: anything else is unknown
+CLASS_NAMES = ("prompting", "bypassing")
+UNKNOWN_CLASS = "unknown"           # a message's `from.class` when the sender's mode was not known as it was sent
+SEQ_RE = re.compile(r"[0-9]{1,18}")
+MESSAGE_NAME_RE = re.compile(r"([1-9][0-9]{0,17})\.json")
+MESSAGE_FILE_LIMIT = 8 * TASK_LIMIT    # JSON escapes make up to 6 bytes of one byte of text
 
 
 def check_text(text):
@@ -467,7 +472,10 @@ def remove_inbox(session_id):
 def session_class(session_id):
     """`prompting` or `bypassing` from the session's mode file (pa_gate.note_mode), None when unknown."""
     try:
-        with open(mode_path(session_id), "rb") as fh:
+        path = mode_path(session_id)
+        if not stat.S_ISREG(os.stat(path).st_mode):    # a FIFO would block
+            return None
+        with open(path, "rb") as fh:
             mode = fh.read(64).decode("ascii").strip()
     except (OSError, UnicodeError, OrchError):
         return None
@@ -479,7 +487,7 @@ def _next_seq(folder):
     try:
         with open(os.path.join(folder, ".next"), "rb") as fh:
             text = fh.read(32).decode("ascii").strip()
-        if text.isdigit():
+        if SEQ_RE.fullmatch(text):
             seq = int(text)
     except (OSError, UnicodeError):
         pass
@@ -489,14 +497,15 @@ def _next_seq(folder):
         names = []
     for name in names:
         stem = name[:-len(".json")] if name.endswith(".json") else ""
-        if stem.isdigit():
+        if SEQ_RE.fullmatch(stem):
             seq = max(seq, int(stem) + 1)
     return seq
 
 
 def queue_message(receiver_session_id, sender, kind, text):
     """Write `inbox/<receiver>/<seq>.json` (D9: `.next` holds the next seq, never reused). `sender` is
-    {session_id, agent_id, name}; its class is read from its mode file. Call it under lock(). Returns the message."""
+    {session_id, agent_id, name}; its class is read from its mode file now. Call it under lock(). Returns the
+    message."""
     folder = inbox_dir(receiver_session_id)
     if kind not in MESSAGE_KINDS:
         raise OrchError("unknown message kind %.40r" % (kind,), 3)
@@ -509,7 +518,54 @@ def queue_message(receiver_session_id, sender, kind, text):
     seq = _next_seq(folder)
     msg = {"v": 1, "seq": seq, "at": timestamp(), "kind": kind, "text": text,
            "from": {"session_id": sid, "agent_id": agent, "name": clean_text(sender.get("name") or ""),
-                    "class": session_class(sid)}}
+                    "class": session_class(sid) or UNKNOWN_CLASS}}
     write_atomic(os.path.join(folder, "%d.json" % seq), (json.dumps(msg, sort_keys=True) + "\n").encode("utf-8"))
     write_atomic(os.path.join(folder, ".next"), ("%d\n" % (seq + 1)).encode("ascii"))
     return msg
+
+
+def _message(path, seq):
+    """The message in `path` with only its known keys (the sender's name cleaned, an odd class made `unknown`), or None
+    when the file does not hold message `seq`."""
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode):    # as for records
+            return None
+        with open(path, "rb") as fh:
+            data = fh.read(MESSAGE_FILE_LIMIT + 1)
+        if len(data) > MESSAGE_FILE_LIMIT:
+            return None
+        msg = strict_json(data)
+        sender = msg["from"]
+        if not (type(msg["v"]) is int and msg["v"] == 1 and type(msg["seq"]) is int and msg["seq"] == seq
+                and msg["kind"] in MESSAGE_KINDS and isinstance(msg["at"], str)
+                and is_uuid(sender["session_id"]) and isinstance(sender["name"], str)
+                and (sender["agent_id"] is None or is_agent_id(sender["agent_id"]))):
+            return None
+        check_text(msg["text"])
+        cls = sender["class"] if sender["class"] in CLASS_NAMES else UNKNOWN_CLASS
+        return {"v": 1, "seq": seq, "at": msg["at"], "kind": msg["kind"], "text": msg["text"],
+                "from": {"session_id": sender["session_id"], "agent_id": sender["agent_id"],
+                         "name": clean_text(sender["name"]), "class": cls}}
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, OrchError):
+        return None
+
+
+def pending_messages(session_id):
+    """The session's queued messages, lowest seq first. A file that is not a message is left out."""
+    folder = inbox_dir(session_id)
+    try:
+        names = os.listdir(folder)
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    found = []
+    for name in names:
+        match = MESSAGE_NAME_RE.fullmatch(name)
+        msg = _message(os.path.join(folder, name), int(match.group(1))) if match else None
+        if msg is not None:
+            found.append(msg)
+    return sorted(found, key=lambda m: m["seq"])
+
+
+def remove_message(session_id, seq):
+    """Delete one queued message (D9: an acked one goes). Call it under lock()."""
+    remove_file(os.path.join(inbox_dir(session_id), "%d.json" % seq))
