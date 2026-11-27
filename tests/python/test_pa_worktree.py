@@ -166,9 +166,28 @@ class TestForget(WorktreeBase):
         with mock.patch.object(pa_worktree.os.path, "lexists", return_value=False), \
                 mock.patch.object(pa_worktree, "_git", wraps=pa_worktree._git) as git:
             reason = pa_worktree.remove(rec)
-        self.assertEqual([c.args[1:3] for c in git.call_args_list], [("branch", "-d")])
+        self.assertEqual([c.args[1:3] for c in git.call_args_list if c.args[1] != "show-ref"], [("branch", "-d")])
         self.assertIsNotNone(reason)   # git still has the worktree checked out on pa/x: refused verbatim, not forced
         self.assertTrue(os.path.isdir(self.path))
+
+    def test_a_branch_and_worktree_removed_by_hand_leave_nothing_to_refuse(self):
+        """F2: the user merged pa/x and removed the worktree and the branch by hand; forget must still go through."""
+        self.git(self.repo, "worktree", "remove", self.path)
+        self.git(self.repo, "branch", "-d", "pa/x")
+        rec = self.rec(self.made)
+        with mock.patch.object(pa_worktree, "_git", wraps=pa_worktree._git) as git:
+            self.assertIsNone(pa_worktree.check_forget(rec))
+            self.assertIsNone(pa_worktree.remove(rec))
+        self.assertEqual({c.args[1] for c in git.call_args_list}, {"show-ref"})
+
+    def test_a_missing_branch_with_the_worktree_still_there(self):
+        """Only the branch is gone (the worktree is detached): the worktree still goes by git's non-forcing rule."""
+        self.git(self.path, "checkout", "-q", "--detach")
+        self.git(self.repo, "branch", "-d", "pa/x")
+        rec = self.rec(self.made)
+        self.assertIsNone(pa_worktree.check_forget(rec))
+        self.assertIsNone(pa_worktree.remove(rec))
+        self.assertFalse(os.path.lexists(self.path))
 
     def test_no_forcing_argument_is_ever_passed(self):
         rec = self.rec(self.made)

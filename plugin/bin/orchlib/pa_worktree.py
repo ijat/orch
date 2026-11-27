@@ -126,9 +126,11 @@ def check_forget(rec):
         return None
     repo, _path, branch = got
     ref = "refs/heads/" + branch
-    tip = _git(repo, "rev-parse", "--verify", "-q", ref + "^{commit}")
-    if not tip.ok:
-        return "error: branch '%s' not found." % branch
+    there = _branch_there(repo, branch)
+    if there is None:
+        return "cannot check branch %s in %s" % (branch, repo)
+    if not there:
+        return None                     # already gone (merged and deleted by hand, or an undone open): nothing to check
     target = "HEAD"
     up = _git(repo, "for-each-ref", "--format=%(upstream)", ref)
     if up.ok and up.text and _git(repo, "rev-parse", "--verify", "-q", up.text + "^{commit}").ok:
@@ -139,6 +141,12 @@ def check_forget(rec):
     if not merged.ok:
         return merge.first_lines(merged, 2)
     return None
+
+
+def _branch_there(repo, branch):
+    """True when `refs/heads/<branch>` exists, False when it does not, None when git cannot tell."""
+    ref = _git(repo, "show-ref", "--verify", "--quiet", "refs/heads/" + branch)
+    return {0: True, 1: False}.get(ref.rc)
 
 
 def _sweep_links(folder):
@@ -159,7 +167,8 @@ def _sweep_links(folder):
 
 
 def remove(rec):
-    """`git worktree remove <path>` (skipped when the path is gone), then `git branch -d pa/<key>`. None when both went
+    """`git worktree remove <path>` (skipped when the path is gone), then `git branch -d pa/<key>` (skipped when the
+    branch is gone). None when both went
     through, else the refusal verbatim (the branch is not touched after a refused worktree removal).
 
     Git for Windows reports a removal as done and leaves a junction (the docs link `.agent`) and the folder holding it;
@@ -179,6 +188,11 @@ def remove(rec):
             _sweep_links(path)
             if os.path.lexists(path):
                 warn_stderr("%s is no longer a worktree but could not be removed" % path)
+    there = _branch_there(repo, branch)
+    if there is None:
+        return "cannot check branch %s in %s" % (branch, repo)
+    if not there:
+        return None                     # a missing branch is nothing to remove, as a missing path is
     res = _git(repo, "branch", "-d", branch)
     if not res.ok:
         return merge.first_lines(res, 3)
