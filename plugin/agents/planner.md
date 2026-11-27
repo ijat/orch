@@ -245,6 +245,8 @@ eye-check, or code that could ship early all stay in one plan. Handle them insid
 (`pilot:` covers about 20 or more); make a mid-way user stop a question that blocks the steps after it (`orch ask
 --blocks`); a big diff is one review that the reviewer reads step by step. Read the step count off the finished Steps
 section; it never changes the shape, so do not estimate it before you draft.
+A question that matters only for one answer of an earlier one is parked after it with `orch ask --show-if "Q<n>=<label>"`
+(it waits until that answer calls for it; `--blocks` holds its steps meanwhile).
 
 Don't over-split: two milestones, or milestones with no review, merge or user stop between them, are
 a single plan with headings. State the choice in the `shape:` line — the first Summary line of `plan.md`, or the header of

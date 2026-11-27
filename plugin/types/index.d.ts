@@ -35,6 +35,12 @@ export type StatusMilestone = {
 // One parked question of `orch status --json`. An orch from before the questions block has none of this.
 export type StatusOption = { label: string; text: string | null; kind: string | null; recommended: boolean }
 
+// One condition of a dependent question: it holds when the parent's answer is one of these labels (all conditions must).
+export type ShowIf = { id: string; any: string[] }
+// A replaced answer, oldest first in the list; `void` says why a later answer took it back.
+export type OldAnswer = { answer: string; at: string | null; until: string | null; via: string | null; void: string | null }
+export type Visibility = 'shown' | 'hidden' | 'not_needed'
+
 export type StatusQuestion = {
   id: string
   n: number
@@ -54,15 +60,25 @@ export type StatusQuestion = {
   // `full`, or `compact` / `minimal` once the list's byte budget is spent: those two carry no options. An answered
   // question past the newest few of the history is `history`: no options, but its answer, time and topic.
   detail?: 'full' | 'compact' | 'minimal' | 'history'
+  // Absent in an orch from before dependent and changeable questions: such a question is shown, never changed.
+  show_if?: ShowIf[]
+  visibility?: Visibility
+  old_answers?: OldAnswer[]
+  changed?: string | null
 }
 
+// `open` counts the shown open questions; `waiting` and `not_needed` split off it (absent in an older orch).
+export type QuestionCounts = { open: number; answered: number; assumed: number; withdrawn: number; waiting?: number; not_needed?: number }
+
 export type StatusQuestions = {
-  counts: { open: number; answered: number; assumed: number; withdrawn: number }
-  groups: { group: string | null; label: string; counts: { open: number; answered: number; assumed: number; withdrawn: number } }[]
+  counts: QuestionCounts
+  groups: { group: string | null; label: string; counts: QuestionCounts }[]
   open_group: string | null
   open: StatusQuestion[]
   history: StatusQuestion[]
   history_total: number
+  // Only with `--question-ids`: the named questions, any status, in full.
+  extra?: StatusQuestion[]
 }
 
 export type StatusTask = {
@@ -205,15 +221,24 @@ export type Draft = {
 }
 export type Drafts = Record<string, Record<string, Draft>>
 
-// What the answering panel remembers between draws: the open question and the open group of each task, the order
-// the questions joined the queue, other groups' questions fetched on demand, and what a Send said.
+// What a person picked in the change view of a sent question: not a draft, it is sent only by `Change answer`.
+export type ChangeDraft = { pick: string | null; custom: string | null }
+
+// What the answering panel remembers between draws: the question in view and the open group of each task, other
+// groups' questions fetched on demand, and what a Send or a change said.
 export type QState = {
   current: Record<string, string | null>
   group: Record<string, string | null>
-  order: Record<string, string[]>
   fetched: Record<string, StatusQuestion[]>
-  // Full entries (options and all) fetched with `--question-skip` for questions the status block drew without them.
+  // Full entries (options and all) fetched with `--question-skip` (an open question the status block drew without them)
+  // or `--question-ids` (a sent one).
   full: Record<string, StatusQuestion>
+  // The sent question the person went to (a sent one is in view only while it is this one), and the one opened from
+  // History, which stays in the list whatever its age.
+  viewing: Record<string, string | null>
+  pinned: Record<string, string | null>
+  // Change-view picks, by task and question.
+  changes: Record<string, ChangeDraft>
   sending: Record<string, boolean>
   error: Record<string, string | null>
 }

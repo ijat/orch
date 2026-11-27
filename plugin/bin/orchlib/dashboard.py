@@ -386,7 +386,7 @@ def questions_of(task_dir):
         if text is None:
             return 0, []
         lines = st.split_lines(decode_text(text))
-        opened = [q for q in qs.parse(lines) if q.status == "open"]
+        opened = qs.split_open(qs.parse(lines))[0]
     except Exception:
         return 0, []
     out = []

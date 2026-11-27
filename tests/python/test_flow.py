@@ -838,7 +838,9 @@ class TestAnswers(FlowBase):
         self.refuse(1, "answers", "--via", "terminal", "Q1", "x")
         self.refuse(1, "answers", "--auto", "--via", "pane", "Q1", "x")
         self.assertEqual(self.read(self.qpath()), before)
-        self.refuse(1, "answer", "Q1", "x", "--via", "pane")      # the single `answer` has no such flag
+        self.refuse(1, "answer", "Q1", "x", "--via", "terminal")
+        self.refuse(1, "answer", "Q1", "--withdraw", "--via", "pane")
+        self.assertEqual(self.read(self.qpath()), before)
 
     def test_same_file_as_single_answers(self):
         with open(self.qpath(), "rb") as fh:
