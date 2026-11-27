@@ -670,7 +670,7 @@ class TestHooks(Base):
         own = os.path.join(r, ".git", "hooks", "pre-commit")
         marker = os.path.join(self.tmp, "ran")
         with open(own, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write("#!/bin/sh\necho ran > %s\nexit 1\n" % marker)
+            fh.write("#!/bin/sh\necho ran > %s\nexit 1\n" % shq(marker))
         os.chmod(own, 0o755)
         self.assertEqual(self.install(r, "--chain-existing").returncode, 0)
         with open(os.path.join(r, "ok.txt"), "w", encoding="utf-8", newline="\n") as fh:
@@ -678,7 +678,7 @@ class TestHooks(Base):
         self.git(r, "add", "ok.txt")
         res = self.sh(r, "git", "commit", "-q", "-m", "y")
         self.assertNotEqual(res.returncode, 0)          # the chained hook said no
-        self.assertTrue(os.path.exists(marker))
+        self.assertTrue(os.path.exists(marker), res.stderr)
         # a shim alone (the default dir holds the shim itself) does not loop
         r2 = self.repo("ch2")
         self.assertEqual(self.install(r2).returncode, 0)
@@ -718,16 +718,21 @@ class TestHooks(Base):
         own = os.path.join(r, ".git", "hooks", "pre-push")
         seen = os.path.join(self.tmp, "stdin.txt")
         with open(own, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write("#!/bin/sh\ncat > %s\necho \"$1\" >> %s\n" % (seen, seen))
+            fh.write("#!/bin/sh\ncat > %s\necho \"$1\" >> %s\n" % (shq(seen), shq(seen)))
         os.chmod(own, 0o755)
         self.assertEqual(self.install(r, "--chain-existing").returncode, 0)
         res = self.sh(r, "git", "push", "-q", "origin", "main")
         self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(os.path.exists(seen), res.stderr)
         with open(seen, encoding="utf-8") as fh:
             lines = fh.read().split("\n")
         self.assertTrue(lines[0].startswith("refs/heads/main "), lines[0])
         self.assertEqual(lines[1], "origin")
-        os.chmod(own + ".pre-orch", 0o644)       # present but not runnable
+        if os.name == "nt":     # no execute bit there (git runs any hook file): a directory is present but not runnable
+            os.unlink(own + ".pre-orch")
+            os.mkdir(own + ".pre-orch")
+        else:
+            os.chmod(own + ".pre-orch", 0o644)   # present but not runnable
         commit(self, r, "src/n.txt", "n\n", "more")
         res = self.sh(r, "git", "push", "-q", "origin", "main")
         self.assertNotEqual(res.returncode, 0)
@@ -753,7 +758,8 @@ class TestHooks(Base):
         r = self.repo("no")
         self.assertEqual(self.install(r, orch_bin=os.path.join(self.tmp, "missing")).returncode, 0)
         gitdir = os.path.dirname(shutil.which("git"))
-        env = {"PATH": gitdir + os.pathsep + "/usr/bin:/bin"}
+        tools = [os.path.dirname(shexec.SH)] if os.name == "nt" else ["/usr/bin", "/bin"]   # sh and coreutils
+        env = {"PATH": os.pathsep.join([gitdir] + tools)}
         self.assertIsNone(shutil.which("orch", path=env["PATH"]))
         for claude in ("1", None):     # a CLAUDE.md the check would refuse goes in: orch is not there to run it
             with open(os.path.join(r, "CLAUDE.md"), "w", encoding="utf-8", newline="\n") as fh:
@@ -888,14 +894,17 @@ class TestHooks(Base):
     def test_without_ps_the_check_runs_again_and_the_depth_limit_ends_the_loop(self):
         r = self.forge_repo("np")
         self.git(r, "config", "agentdocs.mode", "warn")
-        bindir = os.path.join(self.tmp, "nops")
-        os.makedirs(bindir)
-        for tool in ("git", "python3", "id", "dirname", "basename", "cat"):
-            found = shutil.which(tool)
-            if found:
-                os.symlink(found, os.path.join(bindir, tool))
-        self.assertIsNone(shutil.which("ps", path=bindir))
-        res = self.sh(r, "git", "commit", "-q", "-m", "x", env={"PATH": bindir}, timeout=60)
+        env = {}
+        if os.name != "nt":     # Windows has no process reader at all: its own PATH is already "without ps"
+            bindir = os.path.join(self.tmp, "nops")
+            os.makedirs(bindir)
+            for tool in ("git", "python3", "id", "dirname", "basename", "cat"):
+                found = shutil.which(tool)
+                if found:
+                    os.symlink(found, os.path.join(bindir, tool))
+            self.assertIsNone(shutil.which("ps", path=bindir))
+            env["PATH"] = bindir
+        res = self.sh(r, "git", "commit", "-q", "-m", "x", env=env, timeout=60)
         self.assertNotEqual(res.returncode, 0, res.stderr)
         self.assertIn("hooks deep", res.stderr)
         self.assertEqual(res.stderr.count("would enter this repo"), docs.MAX_HOOK_DEPTH, res.stderr)  # checked each time
@@ -969,7 +978,8 @@ class TestHooks(Base):
         os.chmod(own, 0o755)
         res = self.sh(r, "git", "commit", "-q", "--allow-empty", "-m", "x", timeout=60)
         self.assertNotEqual(res.returncode, 0, res.stderr)
-        self.assertIn("already above this one", res.stderr)
+        # Windows has no process reader: the depth counter ends the same loop there
+        self.assertIn("hooks deep" if os.name == "nt" else "already above this one", res.stderr)
         self.assertEqual(slurp(log).split(), ["repo-hook"] * docs.MAX_HOOK_DEPTH)
         self.assertEqual(self.git(r, "rev-list", "--count", "HEAD").strip(), "1")
 
