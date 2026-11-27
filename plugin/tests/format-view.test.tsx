@@ -420,7 +420,7 @@ test('session start registers no bare command and the orch-ui settings show unde
   const ui = await settingsPane($)
   await b.clock.settle()
   expect(await ui.find({ type: 'Button', key: 'opt-format' })).toBeDefined()
-  expect((await texts(ui)).some(t => t === 'orch-ui')).toBe(true)
+  expect((await texts(ui)).some(t => t.startsWith('── orch-ui ─'))).toBe(true)
   // The orch-ui mod has no pane or command of its own any more.
   expect(b.w.opened.filter(o => (o as { id?: string }).id === 'orch-ui')).toEqual([])
   await ui.unmount()

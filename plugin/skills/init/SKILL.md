@@ -74,6 +74,7 @@ instead. Never overwrite an existing `CLAUDE.md`.
       disagree.
    4. *Project facts*: name, one-line purpose, license type (only if LICENSE was picked), budget or
       scope hard limits (free-tier cap, offline only, ...).
+   A follow-up that matters only for one answer of an earlier question is parked after it with `orch ask --show-if "Q<n>=<label>"`, never asked up front.
    Ask the git remote and any push **separately and never as part of this batch** (hard stops, below).
    "No remote" or "don't push" means *not now*: init writes no `git push`/`git remote` deny rule and no
    "nothing is pushed" CLAUDE.md rule for it. Only if the user explicitly asks for a permanent ban, write

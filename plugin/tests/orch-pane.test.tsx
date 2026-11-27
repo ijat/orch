@@ -3,15 +3,17 @@ import type { On } from 'claude-code'
 import type { Engine, MockClock } from 'claude-code/testing'
 
 import {
-  agentPalette, agentPct, agentPctTail, askContext, barCells, barLayout, countTail, fold, goalLine, hhmm, idleMinutes, isStale, lastActivity, lineText, mdLite,
-  bytesText, indexCandidates, indexDetails, indexHeadline, indexLook, indexTarget, overallTail, parseIndex, placeText, plainInput, scopeLabel, shimmer,
+  askContext, barCells, barLayout, dividerLine, fold, goalLine, headingLine, hhmm, idleMinutes, isStale, lastActivity, lineText, mdLite,
+  bytesText, indexCandidates, indexDetails, indexHeadline, indexLook, indexTarget, overallTail, parseIndex, placeText, plainInput, scopeLabel,
   sortByAttention, splitScope, isMine, spawnOf, sparkline, stepsTail, textKey,
-  MEMORY_PROMPT, WAKE_TEXT, doctorAutoCount, doctorCouldNot, doctorProblems, doctorUnfixed, memoryStateOf, parseDoctor, acceptable, answerOf, answersArgv, autoPairs, historyRows, isCritical, mergeOrder, metaText, nextInQueue, optionNote,
+  MEMORY_PROMPT, WAKE_TEXT, doctorAutoCount, doctorCouldNot, doctorProblems, doctorUnfixed, memoryStateOf, parseDoctor, acceptable, answerOf, answersArgv, autoPairs, historyRows, isCritical, metaText, nextInQueue, optionNote,
   pageCount, pickCurrent, pickedLabel, staleQuestion, togglePick, isChosen, isMulti, needsHoldRow, openListOf, skipFor,
   COMPACT_TOOL_FULL, COMPACT_WAKE_TEXT, busyReason,
+  CHANGE_WAKE_TEXT, asksBecause, changeAnswerOf, changeArgv, changeEffects, differs, kindOf, listWindow, navList, paneVisibility, sendPairs,
+  sentEntry, staleChange, isLastToAsk,
 } from '../hooks/pane/lib'
 import type { ItemState, MdLine } from '../hooks/pane/lib'
-import type { DoctorReport, Draft, IndexStatus, StatusQuestion, StatusRole, StatusTask } from '../types'
+import type { DoctorReport, Draft, IndexStatus, StatusQuestion, StatusTask } from '../types'
 
 const NOW = Date.parse('2026-10-29T10:30Z')
 
@@ -79,6 +81,8 @@ type World = {
   answers: string[][]; answered: Ran; onAnswers: (argv: string[]) => void
   // `orch status --question-group <label>`: the stdout to give by label, and the runs.
   groups: Record<string, string | ((skip: number) => string)>; groupRuns: string[][]
+  // `orch answer --change` runs and their answer; `orch status --question-ids` runs and what they print.
+  changes: string[][]; changed: Ran; onChange: () => void; idRuns: string[][]; ids?: string
   toasts: string[]
   wakes: string[]; notes: string[]
   // The tools registered, `session.compact` calls (their instructions), how many of them fail first, and the order of effects.
@@ -125,7 +129,8 @@ function world(on: On, result: Ran = { exitCode: 0, stdout: OUTPUT, stderr: '' }
                env: Record<string, string> = { HOME: '/home/u' }): World {
   const w: World = {
     runs: [], indexRuns: [], opens: 0, paneOpen: true, placed: true, result, index: INDEX_RAN,
-    answers: [], answered: { exitCode: 0, stdout: 'Q1 answered', stderr: '' }, onAnswers: () => {}, groups: {}, groupRuns: [], toasts: [], wakes: [], notes: [], tools: [], compacts: [], compactFails: 0, order: [], settingRuns: [], mythos: 'off', docsRuns: [], agentDocs: 'off', docsOut: 'orch docs enable: done', memoryRuns: [], memoryLocal: 'unset', memoryGlobal: 'unset',
+    answers: [], answered: { exitCode: 0, stdout: 'Q1 answered', stderr: '' }, onAnswers: () => {}, groups: {}, groupRuns: [],
+    changes: [], changed: { exitCode: 0, stdout: 'Q1 changed', stderr: '' }, onChange: () => {}, idRuns: [], toasts: [], wakes: [], notes: [], tools: [], compacts: [], compactFails: 0, order: [], settingRuns: [], mythos: 'off', docsRuns: [], agentDocs: 'off', docsOut: 'orch docs enable: done', memoryRuns: [], memoryLocal: 'unset', memoryGlobal: 'unset',
     doctorRuns: [], doctor: { exitCode: 0, stdout: '', stderr: '' }, doctorFixed: { exitCode: 0, stdout: '', stderr: '' },
     files: new Set(['/home/u/.claude/orch-data/bin/orch-index', 'C:/home/u/.claude/orch-data/bin/orch-index.exe']), uname: 'Darwin arm64\n',
   }
@@ -200,6 +205,16 @@ function world(on: On, result: Ran = { exitCode: 0, stdout: OUTPUT, stderr: '' }
       w.order.push('answers')
       if (w.answered.exitCode === 0) w.onAnswers([...e.argv])
       return { value: { ...w.answered, isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    if (e.argv.includes('answer') && e.argv.includes('--change')) {
+      w.changes.push([...e.argv])
+      w.order.push('change')
+      if (w.changed.exitCode === 0) w.onChange()
+      return { value: { ...w.changed, isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    if (e.argv.includes('--question-ids')) {
+      w.idRuns.push([...e.argv])
+      return { value: { exitCode: w.ids === undefined ? 1 : 0, stdout: w.ids ?? '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     const group = e.argv.indexOf('--question-group')
     if (group >= 0) {
@@ -529,11 +544,30 @@ test('fold: done runs and later items fold separately, the current and the next 
   }
 })
 
-test('countTail writes done of total and the share', () => {
-  expect(countTail(1, 3)).toBe('1/3 · 33%')
-  expect(countTail(3, 7)).toBe('3/7 · 43%')
-  expect(countTail(6, 12)).toBe('6/12 · 50%')
-  expect(countTail(0, 0)).toBe('0/0 · 0%')
+test('a divider is exactly its width: title, count and fill; a long title is clipped and keeps both ends', () => {
+  expect(dividerLine('Task agents', '2 running', 56)).toBe(`── Task agents · 2 running ${'─'.repeat(29)}`)
+  expect(dividerLine('Advanced options', undefined, 56)).toBe(`── Advanced options ${'─'.repeat(36)}`)
+  for (const width of [12, 20, 40, 56, 80]) {
+    for (const [title, right] of [['Needs you', '1 ready to send, 1 open'], ['x'.repeat(100), undefined], ['Steps (M12)', '4/7']] as const) {
+      const row = dividerLine(title, right, width)
+      expect(row).toHaveLength(width)
+      expect(row.startsWith('── ')).toBe(true)
+      expect(row).toMatch(/ ─{2,}$/)
+    }
+  }
+  expect(dividerLine('x'.repeat(100), undefined, 20)).toBe(`── ${'x'.repeat(13)}… ──`)
+  // The count outlives a clipped title where it fits.
+  expect(dividerLine('Needs you', '1 pending', 20)).toBe('── N… · 1 pending ──')
+})
+
+test('a heading is the upper-cased title between heavy rules, exactly its width', () => {
+  expect(headingLine('this session', 30)).toBe(`━━ THIS SESSION ${'━'.repeat(14)}`)
+  for (const width of [14, 20, 58]) {
+    const row = headingLine('also in this repo', width)
+    expect(row).toHaveLength(width)
+    expect(row.startsWith('━━ ')).toBe(true)
+    expect(row.endsWith('━')).toBe(true)
+  }
 })
 
 test('bar layout aligns labels and tails, with no tilde', () => {
@@ -545,45 +579,6 @@ test('bar layout aligns labels and tails, with no tilde', () => {
   expect(barCells(100, 24)).toBe(24)
   expect(barCells(0, 24)).toBe(0)
   expect(overallTail(100, false)).toBe('100%')
-})
-
-test('shimmer moves one cell per frame and repeats', () => {
-  expect(shimmer(0, 5)).toEqual([])
-  const a = shimmer(12, 7)
-  expect(a).toHaveLength(12)
-  expect(a.every(c => /^#[0-9a-f]{6}$/.test(c))).toBe(true)
-  expect(shimmer(12, 7)).toEqual(a)
-  expect(shimmer(12, 7 + 18)).toEqual(a)
-  for (const filled of [3, 5, 12, 24]) {
-    for (let f = 0; f < filled + 7; f++) expect(shimmer(filled, f + 1)).not.toEqual(shimmer(filled, f))
-  }
-})
-
-test('agentPct accepts only integers 0-99', () => {
-  const r = (pct: unknown): StatusRole => ({ role: 'implementer', state: 'in_progress', step: null, note: null, pct } as StatusRole)
-  expect(agentPct(r(40))).toBe(40)
-  expect(agentPct(r(0))).toBe(0)
-  expect(agentPct(r(99))).toBe(99)
-  for (const bad of [undefined, null, -1, 100, 12.5, NaN, Infinity, '40']) expect(agentPct(r(bad))).toBeNull()
-  expect(agentPct({ role: null, state: null, step: null, note: null })).toBeNull()
-  expect(agentPctTail(40)).toBe(' 40%')
-  expect(agentPctTail(0)).toBe('  0%')
-  expect(agentPctTail(99)).toBe(' 99%')
-})
-
-test('agent palettes follow the role base name, and shimmer defaults to green', () => {
-  const green = agentPalette('implementer')
-  expect(agentPalette('implementer:ui')).toBe(green)
-  expect(agentPalette(null)).toBe(green)
-  expect(agentPalette('orchestrator')).toBe(green)
-  expect(agentPalette('planner')).not.toBe(green)
-  expect(agentPalette('code-reviewer:a')).toBe(agentPalette('code-reviewer'))
-  expect(shimmer(12, 7)).toEqual(shimmer(12, 7, green))
-  // Frame 12 puts the highlight at cell 9 of 12: cell 0 is the plain dark end.
-  expect(shimmer(12, 12, agentPalette('code-reviewer'))[0]).toBe('#0891b2')
-  expect(shimmer(12, 12)[0]).toBe('#16a34a')
-  expect(shimmer(12, 7, agentPalette('planner'))).not.toEqual(shimmer(12, 7))
-  expect(shimmer(12, 12, agentPalette('toString'))[0]).toBe('#16a34a')
 })
 
 const T0 = Date.parse('2026-10-29T10:00Z')
@@ -706,8 +701,9 @@ test('the header shows state words, slug or id, the questions badge, and the sco
     expect((await ui.find({ type: 'Button', key: 'task:app/build' }))?.text).toBe('▾ app/build')
     const heads = (await ui.findAll({ type: 'Button' })).filter(b => b.key?.startsWith('task:'))
     expect(heads.map(b => b.key)).toEqual(['task:other/fix', 'task:app/build'])
-    // A folded task keeps its one line: name, state, the questions badge and the overall percent.
-    expect(heads[0]?.text).toMatch(/^▸ other\/fix {2}Waiting for your approval {2}\? 2 questions$/)
+    // A folded task keeps its one line: name, then state, the questions badge and the overall percent at the right edge.
+    expect(heads[0]?.text).toMatch(/^▸ other\/fix {2,}Waiting for your approval {2}\? 2 questions$/)
+    expect(heads[0]?.text).toHaveLength(56)
     await ui.press({ key: 'scope' })
     await ui.unmount()
   }
@@ -749,14 +745,14 @@ test('a failed fetch after a good one keeps the data and says since when', async
   }
 })
 
-test('the card and panels have headings and the goal is folded to one line until pressed', async ($, on) => {
+test('the card has titled dividers and the goal is folded to one line until pressed', async ($, on) => {
   const clock = mock.clock(on, { now: NOW })
   const long = { ...PROGRAM, summary: '- goal: build the app with `cargo`\n- approach:\n  - first a **thing**\n  - then another' }
   world(on, { exitCode: 0, stdout: output(long), stderr: '' })
   await start($, clock)
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount(PANE60(surface))
-    for (const h of ['Agents', 'Milestones', 'Steps (M2)', '1/3 · 33%', '1/2 · 50%']) {
+    for (const h of ['── Task agents · 1 running ', '── Milestones · 1/3 ', '── Steps (M2) · 1/2 ']) {
       expect(await ui.find({ type: 'Text', text: h })).toBeDefined()
     }
     expect(await ui.find({ type: 'Text', text: 'Goal' })).toBeUndefined()
@@ -831,7 +827,7 @@ test('an idle task draws a plain Steps bar', async ($, on) => {
   await ui.unmount()
 })
 
-// -- per-agent progress bar -------------------------------------------------------------------------
+// -- agents draw no progress bar --------------------------------------------------------------------
 
 const withRoles = (...roles: { role: string; pct?: unknown }[]) => ({
   ...PROGRAM,
@@ -840,59 +836,22 @@ const withRoles = (...roles: { role: string; pct?: unknown }[]) => ({
     roles: roles.map(r => ({ role: r.role, state: 'in_progress', step: null, note: null, ...('pct' in r ? { pct: r.pct } : {}) })),
   },
 })
-const barLines = async (ui: { findAll: (q: { type: string; text: RegExp }) => Promise<{ text: string }[]> }) =>
-  (await ui.findAll({ type: 'Text', text: /^ {2}[█░]+ {2} *\d+%$/ })).map(t => t.text)
 
-test('a running agent that reports pct gets a bar under its name, as wide as the Steps bar', async ($, on) => {
+test('an agent draws no bar whatever its pct is, 40, 0 or none; only Overall and Steps do', async ($, on) => {
   const clock = mock.clock(on, { now: NOW })
-  world(on, { exitCode: 0, stdout: output(withRoles({ role: 'implementer', pct: 40 })), stderr: '' })
+  world(on, { exitCode: 0, stdout: output(withRoles({ role: 'implementer', pct: 40 }, { role: 'code-reviewer', pct: 0 }, { role: 'planner' })), stderr: '' })
   await start($, clock)
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount(PANE60(surface))
-    const lines = await barLines(ui)
-    expect(lines).toHaveLength(1)
-    expect(lines[0]).toMatch(/ {2} 40%$/)
-    const steps = (await ui.find({ type: 'Text', text: /^Steps/ }))?.text ?? ''
-    const cells = (t: string) => [...t].filter(c => c === '█' || c === '░').length
-    expect(cells(lines[0] ?? '')).toBe(cells(steps))
-    // Order: name line, bar line, then the tail line.
-    const texts = (await ui.findAll({ type: 'Text', text: /./ })).map(t => t.text)
-    const name = texts.findIndex(t => /implementer/.test(t))
-    const bar = texts.indexOf(lines[0] ?? '')
-    const tail = texts.findIndex(t => /running /.test(t))
-    expect(name).toBeGreaterThanOrEqual(0)
-    expect(bar).toBeGreaterThan(name)
-    expect(tail).toBeGreaterThan(bar)
+    const barred = async () => (await ui.findAll({ type: 'Text', text: /[█░]/ })).map(t => t.text).filter(t => !/^[█░]+$/.test(t))
+    // The rows that hold a cell are the two bars (their Text includes the runs), and no agent row among them.
+    expect((await barred()).map(t => t.slice(0, 7).trim())).toEqual(['Overall', 'Steps'])
+    expect(await allText(ui)).toContain('code-reviewer')
+    const before = await barred()
+    await clock.advance(120)
+    expect(await barred()).toEqual(before)
     await ui.unmount()
   }
-})
-
-test('an agent without a valid pct has no bar line', async ($, on) => {
-  const clock = mock.clock(on, { now: NOW })
-  world(on, { exitCode: 0, stdout: output(withRoles({ role: 'implementer' }, { role: 'planner', pct: 100 }, { role: 'code-reviewer', pct: null })), stderr: '' })
-  await start($, clock)
-  const ui = await $.ui.mount(PANE60('terminal'))
-  expect(await barLines(ui)).toEqual([])
-  await ui.unmount()
-})
-
-test('two running agents each get a bar, in role order, in their own colour and animated', async ($, on) => {
-  const clock = mock.clock(on, { now: NOW })
-  world(on, { exitCode: 0, stdout: output(withRoles({ role: 'implementer', pct: 40 }, { role: 'code-reviewer:a', pct: 15 })), stderr: '' })
-  await start($, clock)
-  const ui = await $.ui.mount(PANE60('terminal'))
-  const lines = await barLines(ui)
-  expect(lines).toHaveLength(2)
-  expect(lines[0]).toMatch(/ 40%$/)
-  expect(lines[1]).toMatch(/ 15%$/)
-  const filled = (l: string) => [...l].filter(c => c === '█').length
-  expect(filled(lines[0] ?? '')).toBeGreaterThan(filled(lines[1] ?? ''))
-  const colours = async () => (await ui.findAll({ type: 'Text', text: /^█+$/ })).map(t => String(t.props.color)).filter(c => c.startsWith('#'))
-  const before = await colours()
-  expect(before.length).toBeGreaterThan(0)
-  await clock.advance(120)
-  expect(await colours()).not.toEqual(before)
-  await ui.unmount()
 })
 
 // -- Haiku: plain summaries and the Ask box ---------------------------------------------------------
@@ -1178,7 +1137,9 @@ test('the Index section sits in the More tab, folded, and opens to the details',
   expect(await ui.find({ type: 'Text', text: 'Index' })).toBeUndefined()
   await ui.press({ key: 'tab:more' })
   expect(await ui.find({ type: 'Text', text: 'Index' })).toBeDefined()
-  expect((await ui.find({ type: 'Button', key: 'index' }))?.text).toBe('▸ stale · 3 behind · 1.4 GB · revised 3m ago  ⚠ stale answers')
+  // The warning would not fit beside the headline here, so it sits on its own row under it.
+  expect((await ui.find({ type: 'Button', key: 'index' }))?.text).toBe('▸ stale · 3 behind · 1.4 GB · revised 3m ago')
+  expect((await ui.find({ type: 'Text', text: /stale answers/ }))?.text).toBe('⚠ stale answers')
   expect(await ui.find({ type: 'Text', text: /contents/ })).toBeUndefined()
   await ui.press({ key: 'index' })
   expect((await ui.find({ type: 'Button', key: 'index' }))?.text).toMatch(/^▾ /)
@@ -1311,13 +1272,13 @@ const listOf = (n: number, doneN: number, label: string) => Array.from({ length:
   return { id: String(i), title: `${label} ${i}`, done: i <= doneN, current: i === doneN + 1, summary: `about ${label} ${i}` }
 })
 
-test('the card shows the goal, facts, both bars and the agents; the panel counts milestones and steps', async ($, on) => {
+test('the card shows the goal, facts, both bars and the agents; its dividers count milestones and steps', async ($, on) => {
   const clock = mock.clock(on, { now: NOW })
   world(on)
   await start($, clock)
   const ui = await $.ui.mount(PANE60('terminal'))
   const text = await allText(ui)
-  for (const want of ['Agents', '1 running', 'Overall  ', 'Steps    ', 'app · standard · roadmap · M2 (two)', 'implementer', 'Milestones', '1/3 · 33%', 'Steps (M2)', '1/2 · 50%']) {
+  for (const want of ['Task agents', '1 running', 'Overall  ', 'Steps    ', 'app · standard · roadmap · M2 (two)', 'implementer', 'Milestones · 1/3', 'Steps (M2) · 1/2']) {
     expect(text).toContain(want)
   }
   expect(text).not.toContain('Now')
@@ -1369,8 +1330,8 @@ test('a long plan: done and later items fold separately, and an expanded item sh
   await start($, clock)
   const ui = await $.ui.mount(PANE60('terminal'))
   const text = await allText(ui)
-  expect(text).toContain('6/12 · 50%')
-  expect(text).toContain('16/30 · 53%')
+  expect(text).toContain('Milestones · 6/12')
+  expect(text).toContain('Steps (M7) · 16/30')
   expect(text).toContain('✓ M1–M6 done')
   expect(text).toContain('✓ 1–16 done')
   expect((await ui.find({ type: 'Button', key: 'fold:app/build:steps:later' }))?.text).toBe('· 12 more')
@@ -1546,16 +1507,17 @@ const counts = (open: number, answered = 0, assumed = 0) => ({ open, answered, a
 // The questions block as `orch status --json` prints it: the first group's open questions in full, the others by count.
 function qblock(open: StatusQuestion[], history: StatusQuestion[] = [], answered = 0) {
   const labels = [...new Set(open.map(labelOf))]
+  const shown = open.filter(q => (q.visibility ?? 'shown') === 'shown')
   return {
-    counts: counts(open.length, answered),
-    groups: labels.map(l => ({ group: l === UNG ? null : l, label: l, counts: counts(open.filter(q => labelOf(q) === l).length) })),
+    counts: counts(shown.length, answered),
+    groups: labels.map(l => ({ group: l === UNG ? null : l, label: l, counts: counts(shown.filter(q => labelOf(q) === l).length) })),
     open_group: labels[0] ?? null,
     open: labels[0] === undefined ? [] : open.filter(q => labelOf(q) === labels[0]),
     history, history_total: history.length,
   }
 }
 const withQs = (t: object, open: StatusQuestion[], history: StatusQuestion[] = [], answered = 0) =>
-  ({ ...t, questions_open: open.length, questions: qblock(open, history, answered) })
+  ({ ...t, questions_open: qblock(open).counts.open, questions: qblock(open, history, answered) })
 
 async function pane($: Engine, on: On, tasks: object[], seed: Record<string, unknown> = {}) {
   const clock = mock.clock(on, { now: NOW })
@@ -1573,8 +1535,7 @@ test('Needs you: one open question, the recommended option preselected, every op
   const reasoned = mkq(2, { options: [qopt('Keep', 'Nothing changes for you.', true), qopt('Change', 'Obvious from the name alone.', false, 'reason')] })
   const { ui } = await pane($, on, [withQs(PROGRAM, [mkq(1), reasoned, critical(3)])])
   const text = await allText(ui)
-  expect(text).toContain('? Needs you')
-  expect(text).toContain('3 pending')
+  expect(text).toContain('── Needs you · 3 open ')
   expect(text).toContain('Should item 1 change?')
   expect(text).toContain('blocks nothing · can be changed later')
   expect(text).toContain('Nothing changes for you.')
@@ -1584,7 +1545,7 @@ test('Needs you: one open question, the recommended option preselected, every op
   expect(text).not.toContain('Should item 2 change?')
   expect((await buttonText(ui, 'app/build:Q1:o0'))).toMatch(/^● Keep · Recommended$/)
   expect((await buttonText(ui, 'app/build:Q1:o1'))).toMatch(/^○ Change$/)
-  await ui.press({ key: 'next:app/build' })
+  await ui.press({ key: 'nav-next:app/build' })
   expect(await allText(ui)).toContain('No explanation: Obvious from the name alone.')
   await ui.unmount()
 })
@@ -1592,17 +1553,16 @@ test('Needs you: one open question, the recommended option preselected, every op
 test('Next moves on, a critical question has nothing preselected, the last one sends the batch and wakes once', async ($, on) => {
   const { ui, w, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), critical(3)])])
   w.onAnswers = () => { w.result = { exitCode: 0, stdout: output(PROGRAM), stderr: '' } }
-  expect(await buttonText(ui, 'next:app/build')).toBe('Next')
-  await ui.press({ key: 'next:app/build' })
+  expect(await buttonText(ui, 'nav-next:app/build')).toBe('Next ›')
+  await ui.press({ key: 'nav-next:app/build' })
   expect(await allText(ui)).toContain('Should item 2 change?')
-  await ui.press({ key: 'next:app/build' })
+  await ui.press({ key: 'nav-next:app/build' })
 
-  // Question 3 is critical: no option is chosen, so there is no Send yet.
+  // Question 3 is critical: no option is chosen, so Send takes only the two confirmed ones. It is the last row.
   expect(await allText(ui)).toContain('Delete item 3 for good?')
   expect(await allText(ui)).toContain('blocks nothing · cannot be undone')
-  expect(await allText(ui)).toContain('Choose an option first')
-  expect(await buttonText(ui, 'send:app/build')).toBeUndefined()
-  expect(await buttonText(ui, 'next:app/build')).toBeUndefined()
+  expect(await buttonText(ui, 'send:app/build')).toBe('Send 2 answers')
+  expect(await buttonText(ui, 'nav-next:app/build')).toBeUndefined()
   expect(await buttonText(ui, 'app/build:Q3:o0')).toBe('○ Delete')
   expect(await buttonText(ui, 'app/build:Q3:o1')).toBe('○ Keep it')
   expect(w.answers).toEqual([])
@@ -1618,15 +1578,20 @@ test('Next moves on, a critical question has nothing preselected, the last one s
   await ui.unmount()
 })
 
-test('a pick counts only after Next; Send now sends the confirmed ones and the rest stay open', async ($, on) => {
+test('a click counts for Send at once; an unclicked preselection stays out and the rest stay open', async ($, on) => {
   const { ui, w } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), mkq(3)])])
   await ui.press({ key: 'app/build:Q1:o1' })
   expect(await buttonText(ui, 'app/build:Q1:o1')).toBe('● Change')
-  expect(await buttonText(ui, 'send-now:app/build')).toBeUndefined()
-  await ui.press({ key: 'next:app/build' })
-  expect(await buttonText(ui, 'send-now:app/build')).toBe('Send 1 now · 2 stay open')
-  expect(await buttonText(ui, 'row:app/build:Q1')).toMatch(/^✓ Question 1: Item 1 {2}→ Change$/)
-  await ui.press({ key: 'send-now:app/build' })
+  // The clicked question stays in view and is ready, without Next.
+  expect(await allText(ui)).toContain('Should item 1 change?')
+  expect(await buttonText(ui, 'row:app/build:Q1')).toMatch(/^▸ 1 +Item 1 +ready to send$/)
+  expect(await buttonText(ui, 'send:app/build')).toBe('Send 1 answer')
+  await ui.press({ key: 'row:app/build:Q3' })
+  // Q3 is in view with its preselection, and Q2 is still to ask: only the clicked answer goes.
+  expect(await buttonText(ui, 'row:app/build:Q1')).toMatch(/ready to send$/)
+  expect(await buttonText(ui, 'row:app/build:Q3')).toMatch(/open$/)
+  expect(await buttonText(ui, 'send:app/build')).toBe('Send 1 answer')
+  await ui.press({ key: 'send:app/build' })
   expect(w.answers).toEqual([[ORCH, 'answers', '-t', 'app/build', '--via', 'pane', '--', 'Q1', 'Change']])
   expect(w.wakes).toHaveLength(1)
   await ui.unmount()
@@ -1636,7 +1601,7 @@ test('a failing orch answers wakes nobody, keeps the picks and shows the error',
   const { ui, w, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2)])])
   w.answered = { exitCode: 1, stdout: '', stderr: 'orch: boom\nmore' }
   await ui.press({ key: 'app/build:Q1:o1' })
-  await ui.press({ key: 'next:app/build' })
+  await ui.press({ key: 'nav-next:app/build' })
   await ui.press({ key: 'send:app/build' })
   expect(w.answers).toHaveLength(1)
   expect(w.wakes).toEqual([])
@@ -1654,15 +1619,15 @@ test('a failing orch answers wakes nobody, keeps the picks and shows the error',
 
 test('a draft for a question that was answered elsewhere is dropped on the refusal, the rest can go', async ($, on) => {
   const { ui, w } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), mkq(3)])])
-  await ui.press({ key: 'next:app/build' })
-  await ui.press({ key: 'next:app/build' })
+  await ui.press({ key: 'nav-next:app/build' })
+  await ui.press({ key: 'nav-next:app/build' })
   w.answered = { exitCode: 1, stdout: '', stderr: 'orch: Q2 is answered, not open; nothing written' }
-  await ui.press({ key: 'send-now:app/build' })
+  await ui.press({ key: 'send:app/build' })
   expect(w.wakes).toEqual([])
   expect(await allText(ui)).toContain('The draft for Q2 was dropped; send again.')
   w.answered = { exitCode: 0, stdout: 'ok', stderr: '' }
-  await ui.press({ key: 'send-now:app/build' })
-  expect(w.answers[1]).toEqual([ORCH, 'answers', '-t', 'app/build', '--via', 'pane', '--', 'Q1', 'Keep'])
+  await ui.press({ key: 'send:app/build' })
+  expect(w.answers[1]).toEqual([ORCH, 'answers', '-t', 'app/build', '--via', 'pane', '--', 'Q1', 'Keep', 'Q3', 'Keep'])
   await ui.unmount()
 })
 
@@ -1671,7 +1636,7 @@ test('an answer travels as one argv element after `--`, never through a shell', 
   const nasty = `x'; rm -rf / $(id) --flag "q" \`y\``
   await ui.input({ key: 'app/build:Q1:own', text: nasty })
   expect(await allText(ui)).toContain(`● Your answer: ${nasty}`)
-  await ui.press({ key: 'next:app/build' })
+  await ui.press({ key: 'nav-next:app/build' })
   await ui.press({ key: 'send:app/build' })
   const argv = w.answers[0] ?? []
   expect(argv.slice(0, 7)).toEqual([ORCH, 'answers', '-t', 'app/build', '--via', 'pane', '--'])
@@ -1685,12 +1650,13 @@ test('Accept confirms the recommended answers and leaves a critical question ope
   expect(await buttonText(ui, 'accept:app/build')).toBe('Accept all recommended (2)')
   await ui.press({ key: 'accept:app/build' })
   expect(w.answers).toEqual([])
-  expect(await buttonText(ui, 'row:app/build:Q1')).toMatch(/^✓ /)
-  expect(await buttonText(ui, 'row:app/build:Q2')).toMatch(/^✓ /)
-  expect(await buttonText(ui, 'row:app/build:Q3')).toMatch(/^▾ /)
+  expect(await buttonText(ui, 'row:app/build:Q1')).toMatch(/^▸ /)
+  expect(await buttonText(ui, 'row:app/build:Q2')).toMatch(/^▸ /)
+  expect(await buttonText(ui, 'row:app/build:Q3')).toMatch(/^○ /)
   expect(await allText(ui)).toContain('Delete item 3 for good?')
-  expect(await buttonText(ui, 'send-now:app/build')).toBe('Send 2 now · 2 stay open')
-  await ui.press({ key: 'send-now:app/build' })
+  expect(await buttonText(ui, 'send:app/build')).toBe('Send 2 answers')
+  expect(await allText(ui)).toContain('── Needs you · 2 ready to send, 2 open ')
+  await ui.press({ key: 'send:app/build' })
   expect(w.answers[0]).toEqual([ORCH, 'answers', '-t', 'app/build', '--via', 'pane', '--', 'Q1', 'Keep', 'Q2', 'Keep'])
   await ui.unmount()
 })
@@ -1714,12 +1680,12 @@ test('a poll keeps the draft and the open question, and a new question joins the
   // Q9 arrives and sorts first in the data.
   w.result = { exitCode: 0, stdout: output(withQs(PROGRAM, [mkq(9), mkq(1), mkq(2)])), stderr: '' }
   await clock.advance(8000)
-  expect(await allText(ui)).toContain('3 pending')
+  expect(await allText(ui)).toContain('── Needs you · 1 ready to send, 2 open ')
   expect(await allText(ui)).toContain('Should item 1 change?')
   expect(await buttonText(ui, 'app/build:Q1:o1')).toBe('● Change')
-  await ui.press({ key: 'next:app/build' })
+  await ui.press({ key: 'nav-next:app/build' })
   expect(await allText(ui)).toContain('Should item 2 change?')
-  await ui.press({ key: 'next:app/build' })
+  await ui.press({ key: 'nav-next:app/build' })
   expect(await allText(ui)).toContain('Should item 9 change?')
   await ui.unmount()
 })
@@ -1754,11 +1720,12 @@ test('a Send for another folder\'s task records the answers, says so, and neithe
   await ui.unmount()
 })
 
-test('the panel folds to its title', async ($, on) => {
+test('the Needs you section folds to its divider', async ($, on) => {
   const { ui } = await pane($, on, [withQs(PROGRAM, [mkq(1)])])
+  expect(await buttonText(ui, 'needs-fold:app/build')).toMatch(/^── Needs you · 1 ready to send ─+$/)
   await ui.press({ key: 'needs-fold:app/build' })
   expect(await allText(ui)).not.toContain('Should item 1 change?')
-  expect(await allText(ui)).toContain('1 pending')
+  expect(await buttonText(ui, 'needs-fold:app/build')).toMatch(/^── ▸ Needs you · 1 ready to send ─+$/)
   await ui.press({ key: 'needs-fold:app/build' })
   expect(await allText(ui)).toContain('Should item 1 change?')
   await ui.unmount()
@@ -1778,7 +1745,7 @@ test('a question whose options are not loaded yet says so, and can still be answ
 test('drafts survive a restart: they are read back from the store and sent', async ($, on) => {
   const draft: Draft = { pick: 'Change', custom: null, confirmed: true, skipped: false, group: UNG, answer: 'Change' }
   const { ui, w } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2)])], { drafts: { 'app/build': { Q1: draft } } })
-  expect(await buttonText(ui, 'row:app/build:Q1')).toMatch(/^✓ Question 1/)
+  expect(await buttonText(ui, 'row:app/build:Q1')).toMatch(/^▸ 1 +Item 1 +ready to send$/)
   expect(await allText(ui)).toContain('Should item 2 change?')
   expect(await buttonText(ui, 'send:app/build')).toBe('Send 2 answers')
   await ui.press({ key: 'send:app/build' })
@@ -1893,11 +1860,11 @@ test('200 questions: groups, a long list drawn as a few rows, a critical one sur
   const open = many()
   expect(open.length).toBe(200)
   const { ui, w } = await pane($, on, [withQs(PROGRAM, open, [], 12)])
-  expect(await allText(ui)).toContain('200 pending')
+  expect(await allText(ui)).toContain('── Needs you · 200 open ')
   expect(await allText(ui)).toContain('12 of 212 sent')
   expect(await allText(ui)).toContain('Pane layout')
   expect(await allText(ui)).toContain('Release notes')
-  expect(await allText(ui)).toContain('· 18 more')
+  expect(await allText(ui)).toContain('· 14 more')
   expect((await buttons(ui)).length).toBeLessThan(30)
   expect(await allText(ui)).toContain('20 left')
 
@@ -1913,8 +1880,9 @@ test('200 questions: groups, a long list drawn as a few rows, a critical one sur
   await ui.press({ key: 'accept:app/build' })
   // The critical one is still the open question.
   expect(await allText(ui)).toContain('Delete item 33 for good?')
-  expect(await buttonText(ui, 'send-now:app/build')).toBe('Send 39 now · 161 stay open')
-  await ui.press({ key: 'send-now:app/build' })
+  expect(await buttonText(ui, 'send:app/build')).toBe('Send 39 answers')
+  expect(await allText(ui)).toContain('39 ready to send, 161 open')
+  await ui.press({ key: 'send:app/build' })
   const argv = w.answers[0] ?? []
   expect(argv.slice(0, 7)).toEqual([ORCH, 'answers', '-t', 'app/build', '--via', 'pane', '--'])
   expect(argv.length).toBe(7 + 39 * 2)
@@ -1934,8 +1902,10 @@ test('a pick made in one group survives switching to the ungrouped group', async
   expect(await allText(ui)).toContain('Should item 3 change?')
   expect(JSON.stringify(store.get('drafts'))).toContain('"Q1"')
   expect(JSON.stringify(store.get('drafts'))).toContain('"pick":"Change"')
-  // Back in Area A the pick is still the one that shows.
+  // Back in Area A the pick is still the one that shows, and it is ready.
   await ui.press({ key: 'group:app/build:Area A' })
+  expect(await buttonText(ui, 'row:app/build:Q1')).toMatch(/ready to send$/)
+  await ui.press({ key: 'row:app/build:Q1' })
   expect(await buttonText(ui, 'app/build:Q1:o1')).toBe('● Change')
   await ui.unmount()
 })
@@ -1953,7 +1923,7 @@ test('a draft stored before groups were recorded (group null) is kept when a gro
 test('a new question in another group does not move the open question on a poll', async ($, on) => {
   const a = [mkq(1, { group: 'Area A' }), mkq(2, { group: 'Area A' })]
   const { ui, w, clock } = await pane($, on, [withQs(PROGRAM, a)])
-  await ui.press({ key: 'next:app/build' })
+  await ui.press({ key: 'nav-next:app/build' })
   expect(await allText(ui)).toContain('Should item 2 change?')
   // Q9 blocks everything, so it sorts first and its group becomes the data's open group.
   const open = [mkq(9, { group: 'Area B', blocks: 'all' }), ...a]
@@ -2057,15 +2027,19 @@ test('option notes, meta text, queue order and the next question', () => {
   expect(metaText(mkq(1, { blocks: '5' }))).toBe('blocks step 5 · can be changed later')
   expect(metaText(mkq(1, { blocks: 'all', reversible: 'no' }))).toBe('blocks everything · cannot be undone')
   expect(metaText(mkq(1, { blocks: null as unknown as string, reversible: 'unknown' }))).toBe('blocks everything · may not be undoable')
-  expect(mergeOrder(['Q2', 'Q1', 'Q7'], ['Q9', 'Q1', 'Q2'])).toEqual(['Q2', 'Q1', 'Q9'])
-  expect(mergeOrder(undefined, ['Q1', 'Q2'])).toEqual(['Q1', 'Q2'])
   const dr = (confirmed: boolean, skipped = false): Draft => ({ pick: null, custom: null, confirmed, skipped, group: null, answer: confirmed ? 'x' : null })
   expect(nextInQueue(['Q1', 'Q2', 'Q3'], { Q2: dr(true) }, 'Q1')).toBe('Q3')
   expect(nextInQueue(['Q1', 'Q2', 'Q3'], { Q3: dr(false, true) }, 'Q2')).toBe('Q1')
   expect(nextInQueue(['Q1'], undefined, 'Q1')).toBeNull()
-  expect(pickCurrent(['Q1', 'Q2'], { Q1: dr(true) }, 'Q1')).toBe('Q2')
-  expect(pickCurrent(['Q1', 'Q2'], undefined, 'Q2')).toBe('Q2')
-  expect(pickCurrent(['Q1', 'Q2'], undefined, 'Q9')).toBe('Q1')
+  // A listed row stays in view, a confirmed one too; a sent one only when the person went to it.
+  const rows = [mkq(1), mkq(2)]
+  expect(pickCurrent(rows, { Q1: dr(true) }, 'Q1')).toBe('Q1')
+  expect(pickCurrent(rows, { Q1: dr(true) }, null)).toBe('Q2')
+  expect(pickCurrent(rows, undefined, 'Q2')).toBe('Q2')
+  expect(pickCurrent(rows, undefined, 'Q9')).toBe('Q1')
+  const withSent = [mkq(1, { status: 'answered', answer: 'Keep' }), mkq(2)]
+  expect(pickCurrent(withSent, undefined, 'Q1')).toBe('Q2')
+  expect(pickCurrent(withSent, undefined, 'Q1', 'Q1')).toBe('Q1')
 })
 
 test('a multi-select question: toggled picks join with `|`; no preselect, no typed text, no accept, no auto', () => {
@@ -2133,7 +2107,7 @@ test('mobile draws the questions and takes picks; typed answers need an Input it
   expect(await allText(ui)).toContain('Should item 1 change?')
   expect(await ui.find({ type: 'Input', key: 'app/build:Q1:own' })).toBeUndefined()
   await ui.press({ key: 'app/build:Q1:o1' })
-  await ui.press({ key: 'next:app/build' })
+  await ui.press({ key: 'nav-next:app/build' })
   await ui.press({ key: 'send:app/build' })
   expect(w.answers[0]).toEqual([ORCH, 'answers', '-t', 'app/build', '--via', 'pane', '--', 'Q1', 'Change', 'Q2', 'Keep'])
   await ui.unmount()
@@ -2151,10 +2125,10 @@ test('Hold on closes every list of options, is never preselected, and sends the 
   await ui.press({ key: 'app/build:Q1:hold' })
   expect(await buttonText(ui, 'app/build:Q1:hold')).toBe('● Hold on')
   expect(await buttonText(ui, 'app/build:Q1:o0')).toBe('○ Keep · Recommended')
-  await ui.press({ key: 'next:app/build' })
+  await ui.press({ key: 'nav-next:app/build' })
   // The critical question has Hold on too, and nothing chosen.
   expect(await buttonText(ui, 'app/build:Q2:hold')).toBe('○ Hold on')
-  expect(await allText(ui)).toContain('Choose an option first')
+  expect(await buttonText(ui, 'send:app/build')).toBe('Send 1 answer')
   await ui.press({ key: 'app/build:Q2:o0' })
   await ui.press({ key: 'send:app/build' })
   expect(w.answers[0]).toEqual([ORCH, 'answers', '-t', 'app/build', '--via', 'pane', '--', 'Q1', 'Hold on', 'Q2', 'Delete'])
@@ -2190,15 +2164,15 @@ test('the options of a question past the first full ones are fetched with --ques
   // The next question lacks its options, so the first poll already asked: the window from index 1 on (orch had no answer yet).
   expect(w.groupRuns).toHaveLength(1)
   w.groups[UNG] = skip => output({ ...withQs(PROGRAM, base), questions: { ...qblock(base), open: base.map((q, i) => (i < skip ? tail(i + 1) : mkq(i + 1, { text: `Whole text ${i + 1}` }))) } })
-  await ui.press({ key: 'next:app/build' })
+  await ui.press({ key: 'nav-next:app/build' })
   expect(w.groupRuns[1]).toEqual([ORCH, 'status', '--json', '--cwd', '/proj', '--question-group', UNG, '--question-skip', '1'])
   expect(w.groupRuns[0]).toEqual(w.groupRuns[1])
   expect(await allText(ui)).toContain('Whole text 2')
   expect(await buttonText(ui, 'app/build:Q2:o0')).toMatch(/^● Keep/)
   expect(await allText(ui)).not.toContain('Loading the options…')
   // Q3 and Q4 came in the same window: no second fetch for them.
-  await ui.press({ key: 'next:app/build' })
-  await ui.press({ key: 'next:app/build' })
+  await ui.press({ key: 'nav-next:app/build' })
+  await ui.press({ key: 'nav-next:app/build' })
   expect(await buttonText(ui, 'app/build:Q4:o0')).toMatch(/^● Keep/)
   expect(w.groupRuns).toHaveLength(2)
   await ui.unmount()
@@ -2217,6 +2191,627 @@ test('skipFor starts the window at the first of the open and the next question t
   const full2 = { 'app/build\nQ3': mkq(3) }
   const t = { id: 'app/build', questions: qblock(list) } as unknown as StatusTask
   expect(openListOf(t, null, {}, full2).map(q => q.detail)).toEqual(['full', 'full', 'full', 'compact'])
+  // A fetched entry of another status (the question was sent, then asked again) never stands in; visibility stays the list's.
+  expect(openListOf(t, null, {}, { 'app/build\nQ3': mkq(3, { status: 'answered', answer: 'Keep' }) })[2]?.status).toBe('open')
+  const revealed = { ...t, questions: qblock([full(1), mkq(3, { detail: 'compact', options: [], visibility: 'hidden' })]) } as unknown as StatusTask
+  expect(openListOf(revealed, null, {}, full2)[1]).toMatchObject({ detail: 'full', visibility: 'hidden' })
+})
+
+// -- dependent questions: the pure rules ------------------------------------------------------------------
+
+const draft = (over: Partial<Draft>): Draft => ({ pick: null, custom: null, confirmed: false, skipped: false, group: null, answer: null, ...over })
+const confirmed = (answer: string) => draft({ confirmed: true, pick: answer, answer })
+// Q7 `Add a limit` / `No limit`; Q8 asked when Q7 is `Add a limit`.
+const limit = (over: Partial<StatusQuestion> = {}) => mkq(7, {
+  topic: 'Agent message limit', options: [qopt('Add a limit', 'Stops long exchanges.', true), qopt('No limit', 'Never stops them.')], ...over,
+})
+const follow = (n: number, parent: number, any: string[], over: Partial<StatusQuestion> = {}) =>
+  mkq(n, { show_if: [{ id: `Q${parent}`, any }], visibility: 'hidden', ...over })
+const sentQ = (n: number, answer: string, over: Partial<StatusQuestion> = {}) => mkq(n, {
+  status: 'answered', answer, answered: '2026-10-29T10:18Z', detail: 'history', options: [], visibility: 'shown', old_answers: [], changed: null, ...over,
+})
+
+test('paneVisibility: only a confirmed answer, the question in view, or a pick or typed text decides a follow-up', () => {
+  const [q7, q8, q9] = [limit(), follow(8, 7, ['Add a limit']), follow(9, 8, ['Keep'])]
+  const list = [q7, q8, q9]
+  const seen = (q: StatusQuestion, drafts: Record<string, Draft> | undefined, current: string | null) => paneVisibility(q, list, drafts, current)
+  // Nothing said about Q7: its recommendation counts only while it is in view.
+  expect(seen(q8, undefined, null)).toBe('hidden')
+  expect(seen(q8, undefined, 'Q11')).toBe('hidden')
+  expect(seen(q8, undefined, 'Q7')).toBe('shown')
+  // With a follow-up in view, the preselections it follows count too, so it stays listed.
+  expect(seen(q8, undefined, 'Q8')).toBe('shown')
+  expect(seen(q9, undefined, 'Q9')).toBe('shown')
+  expect(seen(q8, { Q7: draft({ pick: 'No limit' }) }, 'Q8')).toBe('not_needed')
+  expect(seen(q8, { Q7: draft({ skipped: true }) }, null)).toBe('hidden')
+  expect(seen(q8, { Q7: draft({ pick: 'Add a limit' }) }, null)).toBe('shown')
+  expect(seen(q8, { Q7: draft({ pick: 'No limit' }) }, null)).toBe('not_needed')
+  expect(seen(q8, { Q7: draft({ custom: 'Add a limit' }) }, null)).toBe('shown')
+  expect(seen(q8, { Q7: draft({ custom: 'ten, say' }) }, null)).toBe('not_needed')
+  expect(seen(q8, { Q7: draft({ pick: 'Gone' }) }, null)).toBe('hidden')
+  expect(seen(q8, { Q7: confirmed('Add a limit') }, 'Q9')).toBe('shown')
+  expect(seen(q8, { Q7: confirmed('Hold on') }, null)).toBe('hidden')
+  // A chain: a follow-up of a question that is not shown is not shown, whatever draft it kept.
+  expect(seen(q9, { Q7: confirmed('Add a limit'), Q8: confirmed('Keep') }, null)).toBe('shown')
+  expect(seen(q9, { Q7: confirmed('No limit'), Q8: confirmed('Keep') }, null)).toBe('not_needed')
+  expect(seen(q9, { Q8: confirmed('Keep') }, null)).toBe('hidden')
+  // A multi-select parent: any picked part counts.
+  const multi = mkq(1, { multi: true, options: [qopt('A', 'x'), qopt('B', 'y'), qopt('C', 'z')] })
+  const child = follow(2, 1, ['B'])
+  expect(paneVisibility(child, [multi, child], { Q1: draft({ pick: 'A|B' }) }, null)).toBe('shown')
+  expect(paneVisibility(child, [multi, child], { Q1: draft({ pick: 'A|C' }) }, null)).toBe('not_needed')
+  // The CLI's word stands where no open parent is listed; a held sent parent keeps the follow-up hidden.
+  const both = mkq(10, { show_if: [{ id: 'Q5', any: ['Keep'] }, { id: 'Q7', any: ['Add a limit'] }], visibility: 'hidden' })
+  const picked = { Q7: confirmed('Add a limit') }
+  expect(paneVisibility(both, [q7, both], picked, null, [sentQ(5, 'Keep')])).toBe('shown')
+  expect(paneVisibility(both, [q7, both], picked, null, [sentQ(5, 'Hold on')])).toBe('hidden')
+  expect(paneVisibility(follow(8, 5, ['Keep']), [], undefined, null, [sentQ(5, 'Hold on')])).toBe('hidden')
+  expect(paneVisibility(follow(8, 7, ['x'], { visibility: 'not_needed' }), [q7], { Q7: confirmed('x') }, null)).toBe('not_needed')
+  expect(paneVisibility(mkq(3), [mkq(3)], undefined, null)).toBe('shown')
+})
+
+test('navList: by number; the shown open questions, the newest five sent, their sent parents and the named ones', () => {
+  // The history is newest first: Q9 down to Q2, then Q1.
+  const history = [9, 8, 7, 6, 5, 4, 3, 2, 1].map(n => sentQ(n, 'Keep', n === 8 ? { show_if: [{ id: 'Q2', any: ['Keep'] }] } : {}))
+  const open = [follow(12, 3, ['Keep'], { visibility: 'shown' }), mkq(11), follow(13, 11, ['Change'])]
+  const ids = (pinned: (string | null)[], drafts?: Record<string, Draft>, current: string | null = null) =>
+    navList(open, history, UNG, drafts, pinned, current).map(q => q.id)
+  expect(ids([])).toEqual(['Q2', 'Q3', 'Q5', 'Q6', 'Q7', 'Q8', 'Q9', 'Q11', 'Q12'])
+  expect(ids(['Q1', null])).toEqual(['Q1', 'Q2', 'Q3', 'Q5', 'Q6', 'Q7', 'Q8', 'Q9', 'Q11', 'Q12'])
+  expect(ids([], { Q11: draft({ pick: 'Change' }) })).toContain('Q13')
+  expect(ids([], undefined, 'Q11')).not.toContain('Q13')   // the preselection is `Keep`
+  expect(navList([], history, 'Other group', undefined, ['Q1'], null)).toEqual([])
+})
+
+test('sendPairs takes confirmed answers and the question in view, never a follow-up they do not show; kindOf and the window', () => {
+  const list = [limit(), follow(8, 7, ['Add a limit']), mkq(9)]
+  const child = { Q8: confirmed('Keep') }
+  expect(sendPairs(list, { Q7: draft({ pick: 'Add a limit' }), ...child })).toEqual([])
+  expect(sendPairs(list, { Q7: draft({ pick: 'Add a limit' }), ...child }, list[2]!)).toEqual([['Q9', 'Keep']])
+  expect(sendPairs(list, child, list[0]!)).toEqual([['Q8', 'Keep'], ['Q7', 'Add a limit']])
+  // A follow-up shown only by the preselection of the question in view is not confirmed, so not sent with it.
+  expect(sendPairs(list, undefined, list[0]!)).toEqual([['Q7', 'Add a limit']])
+  expect(sendPairs(list, { Q7: confirmed('No limit'), ...child })).toEqual([['Q7', 'No limit']])
+  expect(sendPairs([], { Q40: confirmed('x') })).toEqual([['Q40', 'x']])   // unknown here: the CLI checks it
+  expect(kindOf(mkq(1), new Set(['Q1']))).toBe('ready')
+  expect(kindOf(mkq(1), new Set())).toBe('open')
+  expect(kindOf(sentQ(1, 'Keep'), new Set(['Q1']))).toBe('sent')
+  expect(listWindow(20, 0, 6)).toEqual({ start: 0, end: 6 })
+  expect(listWindow(20, 10, 6)).toEqual({ start: 7, end: 13 })
+  expect(listWindow(20, 19, 6)).toEqual({ start: 14, end: 20 })
+  expect(listWindow(3, 2, 6)).toEqual({ start: 0, end: 3 })
+})
+
+test('a hidden or not-needed question is neither auto-answered nor listed', () => {
+  expect(autoPairs([mkq(1, { visibility: 'hidden' }), mkq(2, { visibility: 'not_needed' }), mkq(3)], undefined)).toEqual([['Q3', 'Keep']])
+  expect(navList([mkq(1, { visibility: 'hidden' }), mkq(2, { visibility: 'not_needed' }), mkq(3)], [], UNG, undefined, [], null).map(q => q.id)).toEqual(['Q3'])
+})
+
+test('isLastToAsk: nothing else listed is still to ask', () => {
+  expect(isLastToAsk(['Q1'], undefined, 'Q1')).toBe(true)
+  expect(isLastToAsk(['Q1', 'Q2'], undefined, 'Q1')).toBe(false)
+  expect(isLastToAsk(['Q1', 'Q2'], { Q2: confirmed('Keep') }, 'Q1')).toBe(true)
+  expect(isLastToAsk(['Q1', 'Q2'], { Q2: draft({ skipped: true }) }, 'Q1')).toBe(true)
+})
+
+test('changeEffects names the direct follow-ups a change removes or brings back', () => {
+  const q7 = sentQ(7, 'Add a limit', { options: limit().options })
+  const open = [follow(8, 7, ['Add a limit'], { visibility: 'shown' }), follow(10, 8, ['Keep'])]
+  expect(changeEffects(q7, 'No limit', open, [q7])).toEqual(['Choosing "No limit" removes Question 8.'])
+  expect(changeEffects(q7, 'Hold on', open, [q7])).toEqual(['Choosing "Hold on" removes Question 8.'])
+  expect(changeEffects(q7, 'Add a limit', open, [q7])).toEqual([])
+  const gone = sentQ(7, 'No limit', { options: limit().options })
+  const back = follow(8, 7, ['Add a limit'], { visibility: 'not_needed' })
+  expect(changeEffects(gone, 'Add a limit', [back], [gone])).toEqual(['Choosing "Add a limit" brings back Question 8.'])
+  // A second condition that does not hold keeps it away.
+  const two = { ...back, show_if: [...back.show_if!, { id: 'Q5', any: ['Change'] }] }
+  expect(changeEffects(gone, 'Add a limit', [two], [gone, sentQ(5, 'Keep')])).toEqual([])
+  expect(changeEffects(gone, 'Add a limit', [two], [gone, sentQ(5, 'Change')])).toHaveLength(1)
+  // An answered follow-up is removed too.
+  expect(changeEffects(q7, 'No limit', [], [q7, sentQ(8, '20', { show_if: [{ id: 'Q7', any: ['Add a limit'] }] })]))
+    .toEqual(['Choosing "No limit" removes Question 8.'])
+})
+
+test('asksBecause, the change answer, its argv and wake text, a stale change and the full entry of a sent question', () => {
+  const q8 = follow(8, 7, ['Add a limit', 'Both'])
+  expect(asksBecause(q8, [q8], [sentQ(7, 'Add a limit')], undefined, null)).toBe('Asked because you chose "Add a limit" in Question 7.')
+  expect(asksBecause(q8, [limit(), q8], [], { Q7: draft({ pick: 'Add a limit' }) }, null)).toBe('Asked because you chose "Add a limit" in Question 7.')
+  expect(asksBecause(mkq(1), [], [], undefined, null)).toBeNull()
+  const q = limit({ status: 'answered', answer: 'Add a limit' })
+  expect(changeAnswerOf(q, undefined)).toBeNull()
+  expect(changeAnswerOf(q, { pick: 'No limit', custom: null })).toBe('No limit')
+  expect(changeAnswerOf(q, { pick: 'No limit', custom: ' my words ' })).toBe('my words')
+  expect(differs(q, 'Add a limit')).toBe(false)
+  expect(differs(q, 'No limit')).toBe(true)
+  const multi = mkq(1, { multi: true, status: 'answered', answer: 'A|B' })
+  expect(differs(multi, 'B|A')).toBe(false)
+  expect(differs(multi, 'B')).toBe(true)
+  expect(changeArgv(false, '/o', 'a/b', 'Q7', '--x y')).toEqual(['/o', 'answer', '-t', 'a/b', '--change', '--via', 'pane', '--', 'Q7', '--x y'])
+  expect(changeArgv(true, 'C:/o', 'a/b', 'Q7', 'k')[0]).toBe('python')
+  expect(CHANGE_WAKE_TEXT('Q7')).toBe('orch-pane: the user changed the answer to Q7. Run `orch checkpoint` and follow SKILL.md § Checkpoints and questions on changed answers.')
+  expect(staleChange('orch: Q7 is open: answer it without --change')).toBe('Q7')
+  expect(staleChange('orch: no question Q7 in /x/questions.md')).toBe('Q7')
+  expect(staleChange('orch: unchanged; nothing written')).toBeNull()
+  const listed = sentQ(7, 'Add a limit')
+  const full = { ...listed, detail: 'full' as const, options: limit().options }
+  expect(sentEntry(listed, full).options).toHaveLength(2)
+  expect(sentEntry(listed, undefined)).toBe(listed)
+  expect(sentEntry({ ...listed, changed: '2026-10-29T10:40Z' }, full).options).toEqual([])   // a stale fetch is not used
+})
+
+// -- dependent questions: in the pane ----------------------------------------------------------------------
+
+// Q7 preselects `No limit`, so nothing is revealed until the person picks; Q9 has nothing preselected.
+const chain = () => [
+  limit({ options: [qopt('Add a limit', 'Stops long exchanges.'), qopt('No limit', 'Never stops them.', true)] }),
+  follow(8, 7, ['Add a limit'], { topic: 'Message limit' }),
+  mkq(9, { topic: 'Idle time', options: [qopt('30 minutes', 'Soon.'), qopt('2 hours', 'Late.')] }),
+]
+const listed = async (ui: Ui) => (await buttons(ui)).filter(k => k.startsWith('row:')).map(k => k.split(':')[2])
+const draftsKept = (store: Map<string, unknown>) => (store.get('drafts') as Record<string, Record<string, Draft>> | undefined)?.['app/build'] ?? {}
+
+test('a pick reveals a follow-up at once, unpicking hides it and keeps its answer, and both go in one Send', async ($, on) => {
+  const { ui, w, store } = await pane($, on, [withQs(PROGRAM, chain())])
+  expect(await listed(ui)).toEqual(['Q7', 'Q9'])
+  expect(await allText(ui)).toContain('1 of 2')
+  await ui.press({ key: 'app/build:Q7:o0' })
+  expect(await listed(ui)).toEqual(['Q7', 'Q8', 'Q9'])
+  expect(await allText(ui)).toContain('1 of 3')
+  expect(await allText(ui)).toContain('── Needs you · 1 ready to send, 2 open ')
+  expect(await allText(ui)).not.toContain('Asked because')
+  await ui.press({ key: 'nav-next:app/build' })
+  expect(await allText(ui)).toContain('Question 8: Message limit')
+  expect(await allText(ui)).toContain('Asked because you chose "Add a limit" in Question 7.')
+  await ui.press({ key: 'app/build:Q8:o1' })
+  expect(await buttonText(ui, 'send:app/build')).toBe('Send 2 answers')
+  await ui.press({ key: 'nav-prev:app/build' })
+  await ui.press({ key: 'app/build:Q7:o1' })
+  expect(await listed(ui)).toEqual(['Q7', 'Q9'])
+  expect(draftsKept(store).Q8?.answer).toBe('Change')
+  expect(await buttonText(ui, 'send:app/build')).toBe('Send 1 answer')
+  await ui.press({ key: 'app/build:Q7:o0' })
+  expect(await buttonText(ui, 'row:app/build:Q8')).toMatch(/ready to send$/)
+  expect(await buttonText(ui, 'send:app/build')).toBe('Send 2 answers')
+  await ui.press({ key: 'send:app/build' })
+  expect(w.answers).toEqual([[ORCH, 'answers', '-t', 'app/build', '--via', 'pane', '--', 'Q7', 'Add a limit', 'Q8', 'Change']])
+  expect(w.wakes).toEqual([WAKE_TEXT])
+  await ui.unmount()
+})
+
+test('a clicked parent counts when its follow-up is opened from the list, which confirms nothing itself', async ($, on) => {
+  const { ui, w, store } = await pane($, on, [withQs(PROGRAM, chain())])
+  await ui.press({ key: 'app/build:Q7:o0' })
+  await ui.press({ key: 'row:app/build:Q8' })
+  expect(draftsKept(store).Q8).toBeUndefined()
+  expect(await allText(ui)).toContain('Question 8: Message limit')
+  expect(await allText(ui)).not.toContain('Confirm Question 7')
+  expect(await buttonText(ui, 'send:app/build')).toBe('Send 1 answer')
+  await ui.press({ key: 'app/build:Q8:o0' })
+  expect(await buttonText(ui, 'send:app/build')).toBe('Send 2 answers')
+  await ui.press({ key: 'send:app/build' })
+  expect(w.answers[0]?.slice(-4)).toEqual(['Q7', 'Add a limit', 'Q8', 'Keep'])
+  await ui.unmount()
+})
+
+test('a follow-up of an unconfirmed answer says which question to confirm', async ($, on) => {
+  const seed = { drafts: { 'app/build': { Q7: draft({ pick: 'Add a limit', group: UNG }) } } }
+  const { ui, store } = await pane($, on, [withQs(PROGRAM, chain())], seed)
+  await ui.press({ key: 'row:app/build:Q9' })
+  await ui.press({ key: 'row:app/build:Q8' })
+  expect(draftsKept(store).Q7?.confirmed).toBe(false)
+  // Its own click counts, but cannot go without the parent's.
+  await ui.press({ key: 'app/build:Q8:o1' })
+  expect(await allText(ui)).toContain('Confirm Question 7 first (a click or Next)')
+  expect(await allText(ui)).not.toContain('Choose an option first')
+  expect(await buttonText(ui, 'row:app/build:Q8')).toMatch(/open$/)
+  expect(await buttonText(ui, 'send:app/build')).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a follow-up revealed only by an unconfirmed pick is not sent, and keeps its draft', async ($, on) => {
+  const seed = { drafts: { 'app/build': { Q7: draft({ pick: 'Add a limit', group: UNG }), Q8: { ...confirmed('Keep'), group: UNG } } } }
+  const { ui, w, store } = await pane($, on, [withQs(PROGRAM, chain())], seed)
+  await ui.press({ key: 'row:app/build:Q9' })
+  await ui.press({ key: 'app/build:Q9:o0' })
+  expect(await buttonText(ui, 'row:app/build:Q8')).toMatch(/open$/)
+  expect(await buttonText(ui, 'send:app/build')).toBe('Send 1 answer')
+  await ui.press({ key: 'send:app/build' })
+  expect(w.answers[0]).toEqual([ORCH, 'answers', '-t', 'app/build', '--via', 'pane', '--', 'Q9', '30 minutes'])
+  expect(draftsKept(store).Q8?.answer).toBe('Keep')
+  await ui.unmount()
+})
+
+test('a row press to a follow-up of a preselection keeps it listed and confirms nothing', async ($, on) => {
+  const open = [limit(), follow(8, 7, ['Add a limit']), mkq(9)]
+  const { ui, w, store } = await pane($, on, [withQs(PROGRAM, open)])
+  await ui.press({ key: 'row:app/build:Q8' })
+  expect(await allText(ui)).toContain('Should item 8 change?')
+  expect(await allText(ui)).toContain('Asked because you chose "Add a limit" in Question 7.')
+  expect(draftsKept(store).Q7).toBeUndefined()
+  expect(await allText(ui)).toContain('Confirm Question 7 first (a click or Next)')
+  expect(await buttonText(ui, 'send:app/build')).toBeUndefined()
+  // Previous back to Q7 leaves Q8 untouched too.
+  await ui.press({ key: 'nav-prev:app/build' })
+  expect(draftsKept(store).Q8).toBeUndefined()
+  expect(w.answers).toEqual([])
+  await ui.unmount()
+})
+
+test('a preselection is not sent while others are open until it is clicked or Next confirms it', async ($, on) => {
+  const { ui, w, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), mkq(3)])])
+  expect(await buttonText(ui, 'send:app/build')).toBeUndefined()
+  expect(await buttonText(ui, 'row:app/build:Q1')).toMatch(/open$/)
+  expect(await allText(ui)).toContain('Next › or a click on an option confirms it')
+  expect(await allText(ui)).not.toContain('Choose an option first')
+  // A click on the recommended option itself counts at once.
+  await ui.press({ key: 'app/build:Q1:o0' })
+  expect(await buttonText(ui, 'row:app/build:Q1')).toMatch(/ready to send$/)
+  expect(await buttonText(ui, 'send:app/build')).toBe('Send 1 answer')
+  await ui.press({ key: 'nav-next:app/build' })
+  // Previous from an untouched question does not confirm its preselection.
+  await ui.press({ key: 'nav-prev:app/build' })
+  expect(draftsKept(store).Q2).toBeUndefined()
+  await ui.press({ key: 'send:app/build' })
+  expect(w.answers).toEqual([[ORCH, 'answers', '-t', 'app/build', '--via', 'pane', '--', 'Q1', 'Keep']])
+  await ui.unmount()
+})
+
+test('a submitted typed answer counts at once, text taken back leaves the clicked option, and Skip takes it back', async ($, on) => {
+  const { ui, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), mkq(3)])])
+  await ui.input({ key: 'app/build:Q1:own', text: 'my words' })
+  expect(await buttonText(ui, 'row:app/build:Q1')).toMatch(/ready to send$/)
+  expect(draftsKept(store).Q1?.answer).toBe('my words')
+  await ui.input({ key: 'app/build:Q1:own', text: '  ' })
+  expect(draftsKept(store).Q1?.confirmed).toBe(false)
+  expect(await buttonText(ui, 'send:app/build')).toBeUndefined()
+  await ui.press({ key: 'app/build:Q1:o1' })
+  await ui.input({ key: 'app/build:Q1:own', text: 'other words' })
+  await ui.input({ key: 'app/build:Q1:own', text: '' })
+  expect(draftsKept(store).Q1).toMatchObject({ confirmed: true, custom: null, answer: 'Change' })
+  expect(await buttonText(ui, 'send:app/build')).toBe('Send 1 answer')
+  await ui.press({ key: 'skip:app/build' })
+  expect(draftsKept(store).Q1?.confirmed).toBe(false)
+  expect(await buttonText(ui, 'row:app/build:Q1')).toMatch(/skipped$/)
+  expect(await buttonText(ui, 'send:app/build')).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a skipped typed answer is confirmed by submitting it again, and the hint says so', async ($, on) => {
+  const { ui, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), mkq(3)])])
+  // Off the last row: type, skip, come back.
+  await ui.input({ key: 'app/build:Q1:own', text: 'first words' })
+  await ui.press({ key: 'skip:app/build' })
+  await ui.press({ key: 'row:app/build:Q1' })
+  expect(await allText(ui)).toContain('Next ›, or use, confirms it')
+  await ui.press({ key: 'skip:app/build' })
+  // The same on the last row.
+  await ui.press({ key: 'row:app/build:Q3' })
+  await ui.input({ key: 'app/build:Q3:own', text: 'my words' })
+  await ui.press({ key: 'skip:app/build' })
+  await ui.press({ key: 'row:app/build:Q3' })
+  expect(await allText(ui)).toContain('Press use to confirm your answer')
+  expect(await allText(ui)).not.toContain('Click an option to confirm it')
+  expect(draftsKept(store).Q3?.confirmed).toBe(false)
+  await ui.input({ key: 'app/build:Q3:own', text: 'my words' })
+  expect(draftsKept(store).Q3).toMatchObject({ confirmed: true, answer: 'my words' })
+  await ui.unmount()
+})
+
+test('a multi-select question counts its ticked set at once; unticking the last box takes it out; a box replaces Hold on', async ($, on) => {
+  const multi = mkq(1, { multi: true, options: [qopt('A', 'x'), qopt('B', 'y'), qopt('C', 'z')] })
+  const { ui, w, store } = await pane($, on, [withQs(PROGRAM, [multi, mkq(2)])])
+  const ready = async () => /ready to send$/.test((await buttonText(ui, 'row:app/build:Q1')) ?? '')
+  expect(await ready()).toBe(false)
+  await ui.press({ key: 'app/build:Q1:o0' })
+  expect(await ready()).toBe(true)
+  expect(await buttonText(ui, 'send:app/build')).toBe('Send 1 answer')
+  await ui.press({ key: 'app/build:Q1:o2' })
+  expect(draftsKept(store).Q1).toMatchObject({ confirmed: true, answer: 'A|C' })
+  await ui.press({ key: 'app/build:Q1:o0' })
+  await ui.press({ key: 'app/build:Q1:o2' })
+  expect(draftsKept(store).Q1).toMatchObject({ confirmed: false, answer: null })
+  expect(await ready()).toBe(false)
+  expect(await buttonText(ui, 'send:app/build')).toBeUndefined()
+  await ui.press({ key: 'app/build:Q1:hold' })
+  expect(draftsKept(store).Q1).toMatchObject({ confirmed: true, answer: 'Hold on' })
+  await ui.press({ key: 'app/build:Q1:o0' })
+  await ui.press({ key: 'app/build:Q1:o2' })
+  expect(await buttonText(ui, 'send:app/build')).toBe('Send 1 answer')
+  await ui.press({ key: 'send:app/build' })
+  expect(w.answers).toEqual([[ORCH, 'answers', '-t', 'app/build', '--via', 'pane', '--', 'Q1', 'A|C']])
+  await ui.unmount()
+})
+
+test('on the last row with others open a preselection needs a click; Previous does not confirm it', async ($, on) => {
+  const { ui, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), mkq(3)])])
+  await ui.press({ key: 'row:app/build:Q3' })
+  expect(await allText(ui)).toContain('Click an option to confirm it')
+  await ui.press({ key: 'nav-prev:app/build' })
+  expect(draftsKept(store).Q3).toBeUndefined()
+  await ui.press({ key: 'row:app/build:Q3' })
+  await ui.press({ key: 'app/build:Q3:o1' })
+  expect(draftsKept(store).Q3?.confirmed).toBe(true)
+  expect(await buttonText(ui, 'send:app/build')).toBe('Send 1 answer')
+  await ui.unmount()
+})
+
+test('the last open question takes its preselected answer with Send, skipped ones left open', async ($, on) => {
+  const { ui, w } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2)])])
+  await ui.press({ key: 'skip:app/build' })
+  expect(await buttonText(ui, 'row:app/build:Q2')).toMatch(/ready to send$/)
+  expect(await buttonText(ui, 'send:app/build')).toBe('Send 1 answer')
+  await ui.press({ key: 'send:app/build' })
+  expect(w.answers).toEqual([[ORCH, 'answers', '-t', 'app/build', '--via', 'pane', '--', 'Q2', 'Keep']])
+  await ui.unmount()
+})
+
+test('Previous is absent on the first row and Next on the last; a row press does not un-confirm', async ($, on) => {
+  const { ui, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), mkq(3)])])
+  expect(await buttonText(ui, 'nav-prev:app/build')).toBeUndefined()
+  await ui.press({ key: 'nav-next:app/build' })
+  expect(await buttonText(ui, 'nav-prev:app/build')).toBe('‹ Previous')
+  await ui.press({ key: 'nav-next:app/build' })
+  expect(await allText(ui)).toContain('3 of 3')
+  expect(await buttonText(ui, 'nav-next:app/build')).toBeUndefined()
+  await ui.press({ key: 'row:app/build:Q1' })
+  expect(draftsKept(store).Q1?.confirmed).toBe(true)
+  expect(await buttonText(ui, 'row:app/build:Q1')).toMatch(/ready to send$/)
+  // A new click replaces the confirmed answer and stays confirmed.
+  await ui.press({ key: 'app/build:Q1:o1' })
+  expect(draftsKept(store).Q1).toMatchObject({ confirmed: true, answer: 'Change' })
+  await ui.unmount()
+})
+
+test('list and nav rows are one computed line each, ordered by number, the sent one with its answer', async ($, on) => {
+  const long = mkq(9, { topic: 'A very long topic that cannot possibly fit on one row of the card at all' })
+  const history = [sentQ(7, 'A very long answer that cannot possibly fit beside its topic either', { topic: 'Agent message limit' })]
+  const { ui } = await pane($, on, [withQs(PROGRAM, [long, mkq(8)], history, 1)])
+  expect(await listed(ui)).toEqual(['Q7', 'Q8', 'Q9'])
+  for (const n of [7, 8, 9]) expect((await buttonText(ui, `row:app/build:Q${n}`))?.length).toBe(54)
+  expect(await buttonText(ui, 'row:app/build:Q7')).toMatch(/^✓ 7 +Agent message limit +A very long.*… +sent$/)
+  expect(await buttonText(ui, 'row:app/build:Q9')).toMatch(/^○ 9 +A very long.*… +open$/)
+  await ui.unmount()
+})
+
+test('a hidden or not-needed question is never in view, counted, accepted or auto-answered', async ($, on) => {
+  const open = [
+    mkq(7, { options: [qopt('A', 'x'), qopt('B', 'y')] }), follow(8, 7, ['A']), mkq(9),
+    follow(10, 5, ['Keep'], { visibility: 'not_needed' }),
+  ]
+  const { ui, w } = await pane($, on, [withQs(PROGRAM, open)])
+  expect(await listed(ui)).toEqual(['Q7', 'Q9'])
+  expect(await allText(ui)).toContain('2 open')
+  expect(await buttonText(ui, 'accept:app/build')).toBe('Accept all recommended (1)')
+  await ui.press({ key: 'accept:app/build' })
+  await ui.press({ key: 'send:app/build' })
+  expect(w.answers[0]).toEqual([ORCH, 'answers', '-t', 'app/build', '--via', 'pane', '--', 'Q9', 'Keep'])
+  await ui.press({ key: 'tab:more' })
+  await ui.press({ key: 'opt-auto' })
+  expect(JSON.stringify(w.answers.slice(1))).not.toMatch(/Q8|Q10/)
+  await ui.unmount()
+})
+
+test('a draft of a question the CLI says is not needed is dropped by a poll', async ($, on) => {
+  const seed = { drafts: { 'app/build': { Q8: { ...confirmed('Keep'), group: UNG } } } }
+  const { ui, store } = await pane($, on, [withQs(PROGRAM, [follow(8, 5, ['x'], { visibility: 'not_needed' }), mkq(9)])], seed)
+  expect(store.get('drafts')).toEqual({})
+  await ui.unmount()
+})
+
+test('a Send after a restart checks another group\'s draft against that group\'s list first', async ($, on) => {
+  const a = [mkq(1, { group: 'Area A' })]
+  const b = [mkq(2, { group: 'Area B', options: [qopt('A', 'x'), qopt('B', 'y')] }), follow(3, 2, ['A'], { group: 'Area B' })]
+  const seed = { drafts: { 'app/build': { Q3: { ...confirmed('Keep'), group: 'Area B' } } } }
+  const { ui, w } = await pane($, on, [withQs(PROGRAM, [...a, ...b])], seed)
+  w.groups['Area B'] = output({ ...withQs(PROGRAM, [...a, ...b]), questions: { ...qblock([...a, ...b]), open_group: 'Area B', open: b } })
+  await ui.press({ key: 'send:app/build' })
+  expect(w.groupRuns.at(-1)).toEqual([ORCH, 'status', '--json', '--cwd', '/proj', '--question-group', 'Area B'])
+  expect(w.answers[0]).toEqual([ORCH, 'answers', '-t', 'app/build', '--via', 'pane', '--', 'Q1', 'Keep'])
+  await ui.unmount()
+})
+
+test('a question that returns shows its earlier answer above the options', async ($, on) => {
+  const again = follow(8, 7, ['Keep'], { visibility: 'shown', old_answers: [{ answer: 'Change', at: '2026-10-29T10:00Z', until: '2026-10-29T10:20Z', via: 'pane', void: 'Q7 changed' }] })
+  const { ui } = await pane($, on, [withQs(PROGRAM, [again], [sentQ(7, 'Keep')], 1)])
+  const all = await drawnRows(ui)
+  const at = all.findIndex(r => r === 'Earlier answer: "Change"')
+  expect(at).toBeGreaterThan(0)
+  expect(all.slice(at).findIndex(r => /^● Keep/.test(r))).toBeGreaterThan(0)
+  await ui.unmount()
+})
+
+// -- changing a sent answer --------------------------------------------------------------------------------
+
+const Q7_OPTIONS = limit().options
+const q7Sent = (answer: string, over: Partial<StatusQuestion> = {}) => sentQ(7, answer, { topic: 'Agent message limit', ...over })
+const q7Full = (answer: string, over: Partial<StatusQuestion> = {}) => q7Sent(answer, { detail: 'full', options: Q7_OPTIONS, ...over })
+const extraOut = (t: object, e: StatusQuestion) => output({ ...t, questions: { ...(t as { questions: object }).questions, extra: [e] } })
+
+// A task with Q7 sent, its follow-up Q8 open and Q9.
+const changing = (over: object = {}) => withQs({ ...PROGRAM, ...over }, [follow(8, 7, ['Add a limit'], { visibility: 'shown' }), mkq(9)], [q7Sent('Add a limit')], 1)
+
+async function changePane($: Engine, on: On, over: object = {}, seed: Record<string, unknown> = {}) {
+  const p = await pane($, on, [changing(over)], seed)
+  p.w.ids = extraOut(changing(over), q7Full('Add a limit'))
+  return p
+}
+
+test('a sent question shows the change view: options fetched by id, the preview, Change answer only for another pick', async ($, on) => {
+  const { ui, w, store } = await changePane($, on)
+  w.ids = undefined
+  await ui.press({ key: 'nav-prev:app/build' })
+  expect(await allText(ui)).toContain('Loading the options…')
+  w.ids = extraOut(changing(), q7Full('Add a limit'))
+  await ui.press({ key: 'nav-next:app/build' })
+  await ui.press({ key: 'nav-prev:app/build' })
+  expect(w.idRuns.at(-1)).toEqual([ORCH, 'status', '--json', '--cwd', '/proj', '--question-ids', 'Q7'])
+  const text = await allText(ui)
+  expect(text).toContain('Question 7: Agent message limit')
+  expect(text).toContain('sent 12m ago')
+  expect(text).toContain('The agent may already have acted on this answer.')
+  expect(text).toContain('Choosing "No limit" removes Question 8.')
+  expect(await buttonText(ui, 'chg:app/build:Q7:o0')).toMatch(/^● Add a limit +your answer$/)
+  expect(await buttonText(ui, 'chg:app/build:Q7:o1')).toBe('○ No limit')
+  expect(await buttonText(ui, 'chg:app/build:Q7:o2')).toBe('○ Hold on')
+  expect(await buttonText(ui, 'chg-send:app/build')).toBeUndefined()
+  expect(await buttonText(ui, 'chg-keep:app/build')).toBe('Keep it')
+  expect(await buttonText(ui, 'send:app/build')).toBeUndefined()
+  await ui.press({ key: 'chg:app/build:Q7:o1' })
+  expect(await buttonText(ui, 'chg:app/build:Q7:o1')).toBe('● No limit')
+  expect(await buttonText(ui, 'chg:app/build:Q7:o0')).toMatch(/^○ Add a limit +your answer$/)
+  expect(await buttonText(ui, 'chg-send:app/build')).toBe('Change answer')
+  expect(draftsKept(store).Q7).toBeUndefined()   // a change pick is never a draft
+  await ui.press({ key: 'chg:app/build:Q7:o0' })
+  expect(await buttonText(ui, 'chg-send:app/build')).toBeUndefined()
+  await ui.press({ key: 'chg:app/build:Q7:o1' })
+  await ui.press({ key: 'chg-keep:app/build' })
+  // Keep it forgets the pick and moves to the next row.
+  expect(await allText(ui)).toContain('Question 8:')
+  await ui.press({ key: 'nav-prev:app/build' })
+  expect(await buttonText(ui, 'chg-send:app/build')).toBeUndefined()
+  expect(w.changes).toEqual([])
+  await ui.unmount()
+})
+
+test('the change view leaves out an earlier answer equal to the one in force, and keeps the others', async ($, on) => {
+  const old = (answer: string) => ({ answer, at: '2026-10-29T10:00Z', until: '2026-10-29T10:10Z', via: 'pane', void: null })
+  const sent = q7Sent('Add a limit', { detail: 'full', options: Q7_OPTIONS, old_answers: [old('No limit'), old('Add a limit')] })
+  const { ui } = await pane($, on, [withQs(PROGRAM, [mkq(9)], [sent], 1)])
+  await ui.press({ key: 'nav-prev:app/build' })
+  const text = await allText(ui)
+  expect(text).toContain('Earlier answer: "No limit"')
+  expect(text).not.toContain('Earlier answer: "Add a limit"')
+  await ui.unmount()
+})
+
+test('Change answer runs `orch answer --change`, refetches and wakes once with the fixed text', async ($, on) => {
+  const { ui, w } = await changePane($, on)
+  const after = withQs(PROGRAM, [follow(8, 7, ['Add a limit'], { visibility: 'not_needed' }), mkq(9)], [q7Sent('No limit', { answered: '2026-10-29T10:30Z', changed: '2026-10-29T10:30Z' })], 1)
+  w.onChange = () => {
+    w.result = { exitCode: 0, stdout: output(after), stderr: '' }
+    w.ids = extraOut(after, q7Full('No limit', { answered: '2026-10-29T10:30Z', changed: '2026-10-29T10:30Z' }))
+  }
+  await ui.press({ key: 'nav-prev:app/build' })
+  await ui.press({ key: 'chg:app/build:Q7:o1' })
+  await ui.press({ key: 'chg-send:app/build' })
+  expect(w.changes).toEqual([[ORCH, 'answer', '-t', 'app/build', '--change', '--via', 'pane', '--', 'Q7', 'No limit']])
+  expect(w.answers).toEqual([])
+  expect(w.wakes).toEqual([CHANGE_WAKE_TEXT('Q7')])
+  expect(w.toasts.join(' ')).toContain('answer changed')
+  // The view stays on Q7 with the new answer; Q8 is gone and would come back.
+  expect(await buttonText(ui, 'chg:app/build:Q7:o1')).toMatch(/^● No limit +your answer$/)
+  expect(await buttonText(ui, 'chg-send:app/build')).toBeUndefined()
+  expect(await listed(ui)).toEqual(['Q7', 'Q9'])
+  expect(await allText(ui)).toContain('Choosing "Add a limit" brings back Question 8.')
+  await ui.unmount()
+})
+
+test('with Compact, then send on, a change compacts and then wakes', async ($, on) => {
+  const { ui, w } = await changePane($, on, { running: { roles: [], last_spawn: null } })
+  await ui.press({ key: 'tab:more' })
+  await ui.press({ key: 'opt-compact-send' })
+  await ui.press({ key: 'nav-prev:app/build' })
+  await ui.press({ key: 'chg:app/build:Q7:o1' })
+  await ui.press({ key: 'chg-send:app/build' })
+  expect(w.order).toEqual(['change', 'compact', 'wake'])
+  await ui.unmount()
+})
+
+test('a failed change wakes nobody and keeps the pick; a question open again drops it', async ($, on) => {
+  const { ui, w } = await changePane($, on)
+  await ui.press({ key: 'nav-prev:app/build' })
+  await ui.press({ key: 'chg:app/build:Q7:o1' })
+  w.changed = { exitCode: 1, stdout: '', stderr: 'orch: boom\nmore' }
+  await ui.press({ key: 'chg-send:app/build' })
+  expect(w.wakes).toEqual([])
+  expect(await allText(ui)).toContain('orch answer failed: orch: boom')
+  expect(await buttonText(ui, 'chg-send:app/build')).toBe('Change answer')
+  w.changed = { exitCode: 1, stdout: '', stderr: 'orch: Q7 is open: answer it without --change' }
+  await ui.press({ key: 'chg-send:app/build' })
+  expect(await allText(ui)).toContain('The change for Q7 was dropped.')
+  expect(await buttonText(ui, 'chg-send:app/build')).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a change for another folder\'s task says so and neither wakes nor compacts', async ($, on) => {
+  const other = { ...OTHER, in_cwd: false }
+  const task = withQs(other, [mkq(9)], [q7Sent('Add a limit')], 1)
+  const { ui, w } = await pane($, on, [task])
+  w.ids = extraOut(task, q7Full('Add a limit'))
+  await ui.press({ key: 'tab:more' })
+  await ui.press({ key: 'opt-compact-send' })
+  await ui.press({ key: 'scope' })
+  await ui.press({ key: 'task:other/fix' })
+  await ui.press({ key: 'nav-prev:other/fix' })
+  await ui.press({ key: 'chg:other/fix:Q7:o1' })
+  await ui.press({ key: 'chg-send:other/fix' })
+  expect(w.changes).toHaveLength(1)
+  expect(w.wakes).toEqual([])
+  expect(w.compacts).toEqual([])
+  expect(w.toasts.join(' ')).toContain("answer changed; that task's session reads it at its next checkpoint")
+  await ui.unmount()
+})
+
+test('History\'s Change answer opens the change view even with nothing open, and Keep it closes it', async ($, on) => {
+  const task = withQs(PROGRAM, [], [q7Sent('Add a limit')], 1)
+  const { ui, w } = await pane($, on, [task])
+  w.ids = extraOut(task, q7Full('Add a limit'))
+  expect(await allText(ui)).not.toContain('Needs you')
+  await ui.press({ key: 'task:app/build' })   // folded: the press opens it too
+  await ui.press({ key: 'tab:history' })
+  expect(await buttonText(ui, 'hist-change:Q7')).toBe('Change answer')
+  await ui.press({ key: 'hist-change:Q7' })
+  expect(await allText(ui)).toContain('── Needs you ─')
+  expect(await buttonText(ui, 'chg:app/build:Q7:o0')).toMatch(/your answer$/)
+  expect(await listed(ui)).toEqual(['Q7'])
+  await ui.press({ key: 'chg-keep:app/build' })
+  expect(await allText(ui)).not.toContain('Needs you')
+  await ui.unmount()
+})
+
+test('History\'s Change answer lists an old sent question that is past the newest five', async ($, on) => {
+  const history = [6, 5, 4, 3, 2, 1].map(n => sentQ(n, 'Keep'))
+  const task = withQs(PROGRAM, [mkq(9)], history, 6)
+  const { ui, w } = await pane($, on, [task])
+  w.ids = extraOut(task, sentQ(1, 'Keep', { detail: 'full', options: mkq(1).options }))
+  expect(await listed(ui)).toEqual(['Q2', 'Q3', 'Q4', 'Q5', 'Q6', 'Q9'])
+  await ui.press({ key: 'tab:history' })
+  await ui.press({ key: 'hist-change:Q1' })
+  expect(await allText(ui)).toContain('Question 1: Item 1')
+  expect(await buttonText(ui, 'row:app/build:Q1')).toBeDefined()
+  expect(await allText(ui)).toContain('1 of 7')
+  await ui.unmount()
+})
+
+test('a multi-select change starts from the sent set, and the same set is no change', async ($, on) => {
+  const options = [qopt('A', 'x'), qopt('B', 'y'), qopt('C', 'z')]
+  const sent = sentQ(7, 'A|B', { multi: true, detail: 'full', options })
+  const { ui, w } = await pane($, on, [withQs(PROGRAM, [mkq(9)], [sent], 1)])
+  await ui.press({ key: 'nav-prev:app/build' })
+  expect(await buttonText(ui, 'chg:app/build:Q7:o0')).toMatch(/^☑ A +your answer$/)
+  await ui.press({ key: 'chg:app/build:Q7:o0' })
+  await ui.press({ key: 'chg:app/build:Q7:o0' })
+  expect(await buttonText(ui, 'chg-send:app/build')).toBeUndefined()
+  await ui.press({ key: 'chg:app/build:Q7:o2' })
+  await ui.press({ key: 'chg-send:app/build' })
+  expect(w.changes[0]?.slice(-2)).toEqual(['Q7', 'B|A|C'])
+  await ui.unmount()
+})
+
+test('a sent question the person went to stays after a poll; an open one answered elsewhere gives way', async ($, on) => {
+  const { ui, w, clock } = await changePane($, on)
+  await ui.press({ key: 'nav-prev:app/build' })
+  await clock.advance(8000)
+  expect(await allText(ui)).toContain('The agent may already have acted')
+  await ui.press({ key: 'row:app/build:Q9' })
+  expect(await allText(ui)).toContain('Question 9:')
+  // Q9 is answered elsewhere: it does not take the screen as a sent one. Q8 is confirmed, so only Send is left.
+  w.result = { exitCode: 0, stdout: output(withQs(PROGRAM, [follow(8, 7, ['Add a limit'], { visibility: 'shown' })], [sentQ(9, 'Keep'), q7Sent('Add a limit')], 2)), stderr: '' }
+  await clock.advance(8000)
+  expect(await allText(ui)).not.toContain('Question 9:')
+  expect(await allText(ui)).not.toContain('The agent may already have acted')
+  expect(await buttonText(ui, 'send:app/build')).toBe('Send 1 answer')
+  await ui.unmount()
 })
 
 // -- requested compaction ---------------------------------------------------------------------------------
@@ -2660,7 +3255,7 @@ test('the More tab has an orch-ui section with the formatter settings (the old /
   const { ui, store } = await pane($, on, [PROGRAM], { 'opt:format-model': 'sonnet' })
   expect(await buttonText(ui, 'opt-format')).toBeUndefined()
   await ui.press({ key: 'tab:more' })
-  expect((await ui.findAll({ type: 'Text' })).some(t => t.text === 'orch-ui')).toBe(true)
+  expect((await ui.findAll({ type: 'Text' })).some(t => t.text.startsWith('── orch-ui ─'))).toBe(true)
   expect(await buttonText(ui, 'opt-format')).toBe('[ ] Format replies')
   expect(await buttonText(ui, 'opt-format-trigger')).toBe('Format trigger: marked')
   expect(await buttonText(ui, 'opt-format-model')).toBe('Format model: sonnet')
@@ -2724,8 +3319,8 @@ test('this session\'s task in another repo is shown first, open, with its open q
   const heads = (await ui.findAll({ type: 'Button' })).map(b => b.key ?? '').filter(k => k.startsWith('task:'))
   expect(heads).toEqual(['task:elsewhere/drive', 'task:app/build'])
   const text = await allText(ui)
-  expect(await ui.find({ type: 'Text', text: /^this session$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^this repo$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^━━ THIS SESSION ━+$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^━━ ALSO IN THIS REPO ━+$/ })).toBeDefined()
   expect(text).toContain('Should item 1 change?')
   // The count of tasks elsewhere leaves this session's task out.
   expect((await ui.find({ type: 'Button', key: 'scope' }))?.text).toBe('[this repo]')
@@ -2741,8 +3336,8 @@ test('a task that is this session\'s and in this folder appears once, under this
   const heads = (await ui.findAll({ type: 'Button' })).map(b => b.key ?? '').filter(k => k.startsWith('task:'))
   expect(heads).toEqual(['task:app/build'])
   const text = await allText(ui)
-  expect(text).toContain('this session')
-  expect(await ui.find({ type: 'Text', text: /^this repo$/ })).toBeUndefined()
+  expect(text).toContain('THIS SESSION')
+  expect(text).not.toContain('THIS REPO')
   await ui.unmount()
 })
 
@@ -2754,8 +3349,9 @@ test('with an older orch (no this_session) or no session id the pane is as befor
   expect(w.runs).toEqual([[ORCH, 'status', '--json', '--cwd', '/proj']])
   const ui = await $.ui.mount(PANE60('terminal'))
   const text = await allText(ui)
-  expect(text).not.toContain('this session')
-  expect(await ui.find({ type: 'Text', text: /^this repo$/ })).toBeUndefined()
+  expect(text).not.toContain('THIS SESSION')
+  // No session section: the repo's heading is plain `THIS REPO`.
+  expect(await ui.find({ type: 'Text', text: /^━━ THIS REPO ━+$/ })).toBeDefined()
   expect((await ui.find({ type: 'Button', key: 'scope' }))?.text).toBe('[this repo · 1 elsewhere]')
   expect(await ui.find({ type: 'Button', key: 'task:other/fix' })).toBeUndefined()
   await ui.unmount()
@@ -2772,7 +3368,7 @@ test('an id but an older orch that rejects --session: run again without it, the 
   expect(w.runs).toEqual([[ORCH, 'status', '--json', '--cwd', '/proj', '--session', SESSION_ID], [ORCH, 'status', '--json', '--cwd', '/proj']])
   const ui = await $.ui.mount(PANE60('terminal'))
   const text = await allText(ui)
-  expect(text).not.toContain('this session')
+  expect(text).not.toContain('THIS SESSION')
   expect(text).not.toContain('failed')
   expect((await ui.find({ type: 'Button', key: 'scope' }))?.text).toBe('[this repo · 1 elsewhere]')
   // The refusal is remembered: the next fetch goes straight to the plain command.
@@ -2801,7 +3397,7 @@ test('this session\'s task comes first with all tasks shown, newest first, and o
   await ui.press({ key: 'scope' })
   const heads = (await ui.findAll({ type: 'Button' })).map(b => b.key ?? '').filter(k => k.startsWith('task:'))
   expect(heads).toEqual(['task:elsewhere/drive', 'task:x/old', 'task:other/fix', 'task:app/build'])
-  expect(await allText(ui)).toContain('other tasks')
+  expect(await ui.find({ type: 'Text', text: /^━━ OTHER TASKS ━+$/ })).toBeDefined()
   await ui.unmount()
 })
 
@@ -2817,6 +3413,167 @@ test('splitScope and isMine: the session group, the folder group, never both', (
   expect([a, b, c, d].map(isMine)).toEqual([true, true, true, false])
   expect(isMine(task({ in_cwd: false }))).toBe(false)
   expect(splitScope([a, d], false, T0)).toEqual({ session: [], rest: [a] })
+})
+
+// -- the layout: sections, cards, dividers and gaps ----------------------------------------------------------
+
+type Drawn = { type: string; props?: Record<string, unknown>; children?: unknown[] }
+
+const textOf = (node: unknown): string => {
+  if (typeof node === 'string') return node
+  const el = node as Drawn
+  const kids = (el.children ?? []).map(textOf).join('')
+  return kids || String(el.props?.label ?? '')
+}
+
+// The drawn tree as the rows it takes: '' for a blank row, `╭` and `╰` around a bordered Box. No widths, no wrapping.
+function rows(node: unknown): string[] {
+  if (typeof node === 'string') return [node]
+  const el = node as Drawn
+  const p = el.props ?? {}
+  if (el.type !== 'Box') return [textOf(el).trim() === '' ? '' : textOf(el)]
+  const parts = (el.children ?? []).filter(k => k !== null && k !== false && k !== undefined).map(rows)
+  const gap = Array<string>(Number(p.rowGap ?? 0)).fill('')
+  let body = p.flexDirection === 'column' || parts.length === 1
+    ? parts.flatMap((r, i) => (i > 0 ? [...gap, ...r] : r))
+    : [parts.map(r => r.join(' ')).join(' ')]
+  if (p.borderStyle) body = ['╭', ...body, '╰']
+  return [...Array<string>(Number(p.marginTop ?? 0)).fill(''), ...body, ...Array<string>(Number(p.marginBottom ?? 0)).fill('')]
+}
+const drawnRows = async (ui: { drawn: () => Promise<unknown> }) => rows(await ui.drawn())
+// The blank rows right after row `i`.
+const blanksAfter = (all: string[], i: number) => all.slice(i + 1).findIndex(r => r !== '')
+
+const TWO_ROLES = {
+  ...PROGRAM, this_session: true,
+  running: { ...PROGRAM.running, roles: ['implementer', 'code-reviewer'].map(role => ({ role, state: 'in_progress', step: null, note: null })) },
+}
+const FOLDED = { ...OTHER, in_cwd: true }
+
+async function layoutPane($: Engine, on: On, tasks: object[]) {
+  on('session.id', () => ({ value: SESSION_ID }))
+  const clock = mock.clock(on, { now: NOW })
+  world(on, { exitCode: 0, stdout: output(...tasks), stderr: '' })
+  memStore(on)
+  await start($, clock)
+  return $.ui.mount(PANE60('terminal'))
+}
+
+test('an open task is one card: header, goal, facts, bars, then Needs you, Task agents, Milestones and Steps', async ($, on) => {
+  const ui = await layoutPane($, on, [withQs(TWO_ROLES, [mkq(1)]), FOLDED])
+  const all = await drawnRows(ui)
+  const top = all.indexOf('╭')
+  const card = all.slice(top, all.indexOf('╰', top) + 1)
+  // One border opens and closes the whole task: no second panel inside or beside it.
+  expect(card.filter(r => r === '╭')).toHaveLength(1)
+  expect(all.filter(r => r === '╭')).toHaveLength(3) // this task, the folded one, the tabs
+  expect(card[1]).toMatch(/^▾ build/)
+  expect(card[2]).toBe('')
+  expect(card[3]).toBe('▸ build the app')
+  expect(card[4]).toBe('app · standard · roadmap · M2 (two)')
+  expect(card[5]).toBe('')
+  expect(card[6]).toMatch(/^Overall /)
+  expect(card[7]).toMatch(/^Steps /)
+  const dividers = card.flatMap((r, i) => (r.startsWith('── ') ? [{ r, i }] : []))
+  expect(dividers.map(d => d.r.replace(/ ─+$/, ''))).toEqual(
+    ['── Needs you · 1 ready to send', '── Task agents · 2 running', '── Milestones · 1/3', '── Steps (M2) · 1/2'])
+  for (const d of dividers) {
+    expect(d.r).toHaveLength(56)
+    expect(card[d.i - 1]).toBe('')
+    expect(card[d.i - 2]).not.toBe('')
+    expect(card[d.i + 1]).toBe('')
+    expect(card[d.i + 2]).not.toBe('')
+  }
+  expect((await ui.find({ type: 'Text', text: /^── Task agents/ }))?.text.startsWith('── Task agents · 2 running ')).toBe(true)
+  // The last list row sits directly above the bottom border.
+  expect(card.at(-2)).not.toBe('')
+  await ui.unmount()
+})
+
+test('the sections: two blank rows before a heading and the tab card, one between a heading and its cards', async ($, on) => {
+  const ui = await layoutPane($, on, [TWO_ROLES, FOLDED, { ...FOLDED, id: 'other/second', slug: 'second' }])
+  for (const key of ['task:other/fix', 'task:other/second']) await ui.press({ key })
+  const all = await drawnRows(ui)
+  const at = (re: RegExp) => all.findIndex(r => re.test(r))
+  const [session, repo] = [at(/^━━ THIS SESSION ━+$/), at(/^━━ ALSO IN THIS REPO ━+$/)]
+  expect(all[0]).toMatch(/^\[this repo/)
+  expect(session).toBe(3) // the scope button, two blank rows, the heading
+  expect(blanksAfter(all, 0)).toBe(2)
+  expect(all.slice(repo - 3, repo)).toEqual(['╰', '', ''])
+  for (const h of [session, repo]) {
+    expect(all[h]).toHaveLength(58)
+    expect(blanksAfter(all, h)).toBe(1)
+    expect(all[h + 2]).toBe('╭')
+  }
+  // A folded task is one bordered row, and cards are one blank row apart.
+  const folded = all.slice(repo + 2, repo + 9)
+  expect(folded.map(r => r.replace(/^(▸ \S+).*/, '$1'))).toEqual(['╭', '▸ fix', '╰', '', '╭', '▸ second', '╰'])
+  // The last section, two blank rows, the tab card.
+  const tabs = all.lastIndexOf('╭')
+  expect(all.slice(tabs - 3, tabs)).toEqual(['╰', '', ''])
+  expect(all[tabs + 1]).toMatch(/^History .*Ask .*More$/)
+  await ui.unmount()
+})
+
+test('headings name what they hold, and only a non-empty section has one', async ($, on) => {
+  const headings = async (ui: Awaited<ReturnType<typeof layoutPane>>) =>
+    (await drawnRows(ui)).filter(r => r.startsWith('━━ ')).map(r => r.replace(/ ━+$/, '').slice(3))
+  const mine = { ...PROGRAM, this_session: true }
+  const ui = await layoutPane($, on, [mine, OTHER])
+  expect(await headings(ui)).toEqual(['THIS SESSION']) // the other repo's task is out of this scope
+  await ui.press({ key: 'scope' })
+  expect(await headings(ui)).toEqual(['THIS SESSION', 'OTHER TASKS'])
+  await ui.unmount()
+})
+
+test('with no session task the headings are THIS REPO, and ALL TASKS in the all-tasks scope', async ($, on) => {
+  const ui = await layoutPane($, on, [PROGRAM, OTHER])
+  const headings = async () => (await drawnRows(ui)).filter(r => r.startsWith('━━ ')).map(r => r.replace(/ ━+$/, '').slice(3))
+  expect(await headings()).toEqual(['THIS REPO'])
+  await ui.press({ key: 'scope' })
+  expect(await headings()).toEqual(['ALL TASKS'])
+  await ui.unmount()
+})
+
+test('a section with nothing to show has no divider', async ($, on) => {
+  const bare = { ...OTHER, in_cwd: true, this_session: true }
+  const ui = await layoutPane($, on, [bare])
+  const all = await drawnRows(ui)
+  expect(all.filter(r => r.startsWith('── '))).toEqual([])
+  expect(all.filter(r => r.startsWith('╭'))).toHaveLength(2)
+  await ui.unmount()
+})
+
+test('the More tab is sectioned: Index, Advanced options, orch-ui, Doctor, About, a blank row each side', async ($, on) => {
+  const ui = await layoutPane($, on, [PROGRAM])
+  await ui.press({ key: 'tab:more' })
+  const all = await drawnRows(ui)
+  const card = all.slice(all.lastIndexOf('╭'))
+  const dividers = card.flatMap((r, i) => (r.startsWith('── ') ? [{ r, i }] : []))
+  expect(dividers.map(d => d.r.replace(/ ─+$/, '').slice(3))).toEqual(['Index', 'Advanced options', 'orch-ui', 'Doctor', 'About'])
+  for (const d of dividers) {
+    expect(d.r).toHaveLength(56)
+    expect(card[d.i - 1]).toBe('')
+    expect(card[d.i - 2]).not.toBe('')
+    expect(card[d.i + 1]).toBe('')
+    expect(card[d.i + 2]).not.toBe('')
+  }
+  // Notes stay, one blank row between rows; the two About rows stay together.
+  const opts = card.slice(dividers[1]!.i, dividers[2]!.i)
+  expect(opts[2]).toMatch(/^\[x\] AI summaries/)
+  expect(opts.slice(3, 6)).toEqual(['off shows the original text', '', expect.stringMatching(/^\[ \] Auto-answer/)])
+  expect(card.slice(dividers[4]!.i + 2, -1).map(r => r.split(' ')[0])).toEqual(['orch', 'orch-index'])
+  await ui.unmount()
+})
+
+test('the Index section is drawn only when it has rows', async ($, on) => {
+  world(on)
+  // Before the first fetch there is no index and no note, and no About.
+  const ui = await $.ui.mount(PANE60('terminal'))
+  await ui.press({ key: 'tab:more' })
+  const all = await drawnRows(ui)
+  expect(all.filter(r => r.startsWith('── ')).map(r => r.replace(/ ─+$/, '').slice(3))).toEqual(['Advanced options', 'orch-ui', 'Doctor'])
+  await ui.unmount()
 })
 
 test('busyReason counts this session\'s task in another folder', () => {
