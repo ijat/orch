@@ -19,7 +19,9 @@ KEY_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
 MODE_RE = re.compile(r"[A-Za-z]{1,32}")
 STATES = ("starting", "adopting", "working", "idle", "question", "closed")
 SETTING_ON = ("auto", "offer")
-# The push predicate reads the command without its quoting characters, so g''it, "git", \git and pu""sh are seen.
+# The push predicate reads the command without its line continuations and quoting characters, so g''it, "git", \git,
+# pu""sh and a word split by a backslash-newline are seen.
+CONTINUATION_RE = re.compile(r"\\\r?\n")
 QUOTING_RE = re.compile(r"[\"'\\]")
 GIT_RE = re.compile("git", re.I | re.A)
 PUSH_RE = re.compile(r"(?<![A-Za-z0-9_])push(?![A-Za-z0-9_])", re.I | re.A)
@@ -27,7 +29,7 @@ PUSH_RE = re.compile(r"(?<![A-Za-z0-9_])push(?![A-Za-z0-9_])", re.I | re.A)
 
 def is_push(command):
     """Coarse and fail safe: `git` anywhere and `push` as a word of its own (`git log --grep=push` counts too)."""
-    text = QUOTING_RE.sub("", command)
+    text = QUOTING_RE.sub("", CONTINUATION_RE.sub("", command))
     return bool(GIT_RE.search(text) and PUSH_RE.search(text))
 
 

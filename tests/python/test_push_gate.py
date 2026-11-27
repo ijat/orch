@@ -62,7 +62,8 @@ class Predicate(unittest.TestCase):
     def test_a_push_is_seen_through_quoting(self):
         for cmd in (PUSH, "git -C /tmp/r push", "g''it push", '"git" push', "\\git push", 'git pu""sh', "GIT PUSH",
                     "ls && git push", "bash -c 'git push'", "git\npush", "x=$(git push)", "git log --grep=push",
-                    "/usr/bin/git -c a=b push --force", "echo git; echo push"):
+                    "/usr/bin/git -c a=b push --force", "echo git; echo push", "git pu\\\nsh origin",
+                    "g\\\nit push", "g\\\r\nit pu\\\r\nsh"):
             self.assertTrue(pa_gate.is_push(cmd), cmd)
 
     def test_other_commands(self):
