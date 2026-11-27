@@ -11,7 +11,7 @@ import {
   historyRows, isChosen, isCritical, isMulti, togglePick, metaText, needsHoldRow, nextInQueue, openListOf, optionNote, pageCount, pickCurrent, pickedLabel,
   recommendedOf, skipFor, staleQuestion, UNGROUPED, HOLD_LABEL, HOLD_NOTE,
   CHANGE_WAKE_TEXT, MULTI_SEP, answerText, asksBecause, changeAnswerOf, changeArgv, changeEffects, differs, isSent, kindOf, listWindow, navList, sendPairs,
-  sentEntry, staleChange, unconfirmedParent, isLastToAsk, userPicked, visibilityOf,
+  sentEntry, staleChange, unconfirmedParent, isLastToAsk, visibilityOf,
   COMPACT_SEND_NOTE, COMPACT_TOOL, COMPACT_TOOL_FULL, COMPACT_WAKE_TEXT, busyReason,
 } from './lib'
 import type { ItemState, MdLine, MemoryState } from './lib'
@@ -1018,18 +1018,31 @@ async function groupNow($: EngineInterface, taskId: string): Promise<string | nu
   return t?.questions ? (await viewNow($, t)).label : null
 }
 
+// A click or a submitted text is the person's answer: it counts for Send at once, and its question stays in view.
+// On a multi-select question the set as toggled counts, an empty one does not.
 async function chooseOption($: EngineInterface, taskId: string, qid: string, label: string, multi = false) {
   const group = await groupNow($, taskId)
-  await writeDrafts($, all => withDraft(all, taskId, qid, { pick: multi ? togglePick(draftOf(all, taskId, qid)?.pick, label) : label, custom: null, confirmed: false, group: draftOf(all, taskId, qid)?.group ?? group }))
+  await writeDrafts($, all => {
+    const had = draftOf(all, taskId, qid)
+    const pick = multi ? togglePick(had?.pick, label) : label
+    return withDraft(all, taskId, qid, { pick, custom: null, confirmed: pick !== null, answer: pick, skipped: false, group: had?.group ?? group })
+  })
+  await setQ($, taskId, { current: qid, viewing: null })
 }
 
 async function typeAnswer($: EngineInterface, taskId: string, qid: string, text: string) {
   const custom = text.trim() || null
   const group = await groupNow($, taskId)
-  await writeDrafts($, all => withDraft(all, taskId, qid, { custom, confirmed: false, group: draftOf(all, taskId, qid)?.group ?? group }))
+  await writeDrafts($, all => {
+    const had = draftOf(all, taskId, qid)
+    // Text taken back leaves the clicked option, if there is one.
+    const answer = custom ?? had?.pick ?? null
+    return withDraft(all, taskId, qid, { custom, confirmed: answer !== null, answer, skipped: false, group: had?.group ?? group })
+  })
+  await setQ($, taskId, { current: qid, viewing: null })
 }
 
-// The open question's answer counts from here (a pick before that is only a draft).
+// The open question's answer counts from here, a preselected one too (unclicked, it is only shown).
 async function confirmQuestion($: EngineInterface, t: StatusTask, q: StatusQuestion) {
   const v = await viewNow($, t)
   const d = draftOf(await draftsOf($), t.id, q.id)
@@ -1044,21 +1057,22 @@ async function viewQuestion($: EngineInterface, t: StatusTask, q: StatusQuestion
   await ensureFull($, t.id)
 }
 
-// Previous and Next move one row. Next confirms the answer it leaves (a preselected one too); Previous confirms only an
-// answer the person picked or typed.
+// Previous and Next move one row. Next confirms the answer it leaves, a preselected one too; Previous confirms nothing
+// (what the person clicked or typed counts already).
 async function moveBy($: EngineInterface, t: StatusTask, step: 1 | -1) {
   const v = await viewNow($, t)
   const at = v.nav.findIndex(x => x.id === v.current?.id)
   const target = v.nav[at + step]
   if (at < 0 || !target) return
   const left = v.current
-  if (left && !isSent(left) && (step === 1 || userPicked(left, v.mine[left.id]))) await confirmQuestion($, t, left)
+  if (step === 1 && left && !isSent(left)) await confirmQuestion($, t, left)
   await viewQuestion($, t, target)
 }
 
 async function skipQuestion($: EngineInterface, t: StatusTask, q: StatusQuestion) {
   const v = await viewNow($, t)
-  await writeDrafts($, all => withDraft(all, t.id, q.id, { skipped: true, group: v.label }))
+  // Skip takes the answer back out of the next Send.
+  await writeDrafts($, all => withDraft(all, t.id, q.id, { skipped: true, confirmed: false, group: v.label }))
   const after = await viewNow($, t)
   await setQ($, t.id, { current: nextInQueue(after.askable(), after.mine, q.id), viewing: null })
   await ensureFull($, t.id)
@@ -1643,8 +1657,8 @@ export const registerPane: Register = on => {
     }
 
     // The Needs you section of a task's card: Previous and Next over the group's list, the question in view (to answer,
-    // or, once sent, to change), Send, and the list. An open answer counts once confirmed (Next, Previous after a pick,
-    // Accept, or Send for the last one to ask); before that it is a draft.
+    // or, once sent, to change), Send, and the list. An open answer counts once confirmed (a click or typed text, Next,
+    // Accept, or Send for the last one to ask); a preselection alone does not.
     const needsYou = (t: StatusTask): RenderChildren[] => {
       const qq = t.questions
       if (!qq) return []
@@ -1749,12 +1763,11 @@ export const registerPane: Register = on => {
         const answered = q !== null && !ready.has(q.id) && answerOf(q, v.mine[q.id]) !== null
         const waits = answered ? unconfirmedParent(q, v.known, v.mine) : undefined
         const atEnd = q !== null && v.nav.at(-1)?.id === q.id
-        const how = !atEnd ? 'Next › confirms this answer'
-          : q && userPicked(q, v.mine[q.id]) ? '‹ Previous confirms this answer' : 'Click an option, then ‹ Previous, to confirm it'
+        const how = atEnd ? 'Click an option to confirm it' : 'Next › or a click on an option confirms it'
         // A hint has a line of its own: beside a button it would wrap.
         return (
           <Box flexDirection="column" marginTop={1} paddingLeft={2}>
-            {waits ? <Text color="warning">{`Confirm Question ${waits.n} first (Next on it)`}</Text> : null}
+            {waits ? <Text color="warning">{`Confirm Question ${waits.n} first (a click or Next)`}</Text> : null}
             {pairs.length === 0 && answered && !waits ? <Text dimColor>{how}</Text> : null}
             <Box flexDirection="row" columnGap={6}>
               {pairs.length > 0

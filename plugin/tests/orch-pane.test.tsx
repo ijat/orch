@@ -10,7 +10,7 @@ import {
   pageCount, pickCurrent, pickedLabel, staleQuestion, togglePick, isChosen, isMulti, needsHoldRow, openListOf, skipFor,
   COMPACT_TOOL_FULL, COMPACT_WAKE_TEXT, busyReason,
   CHANGE_WAKE_TEXT, asksBecause, changeAnswerOf, changeArgv, changeEffects, differs, kindOf, listWindow, navList, paneVisibility, sendPairs,
-  sentEntry, staleChange, isLastToAsk, userPicked,
+  sentEntry, staleChange, isLastToAsk,
 } from '../hooks/pane/lib'
 import type { ItemState, MdLine } from '../hooks/pane/lib'
 import type { DoctorReport, Draft, IndexStatus, StatusQuestion, StatusTask } from '../types'
@@ -1578,20 +1578,18 @@ test('Next moves on, a critical question has nothing preselected, the last one s
   await ui.unmount()
 })
 
-test('a pick counts only after Next while others are open; Send sends the confirmed ones and the rest stay open', async ($, on) => {
+test('a click counts for Send at once; an unclicked preselection stays out and the rest stay open', async ($, on) => {
   const { ui, w } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), mkq(3)])])
   await ui.press({ key: 'app/build:Q1:o1' })
   expect(await buttonText(ui, 'app/build:Q1:o1')).toBe('● Change')
-  expect(await buttonText(ui, 'send:app/build')).toBeUndefined()
-  // Leaving through a row does not confirm: the pick stays a draft.
-  await ui.press({ key: 'row:app/build:Q3' })
-  expect(await buttonText(ui, 'row:app/build:Q1')).toMatch(/^○ 1 +Item 1 +open$/)
-  expect(await buttonText(ui, 'send:app/build')).toBeUndefined()
-  await ui.press({ key: 'row:app/build:Q1' })
-  await ui.press({ key: 'nav-next:app/build' })
+  // The clicked question stays in view and is ready, without Next.
+  expect(await allText(ui)).toContain('Should item 1 change?')
   expect(await buttonText(ui, 'row:app/build:Q1')).toMatch(/^▸ 1 +Item 1 +ready to send$/)
-  // Q2 is in view with its preselection, and Q3 is still to ask: only the confirmed answer goes.
-  expect(await buttonText(ui, 'row:app/build:Q2')).toMatch(/open$/)
+  expect(await buttonText(ui, 'send:app/build')).toBe('Send 1 answer')
+  await ui.press({ key: 'row:app/build:Q3' })
+  // Q3 is in view with its preselection, and Q2 is still to ask: only the clicked answer goes.
+  expect(await buttonText(ui, 'row:app/build:Q1')).toMatch(/ready to send$/)
+  expect(await buttonText(ui, 'row:app/build:Q3')).toMatch(/open$/)
   expect(await buttonText(ui, 'send:app/build')).toBe('Send 1 answer')
   await ui.press({ key: 'send:app/build' })
   expect(w.answers).toEqual([[ORCH, 'answers', '-t', 'app/build', '--via', 'pane', '--', 'Q1', 'Change']])
@@ -1682,7 +1680,7 @@ test('a poll keeps the draft and the open question, and a new question joins the
   // Q9 arrives and sorts first in the data.
   w.result = { exitCode: 0, stdout: output(withQs(PROGRAM, [mkq(9), mkq(1), mkq(2)])), stderr: '' }
   await clock.advance(8000)
-  expect(await allText(ui)).toContain('── Needs you · 3 open ')
+  expect(await allText(ui)).toContain('── Needs you · 1 ready to send, 2 open ')
   expect(await allText(ui)).toContain('Should item 1 change?')
   expect(await buttonText(ui, 'app/build:Q1:o1')).toBe('● Change')
   await ui.press({ key: 'nav-next:app/build' })
@@ -1904,8 +1902,10 @@ test('a pick made in one group survives switching to the ungrouped group', async
   expect(await allText(ui)).toContain('Should item 3 change?')
   expect(JSON.stringify(store.get('drafts'))).toContain('"Q1"')
   expect(JSON.stringify(store.get('drafts'))).toContain('"pick":"Change"')
-  // Back in Area A the pick is still the one that shows.
+  // Back in Area A the pick is still the one that shows, and it is ready.
   await ui.press({ key: 'group:app/build:Area A' })
+  expect(await buttonText(ui, 'row:app/build:Q1')).toMatch(/ready to send$/)
+  await ui.press({ key: 'row:app/build:Q1' })
   expect(await buttonText(ui, 'app/build:Q1:o1')).toBe('● Change')
   await ui.unmount()
 })
@@ -2287,14 +2287,7 @@ test('a hidden or not-needed question is neither auto-answered nor listed', () =
   expect(navList([mkq(1, { visibility: 'hidden' }), mkq(2, { visibility: 'not_needed' }), mkq(3)], [], UNG, undefined, [], null).map(q => q.id)).toEqual(['Q3'])
 })
 
-test('userPicked and isLastToAsk: a preselection is not a pick; last means nothing else listed is still to ask', () => {
-  const q = limit()
-  expect(userPicked(q, undefined)).toBe(false)
-  expect(userPicked(q, draft({ skipped: true }))).toBe(false)
-  expect(userPicked(q, draft({ pick: 'Add a limit' }))).toBe(true)
-  expect(userPicked(q, draft({ pick: 'Gone' }))).toBe(false)
-  expect(userPicked(q, draft({ custom: 'ten' }))).toBe(true)
-  expect(userPicked(mkq(1, { multi: true }), draft({ custom: 'ten' }))).toBe(false)
+test('isLastToAsk: nothing else listed is still to ask', () => {
   expect(isLastToAsk(['Q1'], undefined, 'Q1')).toBe(true)
   expect(isLastToAsk(['Q1', 'Q2'], undefined, 'Q1')).toBe(false)
   expect(isLastToAsk(['Q1', 'Q2'], { Q2: confirmed('Keep') }, 'Q1')).toBe(true)
@@ -2357,28 +2350,26 @@ const chain = () => [
 const listed = async (ui: Ui) => (await buttons(ui)).filter(k => k.startsWith('row:')).map(k => k.split(':')[2])
 const draftsKept = (store: Map<string, unknown>) => (store.get('drafts') as Record<string, Record<string, Draft>> | undefined)?.['app/build'] ?? {}
 
-test('a pick reveals a follow-up at once, unpicking hides it and keeps its draft, and both go in one Send', async ($, on) => {
+test('a pick reveals a follow-up at once, unpicking hides it and keeps its answer, and both go in one Send', async ($, on) => {
   const { ui, w, store } = await pane($, on, [withQs(PROGRAM, chain())])
   expect(await listed(ui)).toEqual(['Q7', 'Q9'])
   expect(await allText(ui)).toContain('1 of 2')
   await ui.press({ key: 'app/build:Q7:o0' })
   expect(await listed(ui)).toEqual(['Q7', 'Q8', 'Q9'])
   expect(await allText(ui)).toContain('1 of 3')
-  expect(await allText(ui)).toContain('── Needs you · 3 open ')
+  expect(await allText(ui)).toContain('── Needs you · 1 ready to send, 2 open ')
   expect(await allText(ui)).not.toContain('Asked because')
   await ui.press({ key: 'nav-next:app/build' })
   expect(await allText(ui)).toContain('Question 8: Message limit')
   expect(await allText(ui)).toContain('Asked because you chose "Add a limit" in Question 7.')
   await ui.press({ key: 'app/build:Q8:o1' })
+  expect(await buttonText(ui, 'send:app/build')).toBe('Send 2 answers')
   await ui.press({ key: 'nav-prev:app/build' })
   await ui.press({ key: 'app/build:Q7:o1' })
   expect(await listed(ui)).toEqual(['Q7', 'Q9'])
   expect(draftsKept(store).Q8?.answer).toBe('Change')
+  expect(await buttonText(ui, 'send:app/build')).toBe('Send 1 answer')
   await ui.press({ key: 'app/build:Q7:o0' })
-  // Q8 kept its confirmed answer, but the new pick on Q7 is not confirmed yet: neither goes.
-  expect(await buttonText(ui, 'row:app/build:Q8')).toMatch(/open$/)
-  expect(await buttonText(ui, 'send:app/build')).toBeUndefined()
-  await ui.press({ key: 'nav-next:app/build' })
   expect(await buttonText(ui, 'row:app/build:Q8')).toMatch(/ready to send$/)
   expect(await buttonText(ui, 'send:app/build')).toBe('Send 2 answers')
   await ui.press({ key: 'send:app/build' })
@@ -2387,32 +2378,32 @@ test('a pick reveals a follow-up at once, unpicking hides it and keeps its draft
   await ui.unmount()
 })
 
-test('opening a follow-up from the list confirms nothing and says which question to confirm', async ($, on) => {
+test('a clicked parent counts when its follow-up is opened from the list, which confirms nothing itself', async ($, on) => {
   const { ui, w, store } = await pane($, on, [withQs(PROGRAM, chain())])
   await ui.press({ key: 'app/build:Q7:o0' })
   await ui.press({ key: 'row:app/build:Q8' })
-  expect(draftsKept(store).Q7?.confirmed).toBe(false)
+  expect(draftsKept(store).Q8).toBeUndefined()
   expect(await allText(ui)).toContain('Question 8: Message limit')
-  expect(await allText(ui)).toContain('Confirm Question 7 first (Next on it)')
-  expect(await buttonText(ui, 'send:app/build')).toBeUndefined()
-  // Next on Question 7 confirms it, and then both can go.
-  await ui.press({ key: 'row:app/build:Q7' })
-  await ui.press({ key: 'nav-next:app/build' })
-  await ui.press({ key: 'nav-next:app/build' })
+  expect(await allText(ui)).not.toContain('Confirm Question 7')
+  expect(await buttonText(ui, 'send:app/build')).toBe('Send 1 answer')
+  await ui.press({ key: 'app/build:Q8:o0' })
   expect(await buttonText(ui, 'send:app/build')).toBe('Send 2 answers')
   await ui.press({ key: 'send:app/build' })
   expect(w.answers[0]?.slice(-4)).toEqual(['Q7', 'Add a limit', 'Q8', 'Keep'])
   await ui.unmount()
 })
 
-test('a follow-up reached past an unconfirmed pick says which question to confirm', async ($, on) => {
-  const { ui, store } = await pane($, on, [withQs(PROGRAM, chain())])
-  await ui.press({ key: 'app/build:Q7:o0' })
+test('a follow-up of an unconfirmed answer says which question to confirm', async ($, on) => {
+  const seed = { drafts: { 'app/build': { Q7: draft({ pick: 'Add a limit', group: UNG }) } } }
+  const { ui, store } = await pane($, on, [withQs(PROGRAM, chain())], seed)
   await ui.press({ key: 'row:app/build:Q9' })
   await ui.press({ key: 'row:app/build:Q8' })
   expect(draftsKept(store).Q7?.confirmed).toBe(false)
-  expect(await allText(ui)).toContain('Confirm Question 7 first (Next on it)')
+  // Its own click counts, but cannot go without the parent's.
+  await ui.press({ key: 'app/build:Q8:o1' })
+  expect(await allText(ui)).toContain('Confirm Question 7 first (a click or Next)')
   expect(await allText(ui)).not.toContain('Choose an option first')
+  expect(await buttonText(ui, 'row:app/build:Q8')).toMatch(/open$/)
   expect(await buttonText(ui, 'send:app/build')).toBeUndefined()
   await ui.unmount()
 })
@@ -2422,7 +2413,6 @@ test('a follow-up revealed only by an unconfirmed pick is not sent, and keeps it
   const { ui, w, store } = await pane($, on, [withQs(PROGRAM, chain())], seed)
   await ui.press({ key: 'row:app/build:Q9' })
   await ui.press({ key: 'app/build:Q9:o0' })
-  await ui.press({ key: 'nav-prev:app/build' })   // confirms the pick on Q9
   expect(await buttonText(ui, 'row:app/build:Q8')).toMatch(/open$/)
   expect(await buttonText(ui, 'send:app/build')).toBe('Send 1 answer')
   await ui.press({ key: 'send:app/build' })
@@ -2438,7 +2428,7 @@ test('a row press to a follow-up of a preselection keeps it listed and confirms 
   expect(await allText(ui)).toContain('Should item 8 change?')
   expect(await allText(ui)).toContain('Asked because you chose "Add a limit" in Question 7.')
   expect(draftsKept(store).Q7).toBeUndefined()
-  expect(await allText(ui)).toContain('Confirm Question 7 first (Next on it)')
+  expect(await allText(ui)).toContain('Confirm Question 7 first (a click or Next)')
   expect(await buttonText(ui, 'send:app/build')).toBeUndefined()
   // Previous back to Q7 leaves Q8 untouched too.
   await ui.press({ key: 'nav-prev:app/build' })
@@ -2447,35 +2437,53 @@ test('a row press to a follow-up of a preselection keeps it listed and confirms 
   await ui.unmount()
 })
 
-test('a preselected answer is not sent while others are open until Next confirms it', async ($, on) => {
+test('a preselection is not sent while others are open until it is clicked or Next confirms it', async ($, on) => {
   const { ui, w, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), mkq(3)])])
   expect(await buttonText(ui, 'send:app/build')).toBeUndefined()
   expect(await buttonText(ui, 'row:app/build:Q1')).toMatch(/open$/)
-  expect(await allText(ui)).toContain('Next › confirms this answer')
+  expect(await allText(ui)).toContain('Next › or a click on an option confirms it')
   expect(await allText(ui)).not.toContain('Choose an option first')
-  // A click is a pick, not yet a confirmation.
+  // A click on the recommended option itself counts at once.
   await ui.press({ key: 'app/build:Q1:o0' })
-  expect(await buttonText(ui, 'send:app/build')).toBeUndefined()
+  expect(await buttonText(ui, 'row:app/build:Q1')).toMatch(/ready to send$/)
+  expect(await buttonText(ui, 'send:app/build')).toBe('Send 1 answer')
   await ui.press({ key: 'nav-next:app/build' })
   // Previous from an untouched question does not confirm its preselection.
   await ui.press({ key: 'nav-prev:app/build' })
   expect(draftsKept(store).Q2).toBeUndefined()
-  expect(await buttonText(ui, 'send:app/build')).toBe('Send 1 answer')
   await ui.press({ key: 'send:app/build' })
   expect(w.answers).toEqual([[ORCH, 'answers', '-t', 'app/build', '--via', 'pane', '--', 'Q1', 'Keep']])
   await ui.unmount()
 })
 
-test('on the last row with others open, a pick then Previous confirms; Previous alone does not confirm a preselection', async ($, on) => {
+test('a submitted typed answer counts at once, text taken back leaves the clicked option, and Skip takes it back', async ($, on) => {
+  const { ui, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), mkq(3)])])
+  await ui.input({ key: 'app/build:Q1:own', text: 'my words' })
+  expect(await buttonText(ui, 'row:app/build:Q1')).toMatch(/ready to send$/)
+  expect(draftsKept(store).Q1?.answer).toBe('my words')
+  await ui.input({ key: 'app/build:Q1:own', text: '  ' })
+  expect(draftsKept(store).Q1?.confirmed).toBe(false)
+  expect(await buttonText(ui, 'send:app/build')).toBeUndefined()
+  await ui.press({ key: 'app/build:Q1:o1' })
+  await ui.input({ key: 'app/build:Q1:own', text: 'other words' })
+  await ui.input({ key: 'app/build:Q1:own', text: '' })
+  expect(draftsKept(store).Q1).toMatchObject({ confirmed: true, custom: null, answer: 'Change' })
+  expect(await buttonText(ui, 'send:app/build')).toBe('Send 1 answer')
+  await ui.press({ key: 'skip:app/build' })
+  expect(draftsKept(store).Q1?.confirmed).toBe(false)
+  expect(await buttonText(ui, 'row:app/build:Q1')).toMatch(/skipped$/)
+  expect(await buttonText(ui, 'send:app/build')).toBeUndefined()
+  await ui.unmount()
+})
+
+test('on the last row with others open a preselection needs a click; Previous does not confirm it', async ($, on) => {
   const { ui, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), mkq(3)])])
   await ui.press({ key: 'row:app/build:Q3' })
-  expect(await allText(ui)).toContain('Click an option, then ‹ Previous, to confirm it')
+  expect(await allText(ui)).toContain('Click an option to confirm it')
   await ui.press({ key: 'nav-prev:app/build' })
   expect(draftsKept(store).Q3).toBeUndefined()
   await ui.press({ key: 'row:app/build:Q3' })
   await ui.press({ key: 'app/build:Q3:o1' })
-  expect(await allText(ui)).toContain('‹ Previous confirms this answer')
-  await ui.press({ key: 'nav-prev:app/build' })
   expect(draftsKept(store).Q3?.confirmed).toBe(true)
   expect(await buttonText(ui, 'send:app/build')).toBe('Send 1 answer')
   await ui.unmount()
@@ -2502,8 +2510,9 @@ test('Previous is absent on the first row and Next on the last; a row press does
   await ui.press({ key: 'row:app/build:Q1' })
   expect(draftsKept(store).Q1?.confirmed).toBe(true)
   expect(await buttonText(ui, 'row:app/build:Q1')).toMatch(/ready to send$/)
+  // A new click replaces the confirmed answer and stays confirmed.
   await ui.press({ key: 'app/build:Q1:o1' })
-  expect(draftsKept(store).Q1?.confirmed).toBe(false)
+  expect(draftsKept(store).Q1).toMatchObject({ confirmed: true, answer: 'Change' })
   await ui.unmount()
 })
 

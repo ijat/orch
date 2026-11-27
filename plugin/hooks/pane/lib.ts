@@ -731,10 +731,6 @@ const partsOf = (q: StatusQuestion, answer: string) => (isMulti(q) ? answer.spli
 
 const holds = (parent: StatusQuestion, answer: string, any: readonly string[]) => partsOf(parent, answer).some(p => any.includes(p))
 
-// Whether the person chose the answer themselves (a clicked option or typed text), not just saw it preselected.
-export const userPicked = (q: StatusQuestion, d: Draft | undefined): boolean =>
-  Boolean(!isMulti(q) && d?.custom?.trim()) || Boolean(d?.pick && isOption(q, d.pick))
-
 // Whether no other listed open question is left to ask after `id`: only then does a Send take the one in view as it
 // stands, its preselection included.
 export const isLastToAsk = (openIds: readonly string[], drafts: Record<string, Draft> | undefined, id: string) =>
