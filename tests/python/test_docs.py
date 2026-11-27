@@ -51,9 +51,13 @@ class Base(unittest.TestCase):
         e = {k: v for k, v in e.items() if v is not None}
         return subprocess.run(shexec.argv(argv), cwd=cwd, capture_output=True, encoding="utf-8", errors="replace", env=e, input=stdin, timeout=timeout)
 
-    def git(self, cwd, *args):
+    def git(self, cwd, *args, outside=False):
+        """git with the isolated env; outside=True runs it outside Claude Code (the hooks only chain: set-up commits
+        under a hook that re-enters the shim, which inside Claude Code on Windows is refused)."""
         env = dict(os.environ)
         env.update(self.env)
+        if outside:
+            env.pop("CLAUDECODE", None)
         res = subprocess.run(["git", "-C", cwd] + list(args), capture_output=True, encoding="utf-8", errors="replace", env=env)
         self.assertEqual(res.returncode, 0, "git %r: %s" % (args, res.stderr))
         return res.stdout
@@ -71,7 +75,7 @@ class Base(unittest.TestCase):
                 fh.write(text)
         if commit:
             self.git(d, "add", "-A")
-            self.git(d, "commit", "-q", "-m", "first")
+            self.git(d, "commit", "-q", "-m", "first", outside=True)
         return d
 
     def docs(self, cwd, *argv, env=None):

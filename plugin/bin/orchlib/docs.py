@@ -632,8 +632,15 @@ def chain_sh(name):
         '    if [ -e "$T" ] || [ -L "$T" ]; then echo "pre-push: $T exists but can\'t run (dangling link or not '
         'executable); refusing the push" >&2; exit 1; fi\n') if name == "pre-push" else ""
     return (
-        'C=$(git rev-parse --git-common-dir 2>/dev/null) && C=$(cd "$C" 2>/dev/null && pwd -P) || C=\n'
-        'D=$(cd "$(dirname "$0")" 2>/dev/null && pwd -P) || D=\n'
+        '# the common dir: ./.git without a git process when that is plainly it (a forwarder with nothing to run costs one\n'
+        '# sh start); every path that goes into the chain key is resolved with pwd -P, so both ways give the same key\n'
+        'if [ -z "${GIT_DIR:-}${GIT_COMMON_DIR:-}" ] && [ -d .git ] && [ ! -L .git ] && [ ! -e .git/commondir ]; then G=.git\n'
+        'else G=$(git rev-parse --git-common-dir 2>/dev/null) || G=; fi\n'
+        'case $0 in */*) P=${0%%/*} ;; *) P=$(dirname "$0") ;; esac\n'
+        'if [ -z "${%(env)s:-}" ] && [ ! -e "$P/%(n)s.pre-orch" ] && [ ! -L "$P/%(n)s.pre-orch" ] &&\n'
+        '   { [ -z "$G" ] || { [ ! -e "$G/hooks/%(n)s" ] && [ ! -L "$G/hooks/%(n)s" ]; }; }; then exit 0; fi\n'
+        'C=$([ -n "$G" ] && cd "$G" 2>/dev/null && pwd -P) || C=\n'
+        'D=$(cd "$P" 2>/dev/null && pwd -P) || D=\n'
         'K="%(n)s:$C"\n'
         'case "${%(env)s:-}" in\n'
         '"!$K") echo "orch docs hook: %(n)s: the repo\'s own hook calls this hook again; refusing instead of looping" >&2\n'
