@@ -386,17 +386,13 @@ class Isolation(StoreBase):
         self.assertEqual(self.git(repo, "rev-list", "--count", "HEAD"), "1")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class RemoveInbox(StoreBase):
     """remove_inbox never removes what a link (a symlink, or a Windows junction) points at (F6)."""
 
     def outside(self):
         target = os.path.join(self.tmp, "outside")
         os.makedirs(target)
-        with open(os.path.join(target, "keep.json"), "w") as fh:
+        with open(os.path.join(target, "keep.json"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("{}")
         return target
 
@@ -414,7 +410,7 @@ class RemoveInbox(StoreBase):
         stay, and only the link is removed."""
         inbox = store.inbox_dir(uid(1))
         os.makedirs(inbox)
-        with open(os.path.join(inbox, "1.json"), "w") as fh:
+        with open(os.path.join(inbox, "1.json"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("{}")
         with mock.patch.object(store, "is_link", side_effect=lambda p: p == inbox), \
                 mock.patch.object(store, "remove_link") as gone:
@@ -432,3 +428,7 @@ class RemoveInbox(StoreBase):
             store.remove_inbox(uid(1))
         self.assertFalse(os.path.lexists(inbox))
         self.assertEqual(os.listdir(target), ["keep.json"])
+
+
+if __name__ == "__main__":
+    unittest.main()
