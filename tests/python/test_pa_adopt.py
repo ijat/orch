@@ -191,6 +191,28 @@ class TestAdopt(AdoptEnv):
 
 
 class TestConfirm(AdoptEnv):
+    def test_a_report_before_confirm_leaves_the_record_adopting(self):
+        """F3: the adopted session's mod reports at a turn's start and confirms on its next poll."""
+        got = self.adopt()
+        at = self.rec(got)["state_at"]
+        for args in (("--state", "working"), ("--state", "idle"), ("--user-input",),
+                     ("--question", "ask", "--text", "which branch?")):
+            self.ok("project-agents", "report", "--session", THEIRS, *args)
+        rec = self.rec(got)
+        self.assertEqual((rec["state"], rec["state_at"], rec["question"]), ("adopting", at, None))
+        self.assertIsNotNone(rec["user_input_at"])
+        self.assertEqual([n["kind"] for n in store.read_notices(MAIN)], ["question"])    # still passed on
+        self.assertIn("which branch?", self.messages(MAIN)[-1]["text"])
+        self.confirm()
+        self.assertEqual((self.rec(got)["state"], self.group_of(THEIR_TAB)), ("idle", "orch: main"))
+        self.ok("project-agents", "report", "--session", THEIRS, "--state", "working")
+        self.assertEqual(self.rec(got)["state"], "working")
+
+    def test_closed_is_still_taken_while_adopting(self):
+        got = self.adopt()
+        self.ok("project-agents", "report", "--session", THEIRS, "--state", "closed")
+        self.assertEqual(self.rec(got)["state"], "closed")
+
     def test_confirm_refusals_change_nothing(self):
         got = self.adopt()
         before = self.rec(got)

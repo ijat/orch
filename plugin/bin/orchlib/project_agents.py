@@ -858,14 +858,17 @@ def cmd_report(ns):
         if ns.compacted:
             rec["compacted_at"] = now
         asked = None
-        if state is not None:
+        if state == "question":
+            asked = pa_store.clean_text(ns.text)
+        if state is not None and rec["state"] == "adopting" and state != "closed":
+            pass    # until `adopt --confirm` the state stays `adopting` (confirm needs it); a question is still passed on
+        elif state is not None:
             if state != "question":
                 rec["question"] = None
             if state == "closed":
                 rec["closed_reason"] = pa_store.clean_text(ns.reason, 200) if ns.reason is not None else None
                 rec["close_blocked"] = None
             if state == "question":
-                asked = pa_store.clean_text(ns.text)
                 rec["question"] = {"kind": ns.question, "text": asked, "at": now}
             if rec["state"] != state or state == "question":
                 _set_state(rec, state)
