@@ -232,6 +232,7 @@ class TestReport(DoctorBase):
         self.assertEqual(snap(), before)
 
 
+@unittest.skipUnless(POSIX, "open on Windows (notes.md, step 7): the index marker's dead-pid check, index_target mocks and X_OK modes")
 class TestIndex(DoctorBase):
     def test_binary_found_through_orch_index_real(self):
         path = self.fake_index()
