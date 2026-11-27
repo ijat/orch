@@ -42,9 +42,9 @@ class HookCase(unittest.TestCase):
         os.makedirs(os.path.join(self.repo, "src"))
         os.makedirs(self.outside)
         for p in ("a.txt", os.path.join("src", "b.py")):
-            with open(os.path.join(self.repo, p), "w") as f:
+            with open(os.path.join(self.repo, p), "w", encoding="utf-8", newline="\n") as f:
                 f.write("x\n")
-        with open(os.path.join(self.outside, "o.txt"), "w") as f:
+        with open(os.path.join(self.outside, "o.txt"), "w", encoding="utf-8", newline="\n") as f:
             f.write("x\n")
         git(self.repo, "init", "-q")
         git(self.repo, "add", "a.txt", "src/b.py")
@@ -52,7 +52,7 @@ class HookCase(unittest.TestCase):
         self.state = os.path.join(self.tmp, "state")
         self.calls = os.path.join(self.tmp, "calls")
         self.fake = os.path.join(self.tmp, "orch-index")
-        with open(self.fake, "w") as f:
+        with open(self.fake, "w", encoding="utf-8", newline="\n") as f:
             f.write(FAKE)
         os.chmod(self.fake, 0o755)
         self.data_dir = os.path.join(self.tmp, "orchdata")
@@ -78,7 +78,7 @@ class HookCase(unittest.TestCase):
 
     # -- helpers --
     def set_state(self, text):
-        with open(self.state, "w") as f:
+        with open(self.state, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
 
     def db_path(self):
@@ -86,7 +86,7 @@ class HookCase(unittest.TestCase):
 
     def make_db(self, content="db"):
         os.makedirs(os.path.dirname(self.db_path()), exist_ok=True)
-        with open(self.db_path(), "w") as f:
+        with open(self.db_path(), "w", encoding="utf-8", newline="\n") as f:
             f.write(content)
 
     def payload(self, tool, tool_input, agent="orch:implementer", cwd=None):
@@ -118,13 +118,13 @@ class HookCase(unittest.TestCase):
         path = os.path.join(self.orch_dir, "delegate-hook.jsonl")
         if not os.path.exists(path):
             return []
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             return [json.loads(line) for line in f if line.strip()]
 
     def n_calls(self):
         if not os.path.exists(self.calls):
             return 0
-        with open(self.calls) as f:
+        with open(self.calls, encoding="utf-8") as f:
             return len(f.read().splitlines())
 
 
@@ -288,7 +288,7 @@ class FailOpen(HookCase):
         self.assertAllowed(self.bash("rg foo"))
 
     def test_binary_fails(self):
-        with open(self.fake, "w") as f:
+        with open(self.fake, "w", encoding="utf-8", newline="\n") as f:
             f.write("#!/bin/sh\nexit 2\n")
         self.assertAllowed(self.bash("rg foo"))
 
@@ -304,7 +304,7 @@ class FailOpen(HookCase):
         self.assertEqual(self.n_calls(), 2)
 
     def test_log_failure_does_not_break_the_decision(self):
-        with open(self.orch_dir, "w") as f:  # the logs dir is a file: the log cannot be written
+        with open(self.orch_dir, "w", encoding="utf-8", newline="\n") as f:  # the logs dir is a file: the log cannot be written
             f.write("x")
         self.assertDenied(self.bash("rg foo"))
 
@@ -343,14 +343,14 @@ class IndexCheck(HookCase):
         self.assertAllowed(self.bash("rg foo"))
         self.assertEqual(self.n_calls(), 1)
         self.set_state(INDEXED)
-        with open(self.db_path() + "-wal", "w") as f:
+        with open(self.db_path() + "-wal", "w", encoding="utf-8", newline="\n") as f:
             f.write("w")
         self.assertDenied(self.bash("rg foo"))
         self.assertEqual(self.n_calls(), 2)
 
     def test_stats_runs_against_the_repo(self):
         self.bash("rg foo")
-        with open(self.calls) as f:
+        with open(self.calls, encoding="utf-8") as f:
             self.assertEqual(f.read().split(), ["stats", "--repo", self.repo])
 
     def test_non_broad_search_never_asks(self):
@@ -371,7 +371,7 @@ class DecisionLog(HookCase):
         self.assertEqual([r["form"] for r in recs], ["rg", "grep", "rg"])
         self.assertEqual(recs[1]["agent_type"], "orch-code-reviewer")
         self.assertEqual(recs[0]["repo"], self.repo)
-        with open(os.path.join(self.orch_dir, "delegate-hook.jsonl")) as f:
+        with open(os.path.join(self.orch_dir, "delegate-hook.jsonl"), encoding="utf-8") as f:
             self.assertNotIn(SECRET, f.read())
         for r in recs:
             self.assertTrue(r["ts"])
@@ -381,7 +381,7 @@ class CommandLine(HookCase):
     def run_cli(self, stdin_text):
         env = dict(os.environ)
         return subprocess.run([sys.executable, os.path.join(BIN, "orch"), "hook", "delegate"], input=stdin_text,
-                              capture_output=True, text=True, env=env, cwd=self.tmp, timeout=30)
+                              capture_output=True, encoding="utf-8", errors="replace", env=env, cwd=self.tmp, timeout=30)
 
     def test_deny_through_the_launcher(self):
         r = self.run_cli(json.dumps(self.payload("Bash", {"command": "rg foo"})))
@@ -395,7 +395,7 @@ class CommandLine(HookCase):
             self.assertEqual((r.returncode, r.stdout), (0, ""))
 
     def test_listed_among_the_commands(self):
-        r = subprocess.run([sys.executable, os.path.join(BIN, "orch"), "commands"], capture_output=True, text=True)
+        r = subprocess.run([sys.executable, os.path.join(BIN, "orch"), "commands"], capture_output=True, encoding="utf-8", errors="replace")
         self.assertIn("hook", r.stdout.split())
 
 

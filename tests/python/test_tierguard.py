@@ -122,7 +122,7 @@ class Denied(Case):
 
     def test_denial_is_logged_without_the_prompt(self):
         self.denied(payload(model="opus"))
-        with open(os.path.join(self.tmp, "logs", "tier-guard.jsonl")) as f:
+        with open(os.path.join(self.tmp, "logs", "tier-guard.jsonl"), encoding="utf-8") as f:
             text = f.read()
         rec = json.loads(text.splitlines()[0])
         self.assertEqual((rec["decision"], rec["role"], rec["model"], rec["code"]),
@@ -194,7 +194,7 @@ class Launcher(Case):
         base = {k: v for k, v in os.environ.items() if not k.startswith(("ORCH_", "CLAUDE_CODE_SUBAGENT"))}
         base.update(ORCH_DATA=self.tmp, **env)
         return subprocess.run([sys.executable, os.path.join(BIN, "orch"), "hook", "tier"], input=text,
-                              capture_output=True, text=True, env=base)
+                              capture_output=True, encoding="utf-8", errors="replace", env=base)
 
     def test_deny_and_allow(self):
         res = self.run_cli(json.dumps(payload(model="opus")))
@@ -221,7 +221,7 @@ class Launcher(Case):
         self.assertEqual((res.returncode, res.stdout), (0, ""))
 
     def test_hooks_json_wires_it(self):
-        with open(os.path.join(BIN, "..", "hooks", "hooks.json")) as f:
+        with open(os.path.join(BIN, "..", "hooks", "hooks.json"), encoding="utf-8") as f:
             hooks = json.load(f)["hooks"]["PreToolUse"]
         self.assertEqual([h["matcher"] for h in hooks], ["Agent|Task", "AskUserQuestion", "Bash"])
         self.assertEqual(hooks[0]["hooks"][0]["command"], '"${CLAUDE_PLUGIN_ROOT}/bin/orch" hook tier')
@@ -310,7 +310,7 @@ class Escalation(Case):
     def transcript(self, *entries, name="main.jsonl"):
         path = os.path.join(self.tmp, "sessions", name)
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as fh:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
             for e in entries:
                 fh.write(json.dumps(e if isinstance(e, dict) else fixture(e)) + "\n")
         return path
@@ -343,7 +343,7 @@ class Escalation(Case):
         path = os.path.join(self.tmp, "logs", "tier-guard.jsonl")
         if not os.path.exists(path):
             return []
-        with open(path) as fh:
+        with open(path, encoding="utf-8") as fh:
             return [json.loads(line) for line in fh]
 
 
@@ -440,10 +440,10 @@ class RouteWalk(Escalation):
     def test_lesson_and_claude_md_are_checked_against_the_role_and_capped(self):
         os.makedirs(os.path.join(self.tasks, "lessons"))
         for role in ROLES:
-            with open(os.path.join(self.tasks, "lessons", "2026-11-01-%s.md" % role), "w") as fh:
+            with open(os.path.join(self.tasks, "lessons", "2026-11-01-%s.md" % role), "w", encoding="utf-8", newline="\n") as fh:
                 fh.write("# t\n\n- status: open\n- role: orchestrator, %s\n- scope: global\n" % role)
         md = os.path.join(self.tmp, "CLAUDE.md")
-        with open(md, "w") as fh:
+        with open(md, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("# Rules\n\nSpawn the planner on fable high when the user asks for a roadmap.\n")
         tr = self.transcript(self.instructions_entry(md))
         for role in ROLES:
@@ -492,7 +492,7 @@ class Refusal(Escalation):
     def test_denials_and_allows_are_logged_without_the_prompt(self):
         self.denied(self.spawn("planner", "fable/high", None))
         self.allowed(self.spawn("planner", "fable/high", "basis: failure | need_escalate"))
-        with open(os.path.join(self.tmp, "logs", "tier-guard.jsonl")) as fh:
+        with open(os.path.join(self.tmp, "logs", "tier-guard.jsonl"), encoding="utf-8") as fh:
             text = fh.read()
         self.assertNotIn("SECRET_PROMPT", text)
         deny, allow = [json.loads(line) for line in text.splitlines()]
@@ -657,7 +657,7 @@ class UserQuoteSources(Escalation):
 
         def sleep(sec):
             calls.append(sec)
-            with open(path, "a", encoding="utf-8") as fh:
+            with open(path, "a", encoding="utf-8", newline="\n") as fh:
                 fh.write(json.dumps(fixture("typed")) + "\n")
         tiers.SLEEP = sleep
         self.allowed(self.spawn("planner", "fable/high", self.user(), path))
@@ -665,7 +665,7 @@ class UserQuoteSources(Escalation):
 
     def test_a_garbled_transcript_line_is_skipped(self):
         path = self.transcript("typed")
-        with open(path, "a") as fh:
+        with open(path, "a", encoding="utf-8", newline="\n") as fh:
             fh.write('{"type": "user", broken\n')
         self.allowed(self.spawn("planner", "fable/high", self.user(), path))
 
@@ -675,7 +675,7 @@ class PaneAnswer(Escalation):
              answer="Fable planner subagent (2026-11-15T10:00Z)"):
         d = os.path.join(self.tasks, repo, slug)
         os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, "questions.md"), "w") as fh:
+        with open(os.path.join(d, "questions.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("# Questions: task\n\n## Q1 — first\n- status: answered\n- answer: no (2026-11-15T09:00Z)\n\n"
                      "## Q3 — Which planner?\n- status: %s\n- blocks: all\n%s%s- answer: %s\n\n## Q4 — later\n- status: open\n"
                      % (status, via, multi, answer))
@@ -717,7 +717,7 @@ class PaneAnswer(Escalation):
         self.make(repo="repo")
         outside = os.path.join(self.tmp, "outside")
         os.makedirs(outside)
-        with open(os.path.join(outside, "questions.md"), "w") as fh:
+        with open(os.path.join(outside, "questions.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("## Q3 — x\n- status: answered\n- via: pane\n- answer: Fable planner subagent (2026-11-15T10:00Z)\n")
         self.denied(self.spawn_pane(ref="Q3 ../outside"))
         self.denied(self.spawn_pane(ref="Q3 repo/.."))
@@ -754,7 +754,7 @@ class FileBases(Escalation):
     def setUp(self):
         Escalation.setUp(self)
         self.md = os.path.join(self.tmp, "CLAUDE.md")
-        with open(self.md, "w") as fh:
+        with open(self.md, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("# Rules\n\nSpawn the planner on fable high when the user asks.\n")
 
     def md_spawn(self, quote, path=None, loaded=None):
@@ -771,11 +771,11 @@ class FileBases(Escalation):
         missing = os.path.join(self.tmp, "missing", "CLAUDE.md")
         self.denied(self.md_spawn("planner on fable high", missing, loaded=[missing]))
         other = os.path.join(self.tmp, "NOTES.md")
-        with open(other, "w") as fh:
+        with open(other, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("planner on fable high\n")
         self.denied(self.md_spawn("planner on fable high", other, loaded=[other]))
         local = os.path.join(self.tmp, "CLAUDE.local.md")
-        with open(local, "w") as fh:
+        with open(local, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("keep the planner on fable high\n")
         self.allowed(self.md_spawn("planner on fable high", local, loaded=[local]))
 
@@ -796,7 +796,7 @@ class FileBases(Escalation):
     def test_lesson(self):
         d = os.path.join(self.tasks, "orch-skill", "lessons")
         os.makedirs(d)
-        with open(os.path.join(d, "2026-11-02-x.md"), "w") as fh:
+        with open(os.path.join(d, "2026-11-02-x.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("# x\n\n- status: open\n- role: planner, orchestrator\n- scope: project\n")
         self.allowed(self.spawn("planner", "fable/high", "basis: lesson | orch-skill/2026-11-02-x"))
         r = self.denied(self.spawn("planner", "fable/high", "basis: lesson | global/2026-11-02-x"))
@@ -808,7 +808,7 @@ class FileBases(Escalation):
         os.makedirs(d)
 
         def write(name, status, role):
-            with open(os.path.join(d, name + ".md"), "w") as fh:
+            with open(os.path.join(d, name + ".md"), "w", encoding="utf-8", newline="\n") as fh:
                 fh.write("# t\n\n- status: %s\n- role: %s\n- scope: global\n" % (status, role))
         write("2026-11-02-open", "open", "implementer")
         write("2026-11-02-archived", "archived", "code-reviewer")

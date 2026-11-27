@@ -86,7 +86,7 @@ class DataRoot(TmpHome):
     def test_index_binary_default_is_in_the_data_bin(self):
         binary = os.path.join(self.home, ".claude", "orch-data", "bin", "orch-index")
         os.makedirs(os.path.dirname(binary))
-        with open(binary, "w") as fh:
+        with open(binary, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("#!/bin/sh\n")
         os.chmod(binary, 0o755)
         with self.env(PATH=os.path.join(self.tmp, "empty")):
@@ -97,23 +97,23 @@ class DataRoot(TmpHome):
         tasks = os.path.join(self.home, ".claude", "orch-data", "tasks")
         os.makedirs(tasks)
         with self.env():
-            r = subprocess.run([os.path.join(BIN, "orch-index.sh")], capture_output=True, text=True)
+            r = subprocess.run([os.path.join(BIN, "orch-index.sh")], capture_output=True, encoding="utf-8", errors="replace")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(os.path.isfile(os.path.join(tasks, "ACTIVE.md")))
         alt = os.path.join(self.tmp, "alt")
         os.makedirs(os.path.join(alt, "tasks"))
         with self.env(ORCH_DATA=alt):
-            r = subprocess.run([os.path.join(BIN, "orch-index.sh")], capture_output=True, text=True)
+            r = subprocess.run([os.path.join(BIN, "orch-index.sh")], capture_output=True, encoding="utf-8", errors="replace")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(os.path.isfile(os.path.join(alt, "tasks", "ACTIVE.md")))
 
     def test_installer_default_dest_is_the_data_bin(self):
         with self.env(ORCH_INDEX_AUTOINSTALL="1"):
             r = subprocess.run([os.path.join(BIN, "orch-install-code-index.sh"), "--print-target"],
-                               capture_output=True, text=True)
+                               capture_output=True, encoding="utf-8", errors="replace")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn(os.path.join(".claude", "bin"), r.stdout)
-        with open(os.path.join(BIN, "orch-install-code-index.sh")) as fh:
+        with open(os.path.join(BIN, "orch-install-code-index.sh"), encoding="utf-8") as fh:
             self.assertIn('dest="${ORCH_DATA:-$HOME/.claude/orch-data}/bin"', fh.read())
 
 
@@ -172,9 +172,9 @@ class RoleCostLabels(unittest.TestCase):
             d = os.path.join(root, "proj", "sess%d" % i, "subagents")
             os.makedirs(d)
             name = ("orch:%s" if spelling == "new" else "orch-%s") % role
-            with open(os.path.join(d, "agent-a%d.meta.json" % i), "w") as fh:
+            with open(os.path.join(d, "agent-a%d.meta.json" % i), "w", encoding="utf-8", newline="\n") as fh:
                 json.dump({"agentType": name}, fh)
-            with open(os.path.join(d, "agent-a%d.jsonl" % i), "w") as fh:
+            with open(os.path.join(d, "agent-a%d.jsonl" % i), "w", encoding="utf-8", newline="\n") as fh:
                 for n in range(2):
                     fh.write(json.dumps({"type": "assistant", "requestId": "r%d-%d" % (i, n), "effort": "high",
                                          "timestamp": "2026-11-01T00:00:00Z",
@@ -191,7 +191,7 @@ class RoleCostLabels(unittest.TestCase):
             self.write_set(root, spelling)
             for by in ("tier", "type"):
                 r = subprocess.run([sys.executable, ROLE_COST, "--root", root, "--by", by],
-                                   capture_output=True, text=True)
+                                   capture_output=True, encoding="utf-8", errors="replace")
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 out[spelling, by] = r.stdout
         for by in ("tier", "type"):
@@ -207,12 +207,12 @@ class StatsNames(TmpHome):
         root = os.path.join(self.tmp, "tasks")
         d = os.path.join(root, "myapp", "t1")
         os.makedirs(d)
-        with open(os.path.join(d, "journal.jsonl"), "w") as fh:
+        with open(os.path.join(d, "journal.jsonl"), "w", encoding="utf-8", newline="\n") as fh:
             for agent in ("orch:planner", "orch-planner"):
                 fh.write(json.dumps({"ts": "2026-11-01T00:00Z", "kind": "return", "agent": agent, "tokens": 10,
                                      "role": "planner"}) + "\n")
         with self.env(ORCH_DIR=root):
-            r = subprocess.run([os.path.join(BIN, "orch-stats.sh")], capture_output=True, text=True)
+            r = subprocess.run([os.path.join(BIN, "orch-stats.sh")], capture_output=True, encoding="utf-8", errors="replace")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("  orch-planner: n=2", r.stdout)
         self.assertNotIn("orch:planner", r.stdout)

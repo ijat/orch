@@ -94,12 +94,12 @@ class Base(unittest.TestCase):
                  '| role | state | timestamp (UTC) | last completed step | notes |', '|---|---|---|---|---|']
         for role, rs in rows:
             lines.append('| %s | %s | %s | | |' % (role, rs, row_ts or ts(BASE)))
-        with open(os.path.join(d, 'status.md'), 'w') as fh:
+        with open(os.path.join(d, 'status.md'), 'w', encoding="utf-8", newline="\n") as fh:
             fh.write('\n'.join(lines) + '\n')
-        with open(os.path.join(d, 'journal.jsonl'), 'w') as fh:
+        with open(os.path.join(d, 'journal.jsonl'), 'w', encoding="utf-8", newline="\n") as fh:
             for rec in journal:
                 fh.write(json.dumps(rec) + '\n')
-        with open(os.path.join(d, 'log.md'), 'w') as fh:
+        with open(os.path.join(d, 'log.md'), 'w', encoding="utf-8", newline="\n") as fh:
             fh.write('# Log: task-x\n\n')
             for line in log:
                 fh.write(line + '\n')
@@ -107,10 +107,10 @@ class Base(unittest.TestCase):
 
     def set_state(self, d, state):
         p = os.path.join(d, 'status.md')
-        with open(p) as fh:
+        with open(p, encoding="utf-8") as fh:
             text = fh.read()
         import re
-        with open(p, 'w') as fh:
+        with open(p, 'w', encoding="utf-8", newline="\n") as fh:
             fh.write(re.sub(r'- task_state: \S+', '- task_state: ' + state, text))
 
 
@@ -427,7 +427,7 @@ class TestCheckin(Base):
     def test_a_final_report_does_not_use_up_the_in_progress_check_ins(self):
         d = self.final_after_checkins(0)
         self.assertEqual(self.run_wait(lambda: est(), task_dir=d, interval=30, max_sec=3600)[0], 11)
-        with open(os.path.join(self.state, 'checkin-%s.json' % KEY)) as fh:
+        with open(os.path.join(self.state, 'checkin-%s.json' % KEY), encoding="utf-8") as fh:
             stamp = json.load(fh)['implementer']
         self.assertEqual((stamp['n'], stamp['final']), (0, True))
 
@@ -471,20 +471,20 @@ class TestCheckinProgress(Base):
         return subprocess.run(('git', '-c', 'core.hooksPath=/dev/null', '-C', self.wt) + args, env=env, check=True, stdout=subprocess.PIPE).stdout
 
     def commit(self, name):
-        with open(os.path.join(self.wt, name), 'w') as fh:
+        with open(os.path.join(self.wt, name), 'w', encoding="utf-8", newline="\n") as fh:
             fh.write(name)
         self.git('add', name)
         self.git('commit', '-q', '-m', name)
 
     def set_worktree(self, value):
         p = os.path.join(self.d, 'status.md')
-        with open(p) as fh:
+        with open(p, encoding="utf-8") as fh:
             text = fh.read()
-        with open(p, 'w') as fh:
+        with open(p, 'w', encoding="utf-8", newline="\n") as fh:
             fh.write(text.replace('- mode: standard', '- mode: standard\n- worktree: %s' % value))
 
     def notes(self, text):
-        with open(os.path.join(self.d, 'notes.md'), 'a') as fh:
+        with open(os.path.join(self.d, 'notes.md'), 'a', encoding="utf-8", newline="\n") as fh:
             fh.write(text)
 
     def checkin(self):
@@ -496,7 +496,7 @@ class TestCheckinProgress(Base):
         return self.stamp_of('implementer')
 
     def stamp_of(self, role):
-        with open(os.path.join(self.state, 'checkin-%s.json' % KEY)) as fh:
+        with open(os.path.join(self.state, 'checkin-%s.json' % KEY), encoding="utf-8") as fh:
             return json.load(fh)[role]
 
     def test_the_first_check_in_records_the_baseline_and_says_unknown(self):
@@ -527,7 +527,7 @@ class TestCheckinProgress(Base):
     def write(self, name, text, base=None):
         path = os.path.join(base or self.d, name)
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, 'a') as fh:
+        with open(path, 'a', encoding="utf-8", newline="\n") as fh:
             fh.write(text)
 
     def test_a_reviewer_that_only_grows_its_review_file_is_files_not_none(self):
@@ -607,9 +607,9 @@ class TestCheckinProgress(Base):
     def set_worktree_line(self, value):
         import re
         p = os.path.join(self.d, 'status.md')
-        with open(p) as fh:
+        with open(p, encoding="utf-8") as fh:
             text = fh.read()
-        with open(p, 'w') as fh:
+        with open(p, 'w', encoding="utf-8", newline="\n") as fh:
             fh.write(re.sub(r'- worktree: .*', lambda m: '- worktree: %s' % value, text))
 
     def test_a_sparse_suffix_on_the_worktree_value_is_ignored(self):
@@ -621,7 +621,7 @@ class TestCheckinProgress(Base):
     def test_a_stamp_from_an_older_orch_reads_without_error_and_says_unknown_once(self):
         os.makedirs(self.state, exist_ok=True)
         spawn_id = '%s#0' % ts(BASE)
-        with open(os.path.join(self.state, 'checkin-%s.json' % KEY), 'w') as fh:
+        with open(os.path.join(self.state, 'checkin-%s.json' % KEY), 'w', encoding="utf-8", newline="\n") as fh:
             json.dump({'implementer': {'spawn': spawn_id, 'n': 1, 'last': BASE + 1800, 'final': False}}, fh)
         self.clock = Clock(BASE + 1800)
         self.assertIn('progress=unknown none_streak=0 ', self.checkin())
@@ -675,7 +675,7 @@ class TestCheckinProgress(Base):
                 rec = {'spawn': '%s#0' % ts(BASE), 'n': 1, 'last': BASE + 1800, 'final': False, 'head': head,
                        'none_streak': 1}
                 rec.update(older)
-                with open(os.path.join(self.state, 'checkin-%s.json' % KEY), 'w') as fh:
+                with open(os.path.join(self.state, 'checkin-%s.json' % KEY), 'w', encoding="utf-8", newline="\n") as fh:
                     json.dump({'implementer': rec}, fh)
                 self.clock = Clock(BASE + 1800)
                 self.assertIn('progress=unknown none_streak=1 ', self.checkin())
@@ -725,7 +725,7 @@ class TestHarnessCheckin(Base):
                            'sessionId': SID, 'content': content})
 
     def write_driver(self, lines, tail=''):
-        with open(self.driver, 'w') as fh:
+        with open(self.driver, 'w', encoding="utf-8", newline="\n") as fh:
             fh.write(json.dumps({'type': 'user', 'timestamp': self.iso(BASE - 10), 'sessionId': SID}) + '\n')
             for line in lines:
                 fh.write(line + '\n')
@@ -733,9 +733,9 @@ class TestHarnessCheckin(Base):
 
     def agent(self, name='a1', agent_type='orch:implementer', tid=None, t0=BASE + 60, mtime=BASE + 60):
         base = os.path.join(self.sdir, 'agent-%s' % name)
-        with open(base + '.meta.json', 'w') as fh:
+        with open(base + '.meta.json', 'w', encoding="utf-8", newline="\n") as fh:
             json.dump({'agentType': agent_type, 'description': 'd', 'toolUseId': tid or self.TID, 'spawnDepth': 1}, fh)
-        with open(base + '.jsonl', 'w') as fh:
+        with open(base + '.jsonl', 'w', encoding="utf-8", newline="\n") as fh:
             fh.write(json.dumps({'type': 'user', 'isSidechain': True, 'agentId': name, 'timestamp': self.iso(t0),
                                  'sessionId': SID, 'message': {'role': 'user', 'content': 'go'}}) + '\n')
         os.utime(base + '.jsonl', (mtime, mtime))
@@ -761,7 +761,7 @@ class TestHarnessCheckin(Base):
         self.clock = Clock(BASE + 840)
         code, _ = self.run_wait(lambda: est(), task_dir=self.d, sid=SID, home=self.home, interval=30, max_sec=30)
         self.assertEqual(code, 13)
-        with open(os.path.join(self.state, 'checkin-%s.json' % KEY)) as fh:
+        with open(os.path.join(self.state, 'checkin-%s.json' % KEY), encoding="utf-8") as fh:
             self.assertEqual(json.load(fh)['implementer']['n'], 0)
 
     def test_a_finished_notice_1_minute_old_wakes_nothing(self):
@@ -804,7 +804,7 @@ class TestHarnessCheckin(Base):
         self.clock = Clock(BASE + 1560)
         code, _ = self.run_wait(lambda: est(), task_dir=self.d, sid=SID, home=self.home, interval=30, max_sec=30)
         self.assertEqual(code, 13)
-        with open(os.path.join(self.state, 'checkin-%s.json' % KEY)) as fh:
+        with open(os.path.join(self.state, 'checkin-%s.json' % KEY), encoding="utf-8") as fh:
             st = json.load(fh)['implementer']
         self.assertEqual((st['n'], st['hung']), (1, True))
 
@@ -839,9 +839,9 @@ class TestHarnessCheckin(Base):
         self.agent()
         self.write_driver([self.notice(self.TID, BASE + 600)])
         p = os.path.join(self.d, 'status.md')
-        with open(p) as fh:
+        with open(p, encoding="utf-8") as fh:
             text = fh.read()
-        with open(p, 'w') as fh:
+        with open(p, 'w', encoding="utf-8", newline="\n") as fh:
             fh.write(text.replace('- mode: standard', '- mode: standard\n- driver_session: %s' % SID))
         self.clock = Clock(BASE + 780)
         code, line = self.run_wait(lambda: est(), task_dir=self.d, home=self.home, interval=30, max_sec=30)
@@ -856,7 +856,7 @@ class TestHarnessCheckin(Base):
         self.assertIn('final=done', self.go(BASE + 1000, max_sec=600)[1])
 
     def append_agent(self, path, rec):
-        with open(path, 'a') as fh:
+        with open(path, 'a', encoding="utf-8", newline="\n") as fh:
             fh.write(json.dumps(rec) + '\n')
 
     def test_a_pending_tool_call_with_a_stale_transcript_is_busy_not_hung(self):
@@ -879,7 +879,7 @@ class TestHarnessCheckin(Base):
 
     def test_an_unreadable_last_record_gives_no_signal(self):
         path = self.agent(mtime=BASE)
-        with open(path, 'w') as fh:
+        with open(path, 'w', encoding="utf-8", newline="\n") as fh:
             fh.write('{"type":"api-request"}\n')
         os.utime(path, (BASE, BASE))
         self.assertEqual(self.go(BASE + 1500)[0], 13)
@@ -908,14 +908,14 @@ class TestHarnessCheckin(Base):
         tail.update()
         first = tail.off
         self.assertEqual(tail.latest[self.TID][1], 'waiting')
-        with open(self.driver, 'a') as fh:
+        with open(self.driver, 'a', encoding="utf-8", newline="\n") as fh:
             fh.write(self.notice(self.TID, BASE + 700) + '\n' + '{"half')
         tail.update()
         self.assertEqual((tail.latest[self.TID], tail.off > first), ((BASE + 700, 'finished'), True))
         off = tail.off
         tail.update()
         self.assertEqual(tail.off, off)
-        with open(self.driver, 'w') as fh:    # rewritten shorter: starts over
+        with open(self.driver, 'w', encoding="utf-8", newline="\n") as fh:    # rewritten shorter: starts over
             fh.write('{}\n')
         tail.update()
         self.assertEqual((tail.latest, tail.off), ({}, 3))
@@ -925,7 +925,7 @@ class TestHarnessCheckin(Base):
         cache = {}
         t = BASE + 59
         self.assertEqual(usage.harness_state(self.home, SID, 'implementer', t, cache), ('running', BASE + 100))
-        with open(self.driver, 'a') as fh:
+        with open(self.driver, 'a', encoding="utf-8", newline="\n") as fh:
             fh.write(self.notice(self.TID, BASE + 500) + '\n')
         self.assertEqual(usage.harness_state(self.home, SID, 'implementer', t, cache), ('finished', BASE + 500))
         self.assertEqual(usage.harness_state(self.home, SID, 'planner', t, cache), (None, None))
@@ -939,7 +939,7 @@ class TestRefresh(Base):
         return est('WARN', 88, e=91, line=95, age5=300, ext=3, **kw)
 
     def refresh_log(self):
-        with open(os.path.join(self.state, 'refresh-log.jsonl')) as fh:
+        with open(os.path.join(self.state, 'refresh-log.jsonl'), encoding="utf-8") as fh:
             return [json.loads(l) for l in fh]
 
     def test_off_without_flag_cold_cache_no_refresh(self):
@@ -973,12 +973,12 @@ class TestRefresh(Base):
 
 class TestPidfile(Base):
     def read_pid(self):
-        with open(self.pidfile()) as fh:
+        with open(self.pidfile(), encoding="utf-8") as fh:
             return fh.read()
 
     def write_pid(self, pid, owner='-', sid='-'):
         os.makedirs(self.state, exist_ok=True)
-        with open(self.pidfile(), 'w') as fh:
+        with open(self.pidfile(), 'w', encoding="utf-8", newline="\n") as fh:
             fh.write('%d %s %s %d\n' % (pid, owner, sid, BASE))
 
     def test_same_owner_is_armed_and_file_untouched(self):
@@ -1030,7 +1030,7 @@ class TestScanner(unittest.TestCase):
                                        'usage': {'input_tokens': tok, 'output_tokens': 10}}}) + '\n'
 
     def write(self, lines, mode='w'):
-        with open(self.path, mode) as fh:
+        with open(self.path, mode, encoding="utf-8", newline="\n") as fh:
             fh.write(''.join(lines))
 
     def cost(self, reqs):
@@ -1069,7 +1069,7 @@ class TestCli(unittest.TestCase):
         self.state = os.path.join(self.tmp, 'state')
         os.makedirs(self.home)
         now = int(time.time())
-        with open(os.path.join(self.home, '.statusline-usage-log'), 'w') as fh:
+        with open(os.path.join(self.home, '.statusline-usage-log'), 'w', encoding="utf-8", newline="\n") as fh:
             fh.write('%d 10 %d - - %s\n' % (now - 5, now + 3 * 3600, SID))
         self.env = dict(os.environ, ORCH_USAGE_HOME=self.home, ORCH_USAGE_STATE=self.state,
                         ORCH_DIR=os.path.join(self.tmp, 'orch'))
@@ -1096,7 +1096,7 @@ class TestCli(unittest.TestCase):
         # the 2026-11-12 incident through the real log reader: the last sample is a 4482 s old STOP (95%) whose
         # reset_5h passed a second ago; a wait launched now used to stay silent until --max
         now = int(time.time())
-        with open(os.path.join(self.home, '.statusline-usage-log'), 'w') as fh:
+        with open(os.path.join(self.home, '.statusline-usage-log'), 'w', encoding="utf-8", newline="\n") as fh:
             fh.write('%d 95 %d - - %s\n' % (now - 4482, now - 1, SID))
         t = time.time()
         rc, out, _ = self.main('usage', 'wait', '--interval', '0.05', '--max', '2', '--parent-pid', str(os.getpid()))
@@ -1127,14 +1127,14 @@ class TestCli(unittest.TestCase):
     def test_armed_second_wait_and_sigterm_removes_pidfile(self):
         argv = [sys.executable, ORCH, 'usage', 'wait', '--interval', '0.05', '--max', '20',
                 '--parent-pid', str(os.getpid()), '--session', SID]
-        a = subprocess.Popen(argv, env=self.env, stdout=subprocess.PIPE, universal_newlines=True)
+        a = subprocess.Popen(argv, env=self.env, stdout=subprocess.PIPE, encoding="utf-8", errors="replace")
         try:
             pidfile = usage.pidfile_path(self.state, 'session-' + SID)
             deadline = time.time() + 5
             while not os.path.exists(pidfile) and time.time() < deadline:
                 time.sleep(0.02)
             self.assertTrue(os.path.exists(pidfile))
-            b = subprocess.run(argv, env=self.env, stdout=subprocess.PIPE, universal_newlines=True, timeout=10)
+            b = subprocess.run(argv, env=self.env, stdout=subprocess.PIPE, encoding="utf-8", errors="replace", timeout=10)
             self.assertEqual((b.returncode, b.stdout.strip()), (0, 'ARMED pid=%d' % a.pid))
             a.send_signal(signal.SIGTERM)
             self.assertEqual(a.wait(timeout=5), 143)

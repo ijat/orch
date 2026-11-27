@@ -21,7 +21,7 @@ class TestRender(unittest.TestCase):
         self.orch = os.path.join(self.tmp, "orch")
         os.makedirs(self.orch)
         self.file = os.path.join(self.tmp, "CLAUDE.md")
-        with open(self.file, "w") as fh:
+        with open(self.file, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("# Mine\n")
         with open(instructions.TEMPLATE, encoding="utf-8") as fh:
             self.raw = fh.read().rstrip("\n").split("\n")
@@ -37,7 +37,7 @@ class TestRender(unittest.TestCase):
         return self.run_orch("install-instructions", "--file", self.file, *extra)
 
     def block(self):
-        with open(self.file) as fh:
+        with open(self.file, encoding="utf-8") as fh:
             lines = fh.read().split("\n")
         start = next(i for i, l in enumerate(lines) if l.startswith(instructions.BEGIN))
         end = next(i for i, l in enumerate(lines) if l.startswith("<!-- orch:end -->"))
@@ -58,7 +58,7 @@ class TestRender(unittest.TestCase):
         self.assertEqual(self.install()[0], 0)
         expected = [l for l in self.raw if l not in ("<!-- orch:if agent_docs -->", "<!-- orch:endif -->")]
         self.assertEqual(self.block(), expected)
-        with open(self.file) as fh:
+        with open(self.file, encoding="utf-8") as fh:
             whole = fh.read()
         self.assertNotIn("orch:if", whole)
         self.assertNotIn("orch:endif", whole)
@@ -78,7 +78,7 @@ class TestRender(unittest.TestCase):
         self.run_orch("setting", "set", "agent_docs", "off")
         self.assertEqual(self.install()[0], 0)
         self.assertNotIn("Agent docs stay out of repos", "\n".join(self.block()))
-        with open(self.file) as fh:
+        with open(self.file, encoding="utf-8") as fh:
             self.assertTrue(fh.read().startswith("# Mine\n"))
 
     def test_unbalanced_or_unknown_markers_refuse_and_write_nothing(self):
@@ -90,13 +90,13 @@ class TestRender(unittest.TestCase):
                 instructions.render_block(bad)
             self.assertEqual(cm.exception.code, 2, bad)
         broken = os.path.join(self.tmp, "broken.md")
-        with open(broken, "w") as fh:
+        with open(broken, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("<!-- orch:begin x -->\n<!-- orch:if agent_docs -->\nline\n<!-- orch:end -->\n")
         with mock.patch.object(instructions, "TEMPLATE", broken):
             rc, out, err = self.install()
         self.assertEqual(rc, 2)
         self.assertIn("without orch:endif", err)
-        with open(self.file) as fh:
+        with open(self.file, encoding="utf-8") as fh:
             self.assertEqual(fh.read(), "# Mine\n")
         self.assertEqual([n for n in os.listdir(self.tmp) if ".orch-backup-" in n], [])
 

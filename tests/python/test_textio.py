@@ -129,8 +129,16 @@ class NoImplicitEncoding(unittest.TestCase):
         return "r"
 
     def test_scan(self):
+        self.assertEqual(self.scan(self.sources()), [])
+
+    def test_scan_tests(self):
+        """The tests open files the same way (the fixtures they write are read back by orch)."""
+        paths = [os.path.join(HERE, n) for n in sorted(os.listdir(HERE)) if n.endswith(".py") and n != "test_textio.py"]
+        self.assertEqual(self.scan(paths), [])
+
+    def scan(self, paths):
         bad = []
-        for path in self.sources():
+        for path in paths:
             with open(path, encoding="utf-8") as fh:
                 tree = ast.parse(fh.read(), path)
             for node in ast.walk(tree):
@@ -138,6 +146,8 @@ class NoImplicitEncoding(unittest.TestCase):
                     continue
                 f = node.func
                 kws = {k.arg for k in node.keywords}
+                if None in kws:                                     # open(..., **opts): a binary/text switch, read by eye
+                    kws |= {"encoding", "newline"}
                 name = f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else ""
                 owner = f.value.id if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) else ""
                 where = "%s:%d" % (os.path.relpath(path, BIN), node.lineno)
@@ -158,7 +168,7 @@ class NoImplicitEncoding(unittest.TestCase):
                     for k in node.keywords:
                         if k.arg in ("text", "universal_newlines") and getattr(k.value, "value", None) is True:
                             bad.append("%s: subprocess text=True without encoding" % where)
-        self.assertEqual(bad, [])
+        return bad
 
 
 if __name__ == "__main__":

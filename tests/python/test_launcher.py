@@ -21,7 +21,7 @@ STUB_MESSAGE = "Python was not found; run without arguments to install from the 
 
 
 def script(path, body):
-    with open(path, "w", newline="\n") as fh:
+    with open(path, "w", newline="\n", encoding="utf-8") as fh:
         fh.write("#!/bin/sh\n" + body)
     os.chmod(path, 0o755)
 
@@ -54,12 +54,12 @@ class Launcher(unittest.TestCase):
         extra = [os.path.dirname(shutil.which("cygpath"))] if os.name == "nt" and shutil.which("cygpath") else []
         env["PATH"] = os.pathsep.join([self.fakebin] + extra) if path is None else path
         return subprocess.run(shexec.argv([os.path.join(BIN, entry)] + list(args)), env=env, capture_output=True,
-                              text=True, timeout=60)
+                              encoding="utf-8", errors="replace", timeout=60)
 
     def calls(self):
         if not os.path.exists(self.log):
             return []
-        with open(self.log) as fh:
+        with open(self.log, encoding="utf-8") as fh:
             return fh.read().split()
 
     def test_posix_runs_python3_with_no_probe(self):
@@ -123,8 +123,8 @@ class Launcher(unittest.TestCase):
 
     def test_the_python_body_is_unchanged_for_direct_use(self):
         # `python3 bin/orch ...` and `bin/orch ...` agree (the sh block is just a string to Python)
-        a = subprocess.run([sys.executable, os.path.join(BIN, "orch"), "--version"], capture_output=True, text=True)
-        b = subprocess.run(shexec.argv([os.path.join(BIN, "orch"), "--version"]), capture_output=True, text=True)
+        a = subprocess.run([sys.executable, os.path.join(BIN, "orch"), "--version"], capture_output=True, encoding="utf-8", errors="replace")
+        b = subprocess.run(shexec.argv([os.path.join(BIN, "orch"), "--version"]), capture_output=True, encoding="utf-8", errors="replace")
         self.assertEqual((a.returncode, a.stdout), (b.returncode, b.stdout))
         self.assertEqual(a.stdout.strip(), "orch 0.1.0")
 
@@ -141,12 +141,12 @@ class Launcher(unittest.TestCase):
     def test_gitattributes_keeps_the_scripts_lf(self):
         paths = ["plugin/bin/orch", "plugin/bin/role-cost.py", "plugin/bin/orch-program-check.py",
                  "plugin/bin/usage-check.sh", "plugin/bin/orchlib/cli.py", "scripts/anything.sh", "tests/x.sh"]
-        r = subprocess.run(["git", "-C", ROOT, "check-attr", "eol", "--"] + paths, capture_output=True, text=True)
+        r = subprocess.run(["git", "-C", ROOT, "check-attr", "eol", "--"] + paths, capture_output=True, encoding="utf-8", errors="replace")
         if r.returncode != 0:
             self.skipTest("not a git tree: %s" % r.stderr.strip())
         self.assertEqual(sorted(l.rsplit(": ", 1)[1] for l in r.stdout.splitlines()), ["lf"] * len(paths), r.stdout)
         v = subprocess.run(["git", "-C", ROOT, "check-attr", "text", "--", "plugin/bin/vendor/orch-index-x86_64-apple-darwin"],
-                           capture_output=True, text=True)
+                           capture_output=True, encoding="utf-8", errors="replace")
         self.assertTrue(v.stdout.strip().endswith("unset"), v.stdout)    # the bundled binaries are never converted
 
     def test_checked_out_with_autocrlf_the_scripts_stay_lf(self):
@@ -156,14 +156,14 @@ class Launcher(unittest.TestCase):
         env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
         # .gitattributes must be committed for a clone to honour it; a tree where it is not yet committed skips
         tracked = subprocess.run(["git", "-C", ROOT, "ls-files", "--error-unmatch", ".gitattributes"],
-                                 capture_output=True, text=True)
+                                 capture_output=True, encoding="utf-8", errors="replace")
         if tracked.returncode:
             self.skipTest(".gitattributes is not committed yet")
         c = subprocess.run(["git", "-c", "core.autocrlf=true", "clone", "-q", "--no-hardlinks", "--no-local", "file://" + ROOT.replace("\\", "/"),
-                            dest], capture_output=True, text=True, env=env)
+                            dest], capture_output=True, encoding="utf-8", errors="replace", env=env)
         self.assertEqual(c.returncode, 0, c.stderr)
         r = subprocess.run(["git", "-C", dest, "ls-files", "--eol", "plugin/bin/orch", "plugin/bin/usage-check.sh",
-                            "plugin/bin/role-cost.py"], capture_output=True, text=True, env=env)
+                            "plugin/bin/role-cost.py"], capture_output=True, encoding="utf-8", errors="replace", env=env)
         for line in r.stdout.splitlines():
             self.assertTrue(line.split()[0] == "i/lf" and line.split()[1] == "w/lf", line)
         self.assertEqual(len(r.stdout.splitlines()), 3)

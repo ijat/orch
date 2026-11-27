@@ -22,7 +22,7 @@ def git(repo, *args, **env):
     e.update(GIT_ENV)
     e.update(env)
     out = subprocess.run(["git", "-C", repo] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=e,
-                         check=True, universal_newlines=True)
+                         check=True, encoding="utf-8", errors="replace")
     return out.stdout.strip()
 
 
@@ -45,7 +45,7 @@ class Fixture(unittest.TestCase):
         git(path, "commit", "-q", "--allow-empty", "-m", message, **env)
 
     def recorded(self, name):
-        with open(os.path.join(self.tasks, name, "repo.json")) as fh:
+        with open(os.path.join(self.tasks, name, "repo.json"), encoding="utf-8") as fh:
             return json.load(fh)["root_commit"]
 
 
@@ -217,7 +217,7 @@ class RepoIdentity(Fixture):
         root = paths.root_commit(repo)
         other = "proj-" + ("0000" if not root.startswith("0000") else "1111")
         os.makedirs(os.path.join(self.tasks, other))
-        with open(os.path.join(self.tasks, other, "repo.json"), "w") as fh:
+        with open(os.path.join(self.tasks, other, "repo.json"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("{not json")
         self.assertEqual(paths.repo_folder(repo, self.tasks), "proj")  # no raise, new folder created
         self.assertEqual(self.recorded("proj"), root)
@@ -232,7 +232,7 @@ class RepoIdentity(Fixture):
     def test_repo_json_bad_raises(self):
         repo = self.make_repo("a", "proj")
         os.makedirs(os.path.join(self.tasks, "proj"))
-        with open(os.path.join(self.tasks, "proj", "repo.json"), "w") as fh:
+        with open(os.path.join(self.tasks, "proj", "repo.json"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("{not json")
         with self.assertRaises(paths.OrchError):
             paths.repo_folder(repo, self.tasks)
@@ -253,7 +253,7 @@ class RepoIdentity(Fixture):
     def write_status(self, folder, slug, repo_line):
         d = os.path.join(self.tasks, folder, slug)
         os.makedirs(d)
-        with open(os.path.join(d, "status.md"), "w") as fh:
+        with open(os.path.join(d, "status.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("# Status\n\n- repo: %s\n- base_branch: main\n" % repo_line)
 
     def test_backfill_writes_found_skips_rest_and_dot_entries(self):
@@ -266,9 +266,9 @@ class RepoIdentity(Fixture):
         paths.write_repo_json(os.path.join(self.tasks, "already"), "f" * 40)
         # dot entries and files: never repo folders, even when they look like one
         self.write_status(".migrate-backup-1", "t1", repo)
-        with open(os.path.join(self.tasks, ".DS_Store"), "w") as fh:
+        with open(os.path.join(self.tasks, ".DS_Store"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("x")
-        with open(os.path.join(self.tasks, "ACTIVE.md"), "w") as fh:
+        with open(os.path.join(self.tasks, "ACTIVE.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("x")
         os.makedirs(os.path.join(self.tasks, "norepo", ".hidden"))
         root = git(repo, "rev-list", "--max-parents=0", "HEAD")
@@ -289,7 +289,7 @@ class InitUsesIdentity(Fixture):
         env = dict(os.environ, ORCH_DIR=self.tasks, ORCH_NO_INDEX="1")
         return subprocess.run([sys.executable, os.path.join(BIN, "orch"), "init", name, slug, "--repo-path", repo,
                                "--base", "main", "--request", "x"], env=env, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, universal_newlines=True)
+                              stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
 
     def test_fresh_name_keeps_name_and_records_root(self):
         repo = self.make_repo("a", "proj")

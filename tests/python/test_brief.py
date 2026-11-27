@@ -32,7 +32,7 @@ def rd(path):
 
 def wr(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(text)
 
 
@@ -291,7 +291,7 @@ class TestImplementBrief(BriefBase):
         self.assertIn("- guide for step 1 (the planner's map of the pattern to copy; read it first, work its Checklist): %s (missing)"
                       % os.path.join(self.d, "guides", "step-1.md"), w)
         os.makedirs(os.path.join(self.d, "guides"), exist_ok=True)
-        open(os.path.join(self.d, "guides", "step-1.md"), "w").close()
+        open(os.path.join(self.d, "guides", "step-1.md"), "w", encoding="utf-8", newline="\n").close()
         _, text = self.brief("implement", "1")
         self.assertNotIn("(missing)", sec(text, "Where you work"))
         _, text = self.brief("implement", "2")
@@ -1381,7 +1381,7 @@ class TestNarrowReviewAndCheck(BriefBase):
         self.cmd_ok("ask", "F1 is still open after three cycles: how to proceed?", "--options", "A :: first|B :: second")
         self.assertIn("never raised", self.refused(2, "review"))                # asked, not answered
         qpath = os.path.join(self.d, "questions.md")
-        with open(qpath) as fh:
+        with open(qpath, encoding="utf-8") as fh:
             text = fh.read()
         # an answered question from before the check line does not count either
         old = text.replace("at 2026-", "at 2025-").replace("- status: open", "- status: answered")
@@ -1569,14 +1569,14 @@ class TestNarrowReviewAndCheck(BriefBase):
 
     def test_a_dirty_worktree_refuses_the_brief(self):
         self.round_one()
-        with open(os.path.join(self.wt, "feature.txt"), "a") as fh:
+        with open(os.path.join(self.wt, "feature.txt"), "a", encoding="utf-8", newline="\n") as fh:
             fh.write("uncommitted fix\n")
         err = self.refused(2, "review", "--round", "2")
         self.assertIn("uncommitted", err)
         self.assertIn("Commit the fixes first", err)
         self.assertIn("uncommitted", self.refused(2, "review", "--check"))
         self.git(self.wt, "restore", "feature.txt")
-        with open(os.path.join(self.wt, "new.txt"), "w") as fh:
+        with open(os.path.join(self.wt, "new.txt"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("untracked\n")
         self.assertIn("uncommitted", self.refused(2, "review", "--round", "2"))
         os.remove(os.path.join(self.wt, "new.txt"))

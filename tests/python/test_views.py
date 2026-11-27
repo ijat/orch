@@ -55,7 +55,7 @@ def fixture(name):
 class PlanBase(core.Base):
     def task_with_plan(self, text, **kw):
         d = self.init(**kw)
-        with open(os.path.join(d, "plan.md"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(d, "plan.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
         return d
 
@@ -191,7 +191,7 @@ class TestDiff(GitBase):
             "### Step 3 — Hosts\n\n- size: S\n- files: /etc/hosts\n- do: h.\n- contract: h.\n- done when: h.\n\n"
             "### Step 4 — Untouched\n\n- size: S\n- files: {r}/c.py\n- do: c.\n- contract: c.\n- done when: c.\n"
         ).replace("{r}", self.repo)
-        with open(os.path.join(self.d, "plan.md"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(self.d, "plan.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
         self.range = "main...orch/add-login"
 

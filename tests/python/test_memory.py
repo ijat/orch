@@ -103,7 +103,7 @@ class MemoryBase(unittest.TestCase):
 
     def write(self, path, text):
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as fh:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
 
     def transcript(self, sid, ts, memory_loaded, folder=None, cwd=None):
@@ -277,7 +277,7 @@ class TestClearRestore(MemoryBase):
         self.refuse(1, "memory", "restore", "nope")
         self.ok("memory", "clear", "--project", self.proj, "--reason", "x")
         name = os.listdir(self.backups())[0]
-        with open(os.path.join(self.backups(), name, "complete.md"), "a") as fh:
+        with open(os.path.join(self.backups(), name, "complete.md"), "a", encoding="utf-8", newline="\n") as fh:
             fh.write("tampered")
         self.refuse(2, "memory", "restore", name)
         self.assertEqual(os.listdir(self.mem), [])

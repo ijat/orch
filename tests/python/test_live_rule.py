@@ -70,7 +70,7 @@ class LiveRule(unittest.TestCase):
 
     def run_bin(self, plugin_root, script, *argv, **env):
         return subprocess.run(shexec.argv([os.path.join(plugin_root, "bin", script)] + list(argv)), env=self.env(**env),
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace", timeout=60)
 
     def role(self, plugin_root, **env):
         return self.run_bin(plugin_root, "orch", "-t", "t/x", "role", "planner", "in_progress", "--note", "n", **env)
@@ -113,7 +113,7 @@ class LiveRule(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         r = self.role(v1)
         self.assertEqual(r.returncode, 0, r.stderr)
-        with open(os.path.join(self.data, "tasks", "t", "x", "status.md")) as fh:
+        with open(os.path.join(self.data, "tasks", "t", "x", "status.md"), encoding="utf-8") as fh:
             self.assertIn("| planner | in_progress |", fh.read())
         r = self.session_start(v1)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -143,7 +143,7 @@ class LiveRule(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         r = self.role(PLUGIN, ORCH_DIR=scratch2)
         self.assertEqual(r.returncode, 0, r.stderr)
-        with open(os.path.join(scratch2, "t", "x", "status.md")) as fh:
+        with open(os.path.join(scratch2, "t", "x", "status.md"), encoding="utf-8") as fh:
             self.assertIn("| planner | in_progress |", fh.read())
         for env in ({"ORCH_DIR": scratch2}, {"ORCH_DATA": os.path.join(self.tmp, "data2")}):
             r = self.session_start(PLUGIN, **env)
@@ -165,7 +165,7 @@ class LiveRule(unittest.TestCase):
         # control: the installed copy does record it
         r = self.run_bin(v1, "orch", "resume", "t/x", CLAUDE_CODE_SESSION_ID=SID)
         self.assertEqual(r.returncode, 0, r.stderr)
-        with open(status) as fh:
+        with open(status, encoding="utf-8") as fh:
             self.assertIn(SID, fh.read())
 
 

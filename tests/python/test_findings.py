@@ -200,12 +200,12 @@ class ReviewBase(core.Base):
         core.Base.setUp(self)
         self.env["ORCH_TASK"] = ""
         self.d = self.init()
-        with open(os.path.join(self.d, "plan.md"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(self.d, "plan.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write(PLAN)
         self.review = os.path.join(self.d, "review.md")
 
     def put(self, text, name="review.md", d=None):
-        with open(os.path.join(d or self.d, name), "w", encoding="utf-8") as fh:
+        with open(os.path.join(d or self.d, name), "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
 
     def get(self, name="review.md", d=None):

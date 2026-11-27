@@ -83,7 +83,7 @@ class Home(unittest.TestCase):
         self.r5 = int(self.now) + 3 * 3600
 
     def log(self, *lines):
-        with open(os.path.join(self.home, '.statusline-usage-log'), 'a') as fh:
+        with open(os.path.join(self.home, '.statusline-usage-log'), 'a', encoding="utf-8", newline="\n") as fh:
             for l in lines:
                 fh.write(l + '\n')
 
@@ -91,9 +91,9 @@ class Home(unittest.TestCase):
         self.log('%d %s %s %s %s %s' % (t, p5, r5 or self.r5, p7, r7, sid))
 
     def legacy(self, kind, reset, pairs):
-        with open(os.path.join(self.home, '.statusline-reset-' + kind), 'w') as fh:
+        with open(os.path.join(self.home, '.statusline-reset-' + kind), 'w', encoding="utf-8", newline="\n") as fh:
             fh.write('%d\n' % reset)
-        with open(os.path.join(self.home, '.statusline-ratelimit-' + kind), 'w') as fh:
+        with open(os.path.join(self.home, '.statusline-ratelimit-' + kind), 'w', encoding="utf-8", newline="\n") as fh:
             for t, p in pairs:
                 fh.write('%d %s\n' % (t, p))
 
@@ -103,7 +103,7 @@ class Home(unittest.TestCase):
             d = os.path.join(d, sid, 'subagents')
         os.makedirs(d, exist_ok=True)
         path = os.path.join(d, (agent or sid) + '.jsonl')
-        with open(path, 'a') as fh:
+        with open(path, 'a', encoding="utf-8", newline="\n") as fh:
             fh.write(json.dumps({'type': 'user', 'timestamp': iso(self.now - 7200)}) + '\n')
             for r in rows:
                 rid, t, model, i, o = r[:5]
@@ -113,7 +113,7 @@ class Home(unittest.TestCase):
                 fh.write(json.dumps({'type': 'assistant', 'timestamp': iso(t), 'requestId': rid,
                                      'message': {'id': 'msg-' + rid, 'model': model, 'usage': u}}) + '\n')
         if meta is not None:
-            with open(path[:-len('.jsonl')] + '.meta.json', 'w') as fh:
+            with open(path[:-len('.jsonl')] + '.meta.json', 'w', encoding="utf-8", newline="\n") as fh:
                 json.dump(meta, fh)
         return path
 
@@ -123,7 +123,7 @@ class Home(unittest.TestCase):
         rec = {'pid': pid, 'sessionId': sid, 'status': 'busy'}
         if started is not None:
             rec['startedAt'] = int(started * 1000)
-        with open(os.path.join(d, '%d.json' % pid), 'w') as fh:
+        with open(os.path.join(d, '%d.json' % pid), 'w', encoding="utf-8", newline="\n") as fh:
             json.dump(rec, fh)
 
     def est(self, **kw):
@@ -506,7 +506,7 @@ class TestAccount(Home):
         self.assertEqual(int(self.est().p5), 30)
 
     def kjson(self):
-        with open(os.path.join(self.state, 'k.json')) as fh:
+        with open(os.path.join(self.state, 'k.json'), encoding="utf-8") as fh:
             return json.load(fh)
 
     def persisting_samples(self, acct):
@@ -517,7 +517,7 @@ class TestAccount(Home):
     def test_k_is_saved_per_account_and_leaves_others_alone(self):
         os.makedirs(self.state, exist_ok=True)
         seed = {'k': 3.0, 'windows': [[1, 3.0]], 'by_acct': {self.A: {'k': 9.0, 'windows': [[2, 9.0]]}}}
-        with open(os.path.join(self.state, 'k.json'), 'w') as fh:
+        with open(os.path.join(self.state, 'k.json'), 'w', encoding="utf-8", newline="\n") as fh:
             json.dump(seed, fh)
         self.persisting_samples(self.B)
         self.est()
@@ -530,7 +530,7 @@ class TestAccount(Home):
 
     def test_new_account_does_not_inherit_other_k(self):
         os.makedirs(self.state, exist_ok=True)
-        with open(os.path.join(self.state, 'k.json'), 'w') as fh:
+        with open(os.path.join(self.state, 'k.json'), 'w', encoding="utf-8", newline="\n") as fh:
             json.dump({'k': 3.0, 'windows': [[1, 3.0]], 'by_acct': {self.A: {'k': 9.0, 'windows': [[2, 9.0]]}}}, fh)
         self.line(self.now - 30, 20, self.r5, 10, self.r7, self.B)     # no window cost: k would come from history
         e = self.est()
@@ -540,7 +540,7 @@ class TestAccount(Home):
 
     def test_untagged_run_keeps_by_acct_and_old_k_json_loads(self):
         os.makedirs(self.state, exist_ok=True)
-        with open(os.path.join(self.state, 'k.json'), 'w') as fh:       # a k.json from before: no by_acct
+        with open(os.path.join(self.state, 'k.json'), 'w', encoding="utf-8", newline="\n") as fh:       # a k.json from before: no by_acct
             json.dump({'k': 3.0, 'windows': [[1, 3.0]]}, fh)
         self.persisting_samples(None)
         self.est()
@@ -548,19 +548,19 @@ class TestAccount(Home):
         self.assertAlmostEqual(d['k'], 2.5)
         self.assertNotIn('by_acct', d)
         d['by_acct'] = {self.A: {'k': 9.0, 'windows': []}}
-        with open(os.path.join(self.state, 'k.json'), 'w') as fh:
+        with open(os.path.join(self.state, 'k.json'), 'w', encoding="utf-8", newline="\n") as fh:
             json.dump(d, fh)
         self.line(self.now - 5, 40, self.r5, 10, self.r7, None)
         self.transcript([('m2', self.r5 - 18000 + 120, OPUS, 2500000, 0)])
         self.est()
         self.assertEqual(self.kjson()['by_acct'], {self.A: {'k': 9.0, 'windows': []}})
-        with open(os.path.join(self.state, 'k.json'), 'w') as fh:
+        with open(os.path.join(self.state, 'k.json'), 'w', encoding="utf-8", newline="\n") as fh:
             fh.write('[1]')                                              # not a dict: fresh start, no crash
         self.est()
 
     def test_by_acct_garbage_is_ignored(self):
         os.makedirs(self.state, exist_ok=True)
-        with open(os.path.join(self.state, 'k.json'), 'w') as fh:
+        with open(os.path.join(self.state, 'k.json'), 'w', encoding="utf-8", newline="\n") as fh:
             json.dump({'k': 3.0, 'by_acct': [1, 2]}, fh)
         self.persisting_samples(self.B)
         self.est()
@@ -932,7 +932,7 @@ class TestScan(Home):
             self.sample(self.now - 900 + 60 * j, p)
         self.transcript([('m1', self.r5 - 18000 + 60, OPUS, 2500000, 0)])
         self.est()
-        with open(os.path.join(self.state, 'k.json')) as fh:
+        with open(os.path.join(self.state, 'k.json'), encoding="utf-8") as fh:
             d = json.load(fh)
         self.assertAlmostEqual(d['k'], 2.5)
         self.assertEqual(d['windows'], [[self.r5, 2.5]])
@@ -985,7 +985,7 @@ class TestCli(Home):
         os.makedirs(self.state, exist_ok=True)
         child = spawn_child(['sleep', '30'])   # alive, but not a `usage wait` (not our own pid: the runner's argv varies)
         for launch in ('-', '%d' % time.time()):
-            with open(os.path.join(self.state, 'wait-no-such__task.pid'), 'w') as fh:
+            with open(os.path.join(self.state, 'wait-no-such__task.pid'), 'w', encoding="utf-8", newline="\n") as fh:
                 fh.write('%d - - %s\n' % (child.pid, launch))
             self.assertEqual(usage.wait_armed(self.state, 'no-such__task'), None)
 
@@ -1006,7 +1006,7 @@ class TestCli(Home):
         os.makedirs(self.state, exist_ok=True)
         path = usage.pidfile_path(self.state, 'k')
         for launch, want in (('%d' % (start + 1), a.pid), ('%d' % (start - 600), None)):
-            with open(path, 'w') as fh:
+            with open(path, 'w', encoding="utf-8", newline="\n") as fh:
                 fh.write('%d 1 - %s\n' % (a.pid, launch))
             self.assertEqual(usage.wait_armed(self.state, 'k'), want)
 

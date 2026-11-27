@@ -35,7 +35,7 @@ GIT = shutil.which("git")
 
 def make_exec(path, text="#!/bin/sh\nexit 0\n"):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as fh:
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(text)
     os.chmod(path, 0o755)
     return path
@@ -53,7 +53,7 @@ class DoctorBase(core.Base):
         self.plugin = os.path.join(self.tmp, "plugin")
         self.bin = os.path.join(self.plugin, "bin")
         os.makedirs(self.bin)
-        with open(os.path.join(self.bin, "orch-install-code-index.sh"), "w") as fh:
+        with open(os.path.join(self.bin, "orch-install-code-index.sh"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("#!/bin/sh\nreadonly ORCH_INDEX_VERSION=v%s\n" % PIN)
         p = mock.patch.object(doctor, "BIN_DIR", self.bin)
         p.start()
@@ -186,7 +186,7 @@ class TestReport(DoctorBase):
         self.fake_index(fake_status='{"state":"stale","commits_behind":2}')
         self.write_task("myapp", "t1", repo_path=repo)
         os.makedirs(self.claude, exist_ok=True)
-        with open(os.path.join(self.claude, "settings.json"), "w") as fh:
+        with open(os.path.join(self.claude, "settings.json"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("{bad")
 
         def snap():
@@ -346,7 +346,7 @@ class TestIndex(DoctorBase):
         d = os.path.join(repo, ".git", "orch-index")
         os.makedirs(d, exist_ok=True)
         path = os.path.join(d, "indexing")
-        with open(path, "w") as fh:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
         if age:
             t = time.time() - age
@@ -418,7 +418,7 @@ class TestInstall(DoctorBase):
     def listing(self, *paths):
         d = os.path.join(self.home, ".claude", "plugins")
         os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, "installed_plugins.json"), "w") as fh:
+        with open(os.path.join(d, "installed_plugins.json"), "w", encoding="utf-8", newline="\n") as fh:
             json.dump({"version": 2, "plugins": {"orch@orch": [{"scope": "user", "installPath": p} for p in paths]}}, fh)
 
     @unittest.skipUnless(POSIX, "symlinks")
@@ -503,16 +503,16 @@ class TestSettings(DoctorBase):
 
     def test_orch_settings_absent_valid_malformed_and_disallowed(self):
         self.assertEqual(self.check("settings.orch")["status"], "ok")
-        with open(self.orch_file(), "w") as fh:
+        with open(self.orch_file(), "w", encoding="utf-8", newline="\n") as fh:
             json.dump({"mythos_review": "on"}, fh)
         self.assertEqual(self.check("settings.orch")["status"], "ok")
-        with open(self.orch_file(), "w") as fh:
+        with open(self.orch_file(), "w", encoding="utf-8", newline="\n") as fh:
             fh.write('{"mythos_review": "%s",\n bad' % self.SECRET)
         c = self.check("settings.orch")
         self.assertEqual((c["status"], c["fix"]["kind"]), ("warn", "manual"))
         self.assertIn("line 2", c["detail"])
         self.assertNotIn(self.SECRET, json.dumps(c))
-        with open(self.orch_file(), "w") as fh:
+        with open(self.orch_file(), "w", encoding="utf-8", newline="\n") as fh:
             json.dump({"mythos_review": self.SECRET}, fh)
         c = self.check("settings.orch")
         self.assertEqual(c["status"], "warn")
@@ -520,13 +520,13 @@ class TestSettings(DoctorBase):
         self.assertNotIn(self.SECRET, json.dumps(c))
 
     def test_orch_settings_that_is_not_an_object_warns(self):
-        with open(self.orch_file(), "w") as fh:
+        with open(self.orch_file(), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("[1, 2]")
         self.assertEqual(self.check("settings.orch")["status"], "warn")
 
     def write(self, path, text):
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w") as fh:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
 
     def test_claude_settings_ok_when_absent_or_valid(self):
@@ -613,7 +613,7 @@ class TestTasks(DoctorBase):
 
     def test_stale_a_recent_log_keeps_a_task_fresh(self):
         d = self.write_task("myapp", "logged", age_days=20)
-        with open(os.path.join(d, "log.md"), "w") as fh:
+        with open(os.path.join(d, "log.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("- now\n")
         self.assertEqual(self.check("tasks.stale")["status"], "ok")
 
@@ -702,7 +702,7 @@ class TestFix(DoctorBase):
         d = os.path.join(repo, ".git", "orch-index")
         os.makedirs(d, exist_ok=True)
         path = os.path.join(d, "indexing")
-        with open(path, "w") as fh:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
         if age:
             t = time.time() - age
@@ -802,16 +802,16 @@ class TestFix(DoctorBase):
         self.assertEqual(next(c for c in rep["checks"] if c["id"] == "install.data")["status"], "ok")
 
     def test_data_folders_that_cannot_be_created_are_a_failed_fix(self):
-        with open(self.data, "w") as fh:            # a file where the data root should be
+        with open(self.data, "w", encoding="utf-8", newline="\n") as fh:            # a file where the data root should be
             fh.write("x")
         rep, _ = self.fix()
         self.assertEqual(self.results(rep)["install.data"]["result"], "failed")
-        with open(self.data) as fh:
+        with open(self.data, encoding="utf-8") as fh:
             self.assertEqual(fh.read(), "x")
 
     def test_pointer_is_repointed_only_from_the_installed_copy(self):
         os.makedirs(os.path.join(self.home, ".claude", "plugins"))
-        with open(os.path.join(self.home, ".claude", "plugins", "installed_plugins.json"), "w") as fh:
+        with open(os.path.join(self.home, ".claude", "plugins", "installed_plugins.json"), "w", encoding="utf-8", newline="\n") as fh:
             json.dump({"plugins": {"orch@orch": [{"installPath": os.path.realpath(self.plugin)}]}}, fh)
         rep, _ = self.fix()                                    # development copy: the fix is manual, never applied
         self.assertNotIn("install.pointer", self.results(rep))
@@ -918,7 +918,7 @@ class TestFix(DoctorBase):
         ctx = doctor.Ctx(repo)
 
         def judged_dead_then_rewritten(pid, age):
-            with open(path, "w") as fh:                 # another rebuild starts between the read and the unlink
+            with open(path, "w", encoding="utf-8", newline="\n") as fh:                 # another rebuild starts between the read and the unlink
                 fh.write("pid=%d started=new\n" % os.getpid())
             return False
         with mock.patch.object(doctor, "marker_is_live", judged_dead_then_rewritten):
@@ -935,7 +935,7 @@ class TestFix(DoctorBase):
         self.installer(INSTALLER_OK)
         self.marker(repo, "pid=%d\n" % self.dead_pid())
         os.makedirs(os.path.join(self.home, ".claude", "plugins"))
-        with open(os.path.join(self.home, ".claude", "plugins", "installed_plugins.json"), "w") as fh:
+        with open(os.path.join(self.home, ".claude", "plugins", "installed_plugins.json"), "w", encoding="utf-8", newline="\n") as fh:
             json.dump({"plugins": {"orch@orch": [{"installPath": os.path.realpath(self.plugin)}]}}, fh)
         a, b, c = self.live()
         with a, b, c:

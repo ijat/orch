@@ -265,7 +265,7 @@ class Base(unittest.TestCase):
         os.makedirs(self.orch)
 
     def switch(self, value):
-        with open(os.path.join(self.orch, ".orch-settings.json"), "w") as fh:
+        with open(os.path.join(self.orch, ".orch-settings.json"), "w", encoding="utf-8", newline="\n") as fh:
             json.dump({"agent_docs": value}, fh)
 
     def hook(self, payload, raw=False):
@@ -273,7 +273,7 @@ class Base(unittest.TestCase):
         env.pop("ORCH_DATA", None)
         data = payload if raw else json.dumps({"tool_name": "Bash", "tool_input": {"command": payload}})
         return subprocess.run([sys.executable, LAUNCHER, "hook", "git-guard"], input=data, capture_output=True,
-                              text=True, env=env)
+                              encoding="utf-8", errors="replace", env=env)
 
 
 class TestRules(unittest.TestCase):
@@ -356,7 +356,7 @@ class TestHook(Base):
             self.assertEqual((res.returncode, res.stderr), (0, ""), raw)
 
     def test_a_malformed_settings_file_means_off(self):
-        with open(os.path.join(self.orch, ".orch-settings.json"), "w") as fh:
+        with open(os.path.join(self.orch, ".orch-settings.json"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("{ nope")
         res = self.hook("git commit --no-verify")
         self.assertEqual((res.returncode, res.stderr), (0, ""))
@@ -366,11 +366,11 @@ class TestHook(Base):
         env = dict(os.environ, ORCH_DIR=self.orch)
         res = subprocess.run([sys.executable, LAUNCHER, "-t", "x", "hook", "git-guard"],
                              input=json.dumps({"tool_input": {"command": "git push --no-verify"}}),
-                             capture_output=True, text=True, env=env)
+                             capture_output=True, encoding="utf-8", errors="replace", env=env)
         self.assertEqual(res.returncode, 2, res.stderr)
 
     def test_hooks_json_runs_it_on_bash(self):
-        with open(os.path.join(ROOT, "plugin", "hooks", "hooks.json")) as fh:
+        with open(os.path.join(ROOT, "plugin", "hooks", "hooks.json"), encoding="utf-8") as fh:
             entries = json.load(fh)["hooks"]["PreToolUse"]
         mine = [e for e in entries if e["matcher"] == "Bash"]
         self.assertEqual(len(mine), 1)

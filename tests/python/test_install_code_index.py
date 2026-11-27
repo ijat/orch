@@ -134,7 +134,7 @@ class InstallerTest(unittest.TestCase):
         p = os.path.join(self.fakebin, as_name or name)
         if os.path.lexists(p):
             os.remove(p)
-        with open(p, 'w') as f:
+        with open(p, 'w', encoding="utf-8", newline="\n") as f:
             f.write(STUBS[name])
         os.chmod(p, 0o755)
 
@@ -142,7 +142,7 @@ class InstallerTest(unittest.TestCase):
         """A copy of the installer with every pin set to `pin` (or per target from `pins`, keyed by pin
         variable suffix), each BUNDLED pin set per target from `bundled` (when given), and each (old, new) in
         `mutate` applied once."""
-        with open(SCRIPT) as f:
+        with open(SCRIPT, encoding="utf-8") as f:
             text = f.read()
         text = re.sub(r'^(readonly SHA256_([A-Z0-9_]+)=)\S+$',
                       lambda m: m.group(1) + (pins[m.group(2)] if pins else pin), text, flags=re.M)
@@ -153,7 +153,7 @@ class InstallerTest(unittest.TestCase):
             self.assertEqual(text.count(old), 1, 'mutation target not found once: %r' % old)
             text = text.replace(old, new)
         p = os.path.join(self.tmp, 'bin', 'orch-install-code-index.sh')
-        with open(p, 'w') as f:
+        with open(p, 'w', encoding="utf-8", newline="\n") as f:
             f.write(text)
         os.chmod(p, 0o755)
         return p
@@ -170,14 +170,14 @@ class InstallerTest(unittest.TestCase):
             env.update(ORCH_INSTALL_TEST='1', ORCH_INSTALL_TEST_BASE='file://' + os.path.join(self.tmp, 'release'))
         env.update(env_extra)
         argv = list(args) if args else ['--dest', self.dest]
-        r = subprocess.run(shexec.argv([script] + argv), env=env, capture_output=True, text=True, timeout=60)
+        r = subprocess.run(shexec.argv([script] + argv), env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=60)
         r.last = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ''
         return r
 
     def curl_calls(self):
         if not os.path.exists(self.curl_log):
             return ''
-        with open(self.curl_log) as f:
+        with open(self.curl_log, encoding="utf-8") as f:
             return f.read()
 
     def assert_clean(self, installed=False, name='orch-index'):
@@ -227,7 +227,7 @@ class InstallerTest(unittest.TestCase):
         s = self.serve(self.good_members(binary=binary))
         r = self.run_it(s, RUN_LOG=run_log)
         self.assertEqual(r.returncode, 0, r.stdout)
-        with open(run_log) as f:
+        with open(run_log, encoding="utf-8") as f:
             ran = f.read().split()
         self.assertEqual(len(ran), 1, ran)
         self.assertEqual(os.path.dirname(ran[0]), self.dest)
@@ -298,7 +298,7 @@ class InstallerTest(unittest.TestCase):
         r = self.run_it(s, FAKE_GH_RC='0')
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn('\nattested\n', r.stdout)
-        with open(self.gh_log) as f:
+        with open(self.gh_log, encoding="utf-8") as f:
             self.assertIn('attestation verify', f.read())
 
     def test_gh_missing_reports_not_attested(self):
@@ -423,12 +423,12 @@ class InstallerTest(unittest.TestCase):
     def test_already_installed_untouched_no_network(self):
         os.makedirs(self.dest)
         final = os.path.join(self.dest, 'orch-index')
-        with open(final, 'w') as f:
+        with open(final, 'w', encoding="utf-8", newline="\n") as f:
             f.write('keep')
         s = self.serve(self.good_members())
         r = self.run_it(s, FAKE_CURL_BLOCK='1')
         self.assertEqual((r.returncode, r.last), (0, 'already installed ' + final))
-        with open(final) as f:
+        with open(final, encoding="utf-8") as f:
             self.assertEqual(f.read(), 'keep')
         self.assertEqual(self.curl_calls(), '')
         self.assertFalse(os.path.exists(self.gh_log))
@@ -591,7 +591,7 @@ class InstallerTest(unittest.TestCase):
     def test_windows_already_installed_exe_untouched(self):
         os.makedirs(self.dest)
         final = os.path.join(self.dest, 'orch-index.exe')
-        with open(final, 'w') as f:
+        with open(final, 'w', encoding="utf-8", newline="\n") as f:
             f.write('mine')
         r = self.run_win(self.script('0' * 64), FAKE_CURL_BLOCK='1')
         self.assertEqual((r.returncode, r.last), (0, 'already installed ' + final))
@@ -643,11 +643,11 @@ class InstallerTest(unittest.TestCase):
 
     def test_mutant_wrong_bundled_pin_variable_is_caught(self):
         s = self.bundled_script()
-        with open(s) as f:
+        with open(s, encoding="utf-8") as f:
             text = f.read()
         old = 'bundled_pin=$BUNDLED_SHA256_X86_64_PC_WINDOWS_MSVC'
         self.assertEqual(text.count(old), 1)
-        with open(s, 'w') as f:
+        with open(s, 'w', encoding="utf-8", newline="\n") as f:
             f.write(text.replace(old, 'bundled_pin=$BUNDLED_SHA256_X86_64_APPLE_DARWIN'))
         r = self.run_it(s, '--dest', self.dest, FAKE_OS='MINGW64_NT-10.0', FAKE_ARCH='x86_64', FAKE_CURL_BLOCK='1')
         self.assertEqual((r.returncode, r.last), (1, 'failed: bundled binary checksum mismatch'))
@@ -664,7 +664,7 @@ class InstallerTest(unittest.TestCase):
     # -- the shipped bundle -------------------------------------------------------------------------
 
     def test_shipped_vendor_binaries_match_their_bundled_pins(self):
-        with open(SCRIPT) as f:
+        with open(SCRIPT, encoding="utf-8") as f:
             text = f.read()
         pins = dict(re.findall(r'(?m)^readonly BUNDLED_SHA256_([A-Z0-9_]+)=([0-9a-f]{64})$', text))
         self.assertEqual(sorted(pins), sorted(TARGETS))
@@ -748,13 +748,13 @@ class LauncherTest(unittest.TestCase):
             os.makedirs(os.path.join(self.tmp, d))
         shutil.copyfile(self.LAUNCHER, os.path.join(self.tmp, 'bin', 'orch-index'))
         os.chmod(os.path.join(self.tmp, 'bin', 'orch-index'), 0o755)
-        with open(os.path.join(self.tmp, 'fakebin', 'uname'), 'w') as f:
+        with open(os.path.join(self.tmp, 'fakebin', 'uname'), 'w', encoding="utf-8", newline="\n") as f:
             f.write(STUBS['uname'])
         os.chmod(os.path.join(self.tmp, 'fakebin', 'uname'), 0o755)
 
     def fake(self, *parts):
         path = os.path.join(self.tmp, *parts)
-        with open(path, 'w') as f:
+        with open(path, 'w', encoding="utf-8", newline="\n") as f:
             f.write('#!/bin/sh\necho "%s $*"\n' % '/'.join(parts))
         os.chmod(path, 0o755)
 
@@ -764,7 +764,7 @@ class LauncherTest(unittest.TestCase):
              'FAKE_OS': os_, 'FAKE_ARCH': arch}
         e.update(env)
         return subprocess.run(shexec.argv([os.path.join(self.tmp, 'bin', 'orch-index')] + list(args)), env=e,
-                              capture_output=True, text=True, timeout=30)
+                              capture_output=True, encoding="utf-8", errors="replace", timeout=30)
 
     def test_each_platform_runs_its_own_bundled_binary(self):
         for target, (os_, arch) in PLATFORMS.items():
@@ -810,7 +810,7 @@ class LauncherTest(unittest.TestCase):
     def test_the_shipped_launcher_runs_the_bundled_binary_here(self):
         if (os.uname().sysname, os.uname().machine) != ('Darwin', 'arm64'):
             self.skipTest('this host cannot run the bundled arm64 binary')
-        r = subprocess.run(shexec.argv([self.LAUNCHER, '--version']), capture_output=True, text=True, timeout=30,
+        r = subprocess.run(shexec.argv([self.LAUNCHER, '--version']), capture_output=True, encoding="utf-8", errors="replace", timeout=30,
                            env={'PATH': SYS_PATH, 'HOME': os.path.join(self.tmp, 'home')})
         self.assertEqual((r.returncode, r.stdout.strip()), (0, 'orch-index 0.2.0'))
 
@@ -818,7 +818,7 @@ class LauncherTest(unittest.TestCase):
 class PinsTest(unittest.TestCase):
     def test_pins_are_real(self):
         """The shipped pin block has a version and one 64-hex hash per target, no placeholder."""
-        with open(SCRIPT) as f:
+        with open(SCRIPT, encoding="utf-8") as f:
             text = f.read()
         m = re.search(r'^# --- pins \(begin\) ---\n(.*?)^# --- pins \(end\) ---$', text, re.M | re.S)
         self.assertIsNotNone(m, 'pin block not found')
@@ -832,7 +832,7 @@ class PinsTest(unittest.TestCase):
 
     def test_pin_block_shape(self):
         """The pin block has the version line and one line per unix target (placeholders allowed)."""
-        with open(SCRIPT) as f:
+        with open(SCRIPT, encoding="utf-8") as f:
             text = f.read()
         self.assertIn('readonly ORCH_INDEX_VERSION=%s\n' % VERSION, text)
         for t in TARGETS:

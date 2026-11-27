@@ -44,14 +44,14 @@ class Fixture(unittest.TestCase):
 
     def git(self, *args, cwd=None, check=True):
         res = subprocess.run(["git"] + list(args), cwd=cwd or self.repo, env=self.env(), stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, universal_newlines=True)
+                             stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
         if check and res.returncode != 0:
             self.fail("git %s: %s" % (args[0], res.stderr.strip()[:200]))
         return res
 
     def write(self, path, text, binary=False):
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "wb" if binary else "w") as fh:
+        with open(path, "wb" if binary else "w", **({} if binary else {"encoding": "utf-8", "newline": "\n"})) as fh:
             fh.write(text)
 
     def commit(self, files=None, message="update", remove=()):
@@ -68,7 +68,7 @@ class Fixture(unittest.TestCase):
         if deny:
             argv += ["--denylist", self.deny]
         return subprocess.run(argv, cwd=self.repo, env=env or self.env(), stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, universal_newlines=True)
+                              stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
 
 
 class Scanner(Fixture):
@@ -245,7 +245,7 @@ class Scanner(Fixture):
     def test_real_denylist_over_head(self):
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         res = subprocess.run([sys.executable, CHECK, "--rev", "HEAD"], cwd=REPO, env=env, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, universal_newlines=True)
+                             stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
         self.assertEqual(res.returncode, 0, "check-public --rev HEAD exit %d (counts only: %s)" % (
             res.returncode, res.stdout.strip().splitlines()[-1] if res.stdout.strip() else "no output"))
 
@@ -265,7 +265,7 @@ class PrePushHook(Fixture):
 
     def remote_head(self):
         res = subprocess.run(["git", "-C", self.bare, "rev-parse", "--verify", "-q", "refs/heads/main"],
-                             env=self.env(), stdout=subprocess.PIPE, universal_newlines=True)
+                             env=self.env(), stdout=subprocess.PIPE, encoding="utf-8", errors="replace")
         return res.stdout.strip()
 
     def test_clean_push_passes_and_a_planted_hit_is_refused(self):
@@ -315,7 +315,7 @@ class PrePushHook(Fixture):
         self.commit({"a.txt": "fine\n"})
         stdin = "refs/heads/main %s refs/heads/main %s\n" % (self.git("rev-parse", "HEAD").stdout.strip(), "2" * 40)
         res = subprocess.run([HOOK, "origin", self.bare], cwd=self.repo, env=self.env(), input=stdin,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
         self.assertEqual(res.returncode, 2)
         self.assertIn("fetch first", res.stderr)
 

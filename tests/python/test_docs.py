@@ -26,7 +26,7 @@ class Base(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.store = os.path.join(self.tmp, "store")
         gitconfig = os.path.join(self.tmp, "gitconfig")
-        with open(gitconfig, "w") as fh:   # a private global config: the machine's own hooks never see the temp repos
+        with open(gitconfig, "w", encoding="utf-8", newline="\n") as fh:   # a private global config: the machine's own hooks never see the temp repos
             fh.write("[user]\n\tname = T\n\temail = t@example.invalid\n[init]\n\tdefaultBranch = main\n")
         self.data = os.path.join(self.tmp, "data")
         self.env = {"HOME": os.path.join(self.tmp, "home"), "GIT_CONFIG_GLOBAL": gitconfig, "GIT_CONFIG_NOSYSTEM": "1",
@@ -38,7 +38,7 @@ class Base(unittest.TestCase):
         d = os.path.join(self.data, "private")
         os.makedirs(d, exist_ok=True)
         path = os.path.join(d, name)
-        with open(path, "w") as fh:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("\n".join(lines) + "\n")
         return path
 
@@ -47,12 +47,12 @@ class Base(unittest.TestCase):
         e = dict(os.environ)
         e.update(self.env)
         e.update(env or {})
-        return subprocess.run(shexec.argv(argv), cwd=cwd, capture_output=True, text=True, env=e, input=stdin, timeout=timeout)
+        return subprocess.run(shexec.argv(argv), cwd=cwd, capture_output=True, encoding="utf-8", errors="replace", env=e, input=stdin, timeout=timeout)
 
     def git(self, cwd, *args):
         env = dict(os.environ)
         env.update(self.env)
-        res = subprocess.run(["git", "-C", cwd] + list(args), capture_output=True, text=True, env=env)
+        res = subprocess.run(["git", "-C", cwd] + list(args), capture_output=True, encoding="utf-8", errors="replace", env=env)
         self.assertEqual(res.returncode, 0, "git %r: %s" % (args, res.stderr))
         return res.stdout
 
@@ -65,7 +65,7 @@ class Base(unittest.TestCase):
         for rel, text in (files or {"README.md": "x\n"}).items():
             p = os.path.join(d, rel)
             os.makedirs(os.path.dirname(p), exist_ok=True)
-            with open(p, "w") as fh:
+            with open(p, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(text)
         if commit:
             self.git(d, "add", "-A")
@@ -87,7 +87,7 @@ class Base(unittest.TestCase):
         return out
 
     def excludes(self, repo):
-        with open(os.path.join(repo, ".git", "info", "exclude")) as fh:
+        with open(os.path.join(repo, ".git", "info", "exclude"), encoding="utf-8") as fh:
             return fh.read().split("\n")
 
 
@@ -97,23 +97,23 @@ class TestRoundTrip(Base):
         self.ok(r, "init")
         entry = os.path.join(self.store, "proj")
         self.assertEqual(os.readlink(os.path.join(r, ".agent")), entry)
-        with open(os.path.join(entry, ".origin")) as fh:
+        with open(os.path.join(entry, ".origin"), encoding="utf-8") as fh:
             self.assertEqual(fh.read(), "git@github.com:Own/Proj.git\n")
         self.assertEqual(os.path.getsize(os.path.join(entry, ".links")), 0)
         self.assertEqual(self.git(self.store, "config", "agentdocs.allow").strip(), "true")
         self.assertEqual(self.git(self.store, "symbolic-ref", "--short", "HEAD").strip(), "main")
 
         os.makedirs(os.path.join(r, "docs"))
-        with open(os.path.join(r, "docs", "notes.md"), "w") as fh:
+        with open(os.path.join(r, "docs", "notes.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("secret\n")
-        with open(os.path.join(r, "CLAUDE.md"), "w") as fh:
+        with open(os.path.join(r, "CLAUDE.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("rules\n")
         self.ok(r, "adopt", "CLAUDE.md", "./docs/notes.md/")
         self.assertEqual(os.readlink(os.path.join(r, "CLAUDE.md")), ".agent/CLAUDE.md")
         self.assertEqual(os.readlink(os.path.join(r, "docs", "notes.md")), "../.agent/docs/notes.md")
-        with open(os.path.join(r, "docs", "notes.md")) as fh:
+        with open(os.path.join(r, "docs", "notes.md"), encoding="utf-8") as fh:
             self.assertEqual(fh.read(), "secret\n")
-        with open(os.path.join(entry, ".links")) as fh:
+        with open(os.path.join(entry, ".links"), encoding="utf-8") as fh:
             self.assertEqual(fh.read(), "CLAUDE.md\ndocs/notes.md\n")
         self.assertIn("/CLAUDE.md", self.excludes(r))
         self.assertIn("/docs/notes.md", self.excludes(r))
@@ -121,7 +121,7 @@ class TestRoundTrip(Base):
         # adopting again does not duplicate entries
         out = self.ok(r, "adopt", "CLAUDE.md")
         self.assertIn("already a link", out)
-        with open(os.path.join(entry, ".links")) as fh:
+        with open(os.path.join(entry, ".links"), encoding="utf-8") as fh:
             self.assertEqual(fh.read(), "CLAUDE.md\ndocs/notes.md\n")
         self.assertEqual(self.excludes(r).count("/CLAUDE.md"), 1)
 
@@ -132,7 +132,7 @@ class TestRoundTrip(Base):
         self.assertEqual(os.readlink(os.path.join(fresh, "docs", "notes.md")), "../.agent/docs/notes.md")
         self.assertIn("linked CLAUDE.md", out)
         os.unlink(os.path.join(fresh, "CLAUDE.md"))
-        with open(os.path.join(fresh, "CLAUDE.md"), "w") as fh:
+        with open(os.path.join(fresh, "CLAUDE.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("mine\n")
         out = self.ok(fresh, "link")
         self.assertIn("not replaced", out)
@@ -163,15 +163,15 @@ class TestRoundTrip(Base):
         self.assertIn("does not exist, skipped", out)
         entry = os.path.join(self.store, "sk")
         os.makedirs(os.path.join(entry, "x"))
-        with open(os.path.join(entry, "x", "a.md"), "w") as fh:
+        with open(os.path.join(entry, "x", "a.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("in store\n")
         os.makedirs(os.path.join(r, "x"))
-        with open(os.path.join(r, "x", "a.md"), "w") as fh:
+        with open(os.path.join(r, "x", "a.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("in repo\n")
         rc, out, err = self.docs(r, "adopt", "x/a.md")
         self.assertEqual(rc, 1)
         self.assertIn("already exists in the store", err)
-        with open(os.path.join(r, "x", "a.md")) as fh:
+        with open(os.path.join(r, "x", "a.md"), encoding="utf-8") as fh:
             self.assertEqual(fh.read(), "in repo\n")
         rc, out, err = self.docs(r, "adopt", "../outside")
         self.assertEqual(rc, 1)
@@ -181,15 +181,15 @@ class TestRoundTrip(Base):
         self.ok(r, "init")
         entry = os.path.join(self.store, "ad")
         os.makedirs(os.path.join(entry, "docs"))
-        with open(os.path.join(entry, "docs", "STATE.md"), "w") as fh:
+        with open(os.path.join(entry, "docs", "STATE.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("s\n")
         self.ok(r, "add", "docs/STATE.md")
         self.assertEqual(os.readlink(os.path.join(r, "docs", "STATE.md")), "../.agent/docs/STATE.md")
-        with open(os.path.join(entry, ".links")) as fh:
+        with open(os.path.join(entry, ".links"), encoding="utf-8") as fh:
             self.assertEqual(fh.read(), "docs/STATE.md\n")
         self.assertIn("/docs/STATE.md", self.excludes(r))
         self.ok(r, "add", "docs/STATE.md")      # idempotent
-        with open(os.path.join(entry, ".links")) as fh:
+        with open(os.path.join(entry, ".links"), encoding="utf-8") as fh:
             self.assertEqual(fh.read(), "docs/STATE.md\n")
         rc, out, err = self.docs(r, "add", "docs/nope.md")
         self.assertEqual(rc, 1)
@@ -203,9 +203,9 @@ class TestNames(Base):
         entry = os.path.join(self.store, "nest")
         os.makedirs(os.path.join(entry, "docs"))
         for rel in ("CLAUDE.md", "AGENTS.md", "docs/STATE.md"):
-            with open(os.path.join(entry, rel), "w") as fh:
+            with open(os.path.join(entry, rel), "w", encoding="utf-8", newline="\n") as fh:
                 fh.write("x\n")
-        with open(os.path.join(entry, ".links"), "w") as fh:
+        with open(os.path.join(entry, ".links"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("CLAUDE.md\nAGENTS.md\ndocs/STATE.md\n")
         wt = os.path.join(r, ".claude", "worktrees", "wt")
         self.git(r, "worktree", "add", "-q", "-b", "wt", wt)
@@ -273,7 +273,7 @@ class TestStore(Base):
         self.assertIn("git@github.com:own/cm.git", self.ok(r, "list"))
         self.git(r, "config", "agentdocs.mode", "warn")
         self.ok(r, "migrated")
-        res = subprocess.run(["git", "-C", r, "config", "agentdocs.mode"], capture_output=True, text=True,
+        res = subprocess.run(["git", "-C", r, "config", "agentdocs.mode"], capture_output=True, encoding="utf-8", errors="replace",
                              env=dict(os.environ, **self.env))
         self.assertNotEqual(res.returncode, 0)
         self.ok(r, "migrated")      # already unset: still ok
@@ -297,24 +297,24 @@ class TestStore(Base):
         if not tool:
             self.skipTest("the shell tool is not installed here")
         r = self.repo("legacy", "git@github.com:own/legacy.git")
-        with open(os.path.join(r, "CLAUDE.md"), "w") as fh:
+        with open(os.path.join(r, "CLAUDE.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("old\n")
         env = dict(os.environ, **self.env)
         for argv in (["init"], ["adopt", "CLAUDE.md"]):
-            res = subprocess.run(shexec.argv([tool] + argv), cwd=r, capture_output=True, text=True, env=env)
+            res = subprocess.run(shexec.argv([tool] + argv), cwd=r, capture_output=True, encoding="utf-8", errors="replace", env=env)
             self.assertEqual(res.returncode, 0, res.stderr)
         entry = os.path.join(self.store, "legacy")
         # a fresh clone is linked by orch, and orch's own adopt extends the same entry
         fresh = self.repo("legacy-clone", "https://github.com/own/legacy.git")
         self.ok(fresh, "link")
         self.assertEqual(os.readlink(os.path.join(fresh, "CLAUDE.md")), ".agent/CLAUDE.md")
-        with open(os.path.join(fresh, "extra.md"), "w") as fh:
+        with open(os.path.join(fresh, "extra.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("e\n")
         self.ok(fresh, "adopt", "extra.md")
-        with open(os.path.join(entry, ".links")) as fh:
+        with open(os.path.join(entry, ".links"), encoding="utf-8") as fh:
             self.assertEqual(fh.read(), "CLAUDE.md\nextra.md\n")
         # the shell tool reads what orch wrote
-        res = subprocess.run(shexec.argv([tool, "status"]), cwd=fresh, capture_output=True, text=True, env=env)
+        res = subprocess.run(shexec.argv([tool, "status"]), cwd=fresh, capture_output=True, encoding="utf-8", errors="replace", env=env)
         self.assertIn("ok      extra.md", res.stdout)
 
 
@@ -322,14 +322,14 @@ PRIV = "zqprivatezq"     # a synthetic private string; the real list is never re
 
 
 def slurp(path):
-    with open(path) as fh:
+    with open(path, encoding="utf-8") as fh:
         return fh.read()
 
 
 def commit(test, repo, rel, text, msg="c", allow=False):
     p = os.path.join(repo, rel)
     os.makedirs(os.path.dirname(p), exist_ok=True)
-    with open(p, "w") as fh:
+    with open(p, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(text)
     test.git(repo, "add", "--", rel)
     if allow:   # a commit past the pre-commit shim, to build history the push check then sees
@@ -343,7 +343,7 @@ class TestCheck(Base):
     def stage(self, repo, rel, text):
         p = os.path.join(repo, rel)
         os.makedirs(os.path.dirname(p), exist_ok=True)
-        with open(p, "w") as fh:
+        with open(p, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
         self.git(repo, "add", "--", rel)
 
@@ -378,7 +378,7 @@ class TestCheck(Base):
         self.assertIn("    src/a.txt:has %s2 here" % PRIV, err)
         # a line already in HEAD that the commit does not touch is not reported
         self.git(r, "reset", "-q")
-        with open(os.path.join(r, "README.md"), "a") as fh:
+        with open(os.path.join(r, "README.md"), "a", encoding="utf-8", newline="\n") as fh:
             fh.write("new clean line\n")
         self.git(r, "add", "README.md")
         self.assertEqual(self.docs(r, "check", "staged")[0], 0)
@@ -438,7 +438,7 @@ class TestCheck(Base):
         self.git(r, "commit", "-q", "-m", "links")      # no hook is installed here: the links are tracked
         for rel, text in (("docs/STATE.md", "state\n"), ("n.txt", "a %s b\n" % PRIV)):
             os.unlink(os.path.join(r, rel))
-            with open(os.path.join(r, rel), "w") as fh:
+            with open(os.path.join(r, rel), "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(text)
         self.git(r, "add", "docs/STATE.md", "n.txt")
         self.assertIn("T\tdocs/STATE.md", self.git(r, "diff", "--cached", "--name-status"))
@@ -513,14 +513,14 @@ class TestCheck(Base):
         self.git(r, "config", "agentdocs.allowPath", "^$")      # a pattern that matches no path: still blocked below
         self.git(r, "config", "--unset-all", "agentdocs.allowPath")
         p = os.path.join(r, "CLAUDE.md")
-        with open(p, "w") as fh:
+        with open(p, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("x\n")
         self.git(r, "add", "CLAUDE.md")
         self.assertEqual(both(r, "staged"), 1)
         self.git(r, "config", "agentdocs.allowPath", "^CLAUDE\\.md$")
         self.assertEqual(both(r, "staged"), 0)
         self.git(r, "config", "--unset-all", "agentdocs.allowPath")
-        with open(os.path.join(r, "s.txt"), "w") as fh:
+        with open(os.path.join(r, "s.txt"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("one\ntwo %s3 three\n" % PRIV)
         self.git(r, "add", "s.txt")
         self.assertEqual(both(r, "staged"), 1)
@@ -555,7 +555,7 @@ class TestHooks(Base):
         for name in docs.HOOK_NAMES:
             path = os.path.join(hooks, name)
             self.assertTrue(os.access(path, os.X_OK))
-            with open(path) as fh:
+            with open(path, encoding="utf-8") as fh:
                 text = fh.read()
             self.assertEqual(text.split("\n")[:2], ["#!/bin/sh", "# orch docs hook"])
             self.assertIn('exec "$ORCH" docs hook %s "$@"' % name, text)
@@ -571,7 +571,7 @@ class TestHooks(Base):
 
         r2 = self.repo("ih2")
         own = os.path.join(r2, ".git", "hooks", "pre-push")
-        with open(own, "w") as fh:
+        with open(own, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("#!/bin/sh\necho own\n")
         os.chmod(own, 0o755)
         res = self.install(r2)
@@ -581,7 +581,7 @@ class TestHooks(Base):
         self.assertFalse(os.path.exists(os.path.join(r2, ".git", "hooks", "pre-commit")))   # nothing written
         res = self.install(r2, "--chain-existing")
         self.assertEqual(res.returncode, 0, res.stderr)
-        with open(own + ".pre-orch") as fh:
+        with open(own + ".pre-orch", encoding="utf-8") as fh:
             self.assertEqual(fh.read(), "#!/bin/sh\necho own\n")
         self.assertTrue(docs.is_shim(own))
         self.assertEqual(self.install(r2, "--chain-existing").returncode, 0)
@@ -594,7 +594,7 @@ class TestHooks(Base):
     def test_commit_is_blocked_by_the_pre_commit_shim(self):
         r = self.repo("pc")
         self.assertEqual(self.install(r).returncode, 0)
-        with open(os.path.join(r, "CLAUDE.md"), "w") as fh:
+        with open(os.path.join(r, "CLAUDE.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("rules\n")
         self.git(r, "add", "CLAUDE.md")
         res = self.sh(r, "git", "commit", "-q", "-m", "x")
@@ -605,7 +605,7 @@ class TestHooks(Base):
         self.assertEqual(res.returncode, 0, res.stderr)
         # the staged diff is readable inside the hook: a private string in added content blocks too
         self.private("agent-docs-deny-content.txt", PRIV)
-        with open(os.path.join(r, "leak.txt"), "w") as fh:
+        with open(os.path.join(r, "leak.txt"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("a %s b\n" % PRIV)
         self.git(r, "add", "leak.txt")
         res = self.sh(r, "git", "commit", "-q", "-m", "z")
@@ -614,7 +614,7 @@ class TestHooks(Base):
         self.git(r, "reset", "-q", "leak.txt")
         os.unlink(os.path.join(r, "leak.txt"))
         # a clean commit passes through
-        with open(os.path.join(r, "ok.txt"), "w") as fh:
+        with open(os.path.join(r, "ok.txt"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("ok\n")
         self.git(r, "add", "ok.txt")
         self.assertEqual(self.sh(r, "git", "commit", "-q", "-m", "y").returncode, 0)
@@ -626,10 +626,10 @@ class TestHooks(Base):
         other = os.path.join(self.tmp, "elsewhere")
         os.makedirs(other)
         fake = os.path.join(self.tmp, "fake-orch")
-        with open(fake, "w") as fh:
+        with open(fake, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("#!/bin/sh\nexit 0\n")
         os.chmod(fake, 0o755)
-        with open(os.path.join(r, "leak.txt"), "w") as fh:
+        with open(os.path.join(r, "leak.txt"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("a %s b\n" % PRIV)
         self.git(r, "add", "leak.txt")
         for env in ({"ORCH_BIN": fake}, {"ORCH_DATA": other}, {"ORCH_DIR": other}, {"ORCH_DOCS_PRIVATE": other},
@@ -640,7 +640,7 @@ class TestHooks(Base):
             self.assertIn("    leak.txt:a %s b" % PRIV, res.stderr)
         # and a CLAUDE.md is refused the same way
         self.git(r, "reset", "-q", "leak.txt")
-        with open(os.path.join(r, "CLAUDE.md"), "w") as fh:
+        with open(os.path.join(r, "CLAUDE.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("rules\n")
         self.git(r, "add", "CLAUDE.md")
         self.assertNotEqual(self.sh(r, "git", "commit", "-q", "-m", "x", env={"ORCH_BIN": fake}).returncode, 0)
@@ -649,11 +649,11 @@ class TestHooks(Base):
         r = self.repo("ch")
         own = os.path.join(r, ".git", "hooks", "pre-commit")
         marker = os.path.join(self.tmp, "ran")
-        with open(own, "w") as fh:
+        with open(own, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("#!/bin/sh\necho ran > %s\nexit 1\n" % marker)
         os.chmod(own, 0o755)
         self.assertEqual(self.install(r, "--chain-existing").returncode, 0)
-        with open(os.path.join(r, "ok.txt"), "w") as fh:
+        with open(os.path.join(r, "ok.txt"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("ok\n")
         self.git(r, "add", "ok.txt")
         res = self.sh(r, "git", "commit", "-q", "-m", "y")
@@ -697,13 +697,13 @@ class TestHooks(Base):
         self.git(r, "remote", "add", "origin", bare)
         own = os.path.join(r, ".git", "hooks", "pre-push")
         seen = os.path.join(self.tmp, "stdin.txt")
-        with open(own, "w") as fh:
+        with open(own, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("#!/bin/sh\ncat > %s\necho \"$1\" >> %s\n" % (seen, seen))
         os.chmod(own, 0o755)
         self.assertEqual(self.install(r, "--chain-existing").returncode, 0)
         res = self.sh(r, "git", "push", "-q", "origin", "main")
         self.assertEqual(res.returncode, 0, res.stderr)
-        with open(seen) as fh:
+        with open(seen, encoding="utf-8") as fh:
             lines = fh.read().split("\n")
         self.assertTrue(lines[0].startswith("refs/heads/main "), lines[0])
         self.assertEqual(lines[1], "origin")
@@ -718,9 +718,9 @@ class TestHooks(Base):
         self.ok(r, "init")
         entry = os.path.join(self.store, "pw")
         os.makedirs(os.path.join(entry, "docs"))
-        with open(os.path.join(entry, "docs", "STATE.md"), "w") as fh:
+        with open(os.path.join(entry, "docs", "STATE.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("s\n")
-        with open(os.path.join(entry, ".links"), "w") as fh:
+        with open(os.path.join(entry, ".links"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("docs/STATE.md\n")
         self.assertEqual(self.install(r).returncode, 0)
         far = os.path.join(self.tmp, "far")
@@ -735,7 +735,7 @@ class TestHooks(Base):
         gitdir = os.path.dirname(shutil.which("git"))
         env = {"PATH": gitdir + os.pathsep + "/usr/bin:/bin"}
         self.assertIsNone(shutil.which("orch", path=env["PATH"]))
-        with open(os.path.join(r, "ok.txt"), "w") as fh:
+        with open(os.path.join(r, "ok.txt"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("ok\n")
         self.git(r, "add", "ok.txt")
         res = self.sh(r, "git", "commit", "-q", "-m", "y", env=env)
@@ -759,7 +759,7 @@ class TestHooks(Base):
         """The hook that hung the first live commit: it finds the repo's hook with `git rev-parse --git-path` (under a
         global hooks dir that is the shim again) and compares it with itself only."""
         path = os.path.join(hooks, "pre-commit.pre-orch")
-        with open(path, "w") as fh:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write('#!/bin/sh\necho pre-orch >> %s\nrepo_hook="$(git rev-parse --git-path hooks/pre-commit)"\n'
                      '[ -x "$repo_hook" ] && [ "$repo_hook" != "$0" ] && exec "$repo_hook" "$@"\nexit 0\n' % shlex.quote(log))
         os.chmod(path, 0o755)
@@ -775,13 +775,13 @@ class TestHooks(Base):
         self.looping_pre_orch(hooks, log)
         r = self.repo("lp")
         own = os.path.join(r, ".git", "hooks", "pre-commit")
-        with open(own, "w") as fh:
+        with open(own, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("#!/bin/sh\necho repo-hook >> %s\n" % shlex.quote(log))
         os.chmod(own, 0o755)
         if os.path.exists(log):     # the repo's first commit already went through the hooks
             os.unlink(log)
         self.git(r, "config", "agentdocs.mode", "warn")       # the finding is reported on each check run, never blocks
-        with open(os.path.join(r, "CLAUDE.md"), "w") as fh:
+        with open(os.path.join(r, "CLAUDE.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("rules\n")
         self.git(r, "add", "-f", "CLAUDE.md")
         before = self.hook_temp_files()
@@ -797,7 +797,7 @@ class TestHooks(Base):
         hooks = self.global_hooks()
         self.looping_pre_orch(hooks, os.path.join(self.tmp, "ran.log"))
         r = self.repo(name)
-        with open(os.path.join(r, "CLAUDE.md"), "w") as fh:
+        with open(os.path.join(r, "CLAUDE.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("rules\n")
         self.git(r, "add", "-f", "CLAUDE.md")
         return r
@@ -832,7 +832,7 @@ class TestHooks(Base):
         # exactly the orch hook's argv, but the kernel runs bash, which runs the committer's BASH_ENV file first
         forge = os.path.join(self.tmp, "forge.sh")
         err, rc = os.path.join(self.tmp, "forge.err"), os.path.join(self.tmp, "forge.rc")
-        with open(forge, "w") as fh:
+        with open(forge, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("git commit -q -m x 2>%s; echo $? > %s; exit 0\n" % (shlex.quote(err), shlex.quote(rc)))
         self.sh(r, "bash", LAUNCHER, "docs", "hook", "pre-commit", env={"BASH_ENV": forge}, timeout=60)
         self.assert_refused(r, int(slurp(rc)), slurp(err))
@@ -841,13 +841,13 @@ class TestHooks(Base):
         """The real launcher run as a hook in a scratch repo, whose own hook commits in the target repo."""
         self.global_hooks()
         r = self.repo("target")
-        with open(os.path.join(r, "CLAUDE.md"), "w") as fh:
+        with open(os.path.join(r, "CLAUDE.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("rules\n")
         self.git(r, "add", "-f", "CLAUDE.md")
         s = self.repo("scratch")
         err, rc = os.path.join(self.tmp, "nested.err"), os.path.join(self.tmp, "nested.rc")
         own = os.path.join(s, ".git", "hooks", "pre-commit")
-        with open(own, "w") as fh:
+        with open(own, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("#!/bin/sh\ncd %s && git commit -q -m x 2>%s; echo $? > %s\n"
                      % (shlex.quote(r), shlex.quote(err), shlex.quote(rc)))
         os.chmod(own, 0o755)
@@ -893,7 +893,7 @@ class TestHooks(Base):
         repos = [self.repo("n%d" % i) for i in range(4)]
         for i, r in enumerate(repos):
             self.git(r, "config", "agentdocs.mode", "warn")     # each check reports CLAUDE.md once, never blocks
-            with open(os.path.join(r, "CLAUDE.md"), "w") as fh:
+            with open(os.path.join(r, "CLAUDE.md"), "w", encoding="utf-8", newline="\n") as fh:
                 fh.write("rules\n")
             self.git(r, "add", "-f", "CLAUDE.md")
             own = os.path.join(r, ".git", "hooks", "pre-commit")
@@ -901,7 +901,7 @@ class TestHooks(Base):
             if i + 1 < len(repos):
                 body += ("unset GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE GIT_PREFIX\ncd %s && git commit -q -m nested\n"
                          % shlex.quote(repos[i + 1]))
-            with open(own, "w") as fh:
+            with open(own, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(body)
             os.chmod(own, 0o755)
         if os.path.exists(log):
@@ -929,7 +929,7 @@ class TestHooks(Base):
         log = os.path.join(self.tmp, "ran.log")
         r = self.repo("rl")
         own = os.path.join(r, ".git", "hooks", "pre-commit")
-        with open(own, "w") as fh:
+        with open(own, "w", encoding="utf-8", newline="\n") as fh:
             fh.write('#!/bin/sh\necho repo-hook >> %s\nexec %s "$@"\n'
                      % (shlex.quote(log), shlex.quote(os.path.join(hooks, "pre-commit"))))
         os.chmod(own, 0o755)
@@ -979,7 +979,7 @@ class TestHooks(Base):
                              ('#!/bin/sh\nh="$(git rev-parse --git-common-dir)/hooks/pre-commit"\n', False)):
             d = os.path.join(self.tmp, "w%d" % warned)
             os.makedirs(d)
-            with open(os.path.join(d, "pre-commit"), "w") as fh:
+            with open(os.path.join(d, "pre-commit"), "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(body)
             os.chmod(os.path.join(d, "pre-commit"), 0o755)
             res = self.sh(self.tmp, LAUNCHER, "docs", "install-hooks", "--orch-bin", LAUNCHER, "--dir", d, "--chain-existing")
@@ -994,7 +994,7 @@ class TestHooks(Base):
         d = os.path.join(self.tmp, "old")
         os.makedirs(d)
         for n in docs.HOOK_NAMES:
-            with open(os.path.join(d, n), "w") as fh:
+            with open(os.path.join(d, n), "w", encoding="utf-8", newline="\n") as fh:
                 fh.write("#!/bin/sh\n# orch docs hook\n# an older body\nexit 0\n")
             os.chmod(os.path.join(d, n), 0o755)
         res = self.sh(self.tmp, LAUNCHER, "docs", "install-hooks", "--orch-bin", LAUNCHER, "--dir", d)
@@ -1025,7 +1025,7 @@ class TestEnable(Base):
     def setUp(self):
         Base.setUp(self)
         self.cm = os.path.join(self.tmp, "CLAUDE.md")
-        with open(self.cm, "w") as fh:
+        with open(self.cm, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("# Mine\n")
         self.gitconfig = self.env["GIT_CONFIG_GLOBAL"]
         self.settings_file = os.path.join(self.data, "settings.json")
@@ -1048,7 +1048,7 @@ class TestEnable(Base):
         os.makedirs(d)
         for n, body in (("pre-commit", "#!/bin/sh\necho gitleaks-ish\n"), ("commit-msg", "#!/bin/sh\nexit 0\n")):
             p = os.path.join(d, n)
-            with open(p, "w") as fh:
+            with open(p, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(body)
             os.chmod(p, 0o755)
         return d
@@ -1162,7 +1162,7 @@ class TestEnable(Base):
                         self.undo_case(preset, fail_at, rerun)
 
     def test_a_blocked_block_update_is_reported_and_the_rest_still_applies(self):
-        with open(self.cm, "w") as fh:
+        with open(self.cm, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("## Orchestration mode\n\n- my own rules\n")
         rc, out, err = self.cmd("enable")
         self.assertEqual(rc, 0, err)
@@ -1176,7 +1176,7 @@ class TestEnable(Base):
     def test_enabled_hooks_block_a_commit_and_disabled_ones_do_not(self):
         r = self.repo("sw")
         self.assertEqual(self.cmd("enable")[0], 0)
-        with open(os.path.join(r, "CLAUDE.md"), "w") as fh:
+        with open(os.path.join(r, "CLAUDE.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("rules\n")
         self.git(r, "add", "CLAUDE.md")
         res = self.sh(r, "git", "commit", "-q", "-m", "x")
@@ -1189,7 +1189,7 @@ class TestEnable(Base):
 class TestNudge(Base):
     def switch(self, value):
         os.makedirs(self.data, exist_ok=True)
-        with open(os.path.join(self.data, "settings.json"), "w") as fh:
+        with open(os.path.join(self.data, "settings.json"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write('{"agent_docs": "%s"}' % value)
 
     def start(self, cwd):
@@ -1203,7 +1203,7 @@ class TestNudge(Base):
 
     def test_off_is_silent_even_with_agent_docs_present(self):
         r = self.repo("n1")
-        with open(os.path.join(r, "CLAUDE.md"), "w") as fh:
+        with open(os.path.join(r, "CLAUDE.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("x\n")
         self.assertEqual(self.line(r), "")
         self.switch("off")
@@ -1216,7 +1216,7 @@ class TestNudge(Base):
         for rel in ("CLAUDE.md", "docs/STATE.md", "src/CLAUDE.md"):   # the last is not a candidate: never walks the tree
             p = os.path.join(r, rel)
             os.makedirs(os.path.dirname(p), exist_ok=True)
-            with open(p, "w") as fh:
+            with open(p, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write("x\n")
         out = self.line(r)
         self.assertEqual(out, "orch docs: agent docs here are not in the private store: CLAUDE.md, docs/STATE.md "
@@ -1235,12 +1235,12 @@ class TestNudge(Base):
         self.switch("on")
         entry = os.path.join(self.tmp, "somewhere")
         os.makedirs(entry)
-        with open(os.path.join(entry, "CLAUDE.md"), "w") as fh:
+        with open(os.path.join(entry, "CLAUDE.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("x\n")
         os.symlink(os.path.join(entry, "CLAUDE.md"), os.path.join(r, "CLAUDE.md"))
         self.assertEqual(self.line(r), "")
         os.unlink(os.path.join(r, "CLAUDE.md"))
-        with open(os.path.join(r, "CLAUDE.md"), "w") as fh:
+        with open(os.path.join(r, "CLAUDE.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("x\n")
         self.assertNotEqual(self.line(r), "")
         self.git(r, "config", "--bool", "agentdocs.allow", "true")
@@ -1248,17 +1248,17 @@ class TestNudge(Base):
         self.git(r, "config", "--unset", "agentdocs.allow")
         nested = os.path.join(r, ".claude", "worktrees", "wt")
         self.git(r, "worktree", "add", "-q", "-b", "wt", nested)
-        with open(os.path.join(nested, "CLAUDE.md"), "w") as fh:
+        with open(os.path.join(nested, "CLAUDE.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("x\n")
         self.assertEqual(self.line(nested), "")
         far = os.path.join(self.tmp, "far-wt")
         self.git(r, "worktree", "add", "-q", "-b", "far", far)
-        with open(os.path.join(far, "CLAUDE.md"), "w") as fh:
+        with open(os.path.join(far, "CLAUDE.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("x\n")
         self.assertIn("CLAUDE.md", self.line(far))
         plain = os.path.join(self.tmp, "plain")
         os.makedirs(plain)
-        with open(os.path.join(plain, "CLAUDE.md"), "w") as fh:
+        with open(os.path.join(plain, "CLAUDE.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("x\n")
         self.assertEqual(self.line(plain), "")
 

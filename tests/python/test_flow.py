@@ -39,7 +39,7 @@ class FlowBase(core.Base):
                 "security-reviewer": "review-security-r1.md", "director": "director-s1.md"}[role]
         path = os.path.join(self.d, "briefs", name)
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w") as fh:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("# Brief\n")
         self.brief_n = getattr(self, "brief_n", 0) + 1
         if mtime is None:
@@ -59,7 +59,7 @@ class FlowBase(core.Base):
     def fake_usage(self, code, line):
         self.usage_n += 1
         path = os.path.join(self.tmp, "usage%d.sh" % self.usage_n)
-        with open(path, "w") as fh:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("#!/bin/sh\necho '%s'\nexit %d\n" % (line, code))
         os.chmod(path, 0o755)
         return {"ORCH_USAGE_CMD": path}
@@ -132,7 +132,7 @@ class TestSpawn(FlowBase):
         home = os.path.join(self.tmp, "usage-home")
         os.makedirs(home)
         now = int(time.time())
-        with open(os.path.join(home, ".statusline-usage-log"), "w") as fh:
+        with open(os.path.join(home, ".statusline-usage-log"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("%d 12 %d 34 %d sess-x\n" % (now - 5, now + 3600, now + 86400))
         env = {"ORCH_USAGE_HOME": home, "ORCH_USAGE_STATE": os.path.join(self.tmp, "usage-state")}
         with mock.patch.dict(os.environ, {}, clear=False):
@@ -252,7 +252,7 @@ class TestReturn(FlowBase):
         deep = os.path.join(self.d, "artifacts", "out.txt")
         os.makedirs(os.path.dirname(deep))
         for p in (old, new, deep):
-            with open(p, "w") as fh:
+            with open(p, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write("x")
         t0 = flow.ts_epoch("2026-03-01T10:30Z")
         os.utime(old, (t0 - 120, t0 - 120))
@@ -272,7 +272,7 @@ class TestReturn(FlowBase):
              "- [ ] item two — not done\n\ncontract-check: step 4\n- [x] other step\n\nTrailing prose.\n")
 
     def test_haiku_return_prints_the_contract_check_blocks_verbatim(self):
-        with open(os.path.join(self.d, "notes.md"), "w") as fh:
+        with open(os.path.join(self.d, "notes.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write(self.NOTES)
         self.spawn("implementer", "--agent", "orch:implementer", "--tier", "haiku/medium", "--steps", "3")
         self.ok("role", "implementer", "done", "-t", T)
@@ -282,7 +282,7 @@ class TestReturn(FlowBase):
         self.assertNotIn("Trailing prose", out)
 
     def test_haiku_return_says_when_a_block_is_missing_and_other_tiers_print_none(self):
-        with open(os.path.join(self.d, "notes.md"), "w") as fh:
+        with open(os.path.join(self.d, "notes.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write(self.NOTES)
         self.spawn("implementer", "--agent", "orch:implementer", "--tier", "haiku/medium", "--steps", "3,9")
         self.ok("role", "implementer", "done", "-t", T)
@@ -296,13 +296,13 @@ class TestReturn(FlowBase):
 
 class TestEnd(FlowBase):
     def write_retro(self, body="# Retro: add-login\n\n- outcome: merged\n"):
-        with open(os.path.join(self.d, "retro.md"), "w") as fh:
+        with open(os.path.join(self.d, "retro.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write(body)
 
     def test_retro_must_exist_and_differ_from_the_template(self):
         before = self.snapshot()
         self.assertIn("missing", self.refuse(1, "end", "merged", "-t", T))
-        with open(os.path.join(core.BIN, "..", "skills", "orchestrate", "templates", "retro.md")) as fh:
+        with open(os.path.join(core.BIN, "..", "skills", "orchestrate", "templates", "retro.md"), encoding="utf-8") as fh:
             self.write_retro(fh.read().replace("<task-slug>", "add-login"))
         before = self.snapshot()
         self.assertIn("template", self.refuse(1, "end", "merged", "-t", T))
@@ -329,7 +329,7 @@ class TestEnd(FlowBase):
         self.assertEqual(st.Status.load(os.path.join(self.d, "status.md")).get("task_state"), "abandoned")
         for i, outcome in enumerate(("declined", "failed_merge", "handed_to_user")):
             self.init(slug="t%d" % i)
-            with open(os.path.join(self.tdir(slug="t%d" % i), "retro.md"), "w") as fh:
+            with open(os.path.join(self.tdir(slug="t%d" % i), "retro.md"), "w", encoding="utf-8", newline="\n") as fh:
                 fh.write("# Retro\n- outcome: %s\n" % outcome)
             self.ok("end", outcome, "-t", "myapp/t%d" % i)
         self.refuse(1, "end", "finished", "-t", T)
@@ -448,9 +448,9 @@ class TestFollowUp(FlowBase):
         retro = "# Retro\n\n- outcome: merged\n"
         for slug in ("quiet", "other"):
             self.init(slug=slug)
-            with open(os.path.join(self.tdir(slug=slug), "retro.md"), "w") as fh:
+            with open(os.path.join(self.tdir(slug=slug), "retro.md"), "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(retro)
-        with open(os.path.join(self.d, "retro.md"), "w") as fh:
+        with open(os.path.join(self.d, "retro.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write(retro)
         self.ok("follow-up", "Other task's row", "--finding", "F9", "--severity", "nit", "-t", "myapp/other")
         out, _ = self.ok("end", "merged", "-t", "myapp/quiet")          # none of its own: no line
@@ -648,7 +648,7 @@ class TestAskOptions(FlowBase):
 
     def test_old_bare_options_still_read(self):
         os.makedirs(self.d, exist_ok=True)
-        with open(self.qpath(), "w") as fh:
+        with open(self.qpath(), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("# Questions: t\n\n## Q1 \u2014 old\n- status: open\n- options: red | blue (recommended) | std::vector\n")
         q = self.questions()[0]
         self.assertEqual(q.options(), [("red", False), ("blue", True), ("std::vector", False)])
@@ -939,7 +939,7 @@ class TestAnswersAuto(FlowBase):
 
 class TestResume(FlowBase):
     def put(self, name, text):
-        with open(os.path.join(self.d, name), "w") as fh:
+        with open(os.path.join(self.d, name), "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
 
     def test_resume_is_read_only(self):
@@ -965,7 +965,7 @@ class TestResume(FlowBase):
             line = [l for l in out.splitlines() if l.startswith("suggested next (verify):")]
             self.assertEqual(len(line), 1)
             self.assertIn(text, line[0], state)
-        with open(os.path.join(self.d, "status.md"), "w") as fh:
+        with open(os.path.join(self.d, "status.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("# Status\n\n- task_state: holding_at_gate\n\n| role | state |\n|---|---|\n| orchestrator | in_progress |\n")
         out, _ = self.ok("resume", T)
         self.assertIn("state: holding_at_gate", out)
@@ -1040,7 +1040,7 @@ class TestResume(FlowBase):
         self.git(repo, "commit", "-q", "--allow-empty", "-m", "three")
         out, _ = self.ok("resume", T)
         tip = subprocess.run(["git", "-C", repo, "rev-parse", "--short=10", "HEAD"], stdout=subprocess.PIPE,
-                             universal_newlines=True).stdout.strip()
+                             encoding="utf-8", errors="replace").stdout.strip()
         self.assertIn("branch: orch/add-login tip %s, 2 commit(s) ahead of main" % tip, out)
         self.ok("set", "base_branch=nope", "-t", T)
         self.assertIn("base nope not found", self.ok("resume", T)[0])
@@ -1099,7 +1099,7 @@ class TestRegistered(FlowBase):
                      ["end", "merged", "-t", T], ["ask", "q", "-t", T], ["answer", "1", "x", "-t", T],
                      ["checkpoint", "-t", T]):
             r = subprocess.run([sys.executable, core.LAUNCHER] + argv, env=e, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, universal_newlines=True)
+                               stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
             self.assertEqual(r.returncode, 1, argv)
             self.assertIn("development copy: set ORCH_DIR", r.stderr)
         self.assertEqual(core.tree_hash(self.home), before)
@@ -1259,7 +1259,7 @@ class TestSpawnBrief(FlowBase):
 
     def test_a_fix_brief_counts_for_the_implementer(self):
         os.makedirs(os.path.join(self.d, "briefs"), exist_ok=True)
-        with open(os.path.join(self.d, "briefs", "fix-r1.md"), "w") as fh:
+        with open(os.path.join(self.d, "briefs", "fix-r1.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("# Brief\n")
         self.spawn_ok("implementer")
 

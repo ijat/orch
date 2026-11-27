@@ -24,7 +24,7 @@ FIELDS = ["task_state", "mode", "shape", "milestone", "reviewed_through", "merge
 
 
 def read(path, mode="rb"):
-    with open(path, mode) as fh:
+    with open(path, mode, **({} if "b" in mode else {"encoding": "utf-8"})) as fh:
         return fh.read()
 
 
@@ -68,17 +68,17 @@ class MigrateBase(core.Base):
             with open(os.path.join(d, "plan.md"), "wb") as fh:
                 fh.write(read(os.path.join(PLANS, plan)))
         if log:
-            with open(os.path.join(d, "log.md"), "w") as fh:
+            with open(os.path.join(d, "log.md"), "w", encoding="utf-8", newline="\n") as fh:
                 fh.write("# Log: %s\n\n%s\n" % (slug, log))
         if retro:
-            with open(os.path.join(d, "retro.md"), "w") as fh:
+            with open(os.path.join(d, "retro.md"), "w", encoding="utf-8", newline="\n") as fh:
                 fh.write("# Retro\n")
         if roadmap:
-            with open(os.path.join(d, "roadmap.md"), "w") as fh:
+            with open(os.path.join(d, "roadmap.md"), "w", encoding="utf-8", newline="\n") as fh:
                 fh.write("# Roadmap\n")
         for name, text in (extra or {}).items():
             os.makedirs(os.path.dirname(os.path.join(d, name)), exist_ok=True)
-            with open(os.path.join(d, name), "w") as fh:
+            with open(os.path.join(d, name), "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(text)
         if age_days is not None:
             t = time.time() - age_days * 86400
@@ -296,7 +296,7 @@ class TestSafety(MigrateBase):
     def test_dry_run_needs_no_orch_dir_but_a_real_run_does(self):
         env = {"PATH": os.environ.get("PATH", ""), "HOME": self.home, "PYTHONDONTWRITEBYTECODE": "1"}
         run = lambda *a: subprocess.run([sys.executable, core.LAUNCHER] + list(a), env=env, stdout=subprocess.PIPE,
-                                        stderr=subprocess.PIPE, universal_newlines=True)
+                                        stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
         r = run("migrate")
         self.assertEqual(r.returncode, 1)
         self.assertIn("development copy: set ORCH_DIR", r.stderr)
@@ -331,7 +331,7 @@ class TestSafety(MigrateBase):
         d2 = self.make("myapp", "bb-second", "legacy_done.md")
         bd = os.path.join(self.tmp, "bk")
         os.makedirs(os.path.join(bd, "myapp", "aa-first"))
-        with open(os.path.join(bd, "myapp", "aa-first", "status.md"), "w") as fh:
+        with open(os.path.join(bd, "myapp", "aa-first", "status.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("precious\n")
         before1, before2 = read(self.status_path(d1)), read(self.status_path(d2))
         rc, out, err = self.run_orch("migrate", "--all", "--backup-dir", bd)
@@ -378,7 +378,7 @@ class TestSafety(MigrateBase):
     def test_the_task_lock_is_taken_for_a_write(self):
         d = self.make("myapp", "fix-menu", "legacy_done.md")
         env = dict(os.environ, ORCH_DIR=self.root, ORCH_NO_INDEX="1", HOME=self.home, PYTHONDONTWRITEBYTECODE="1")
-        fd = os.open(os.path.join(d, ".orch.lock"), os.O_RDWR | os.O_CREAT, 0o644)
+        fd = os.open(os.path.join(d, ".orch.lock"), os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o644)
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:
             p = subprocess.Popen([sys.executable, core.LAUNCHER, "migrate", "--all"], env=env, stdout=subprocess.PIPE,
@@ -402,7 +402,7 @@ class TestSafety(MigrateBase):
             res = real_analyse(task_dir, order, enum)
             if not seen:
                 seen["x"] = 1
-                with open(self.status_path(d), "a") as fh:     # another session edits between the two passes
+                with open(self.status_path(d), "a", encoding="utf-8", newline="\n") as fh:     # another session edits between the two passes
                     fh.write("\nEdited meanwhile.\n")
             return res
         mg.analyse_file = analyse_then_edit
@@ -433,7 +433,7 @@ class TestSafety(MigrateBase):
             res = real_analyse(task_dir, order, enum)
             if not seen:
                 seen["x"] = 1
-                with open(self.status_path(d), "w") as fh:
+                with open(self.status_path(d), "w", encoding="utf-8", newline="\n") as fh:
                     fh.write(fixed)
             return res
         mg.analyse_file = analyse_then_fix
@@ -524,7 +524,7 @@ class TestIndexStaysTheSame(MigrateBase):
     def index_rows(self):
         env = dict(os.environ, ORCH_DIR=self.root)
         r = subprocess.run([os.path.join(BIN, "orch-index.sh"), "--stdout"], env=env, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, universal_newlines=True)
+                           stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout[r.stdout.index("## Active"):]
 

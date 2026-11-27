@@ -76,16 +76,16 @@ class Base(unittest.TestCase):
              head=OLD_HEAD):
         d = os.path.join(self.root, repo_name, slug)
         os.makedirs(d)
-        with open(os.path.join(d, "status.md"), "w") as fh:
+        with open(os.path.join(d, "status.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write(STATUS.format(slug=slug, state=state, mode=mode, shape=shape, milestone=milestone,
                                    repo=self.repo, worktree=self.wt, rows=rows, head=head))
         for name, text in (files or {}).items():
             path = os.path.join(d, name)
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "w") as fh:
+            with open(path, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(text)
         if journal is not None:
-            with open(os.path.join(d, "journal.jsonl"), "w") as fh:
+            with open(os.path.join(d, "journal.jsonl"), "w", encoding="utf-8", newline="\n") as fh:
                 fh.write("".join(json.dumps(r) + "\n" for r in journal))
         return d
 
@@ -606,7 +606,7 @@ class TestQuestionsBlock(Base):
         marks = [m.start() for m in head.finditer(text)]
         lead, answered, open_ = text[:marks[0]], text[marks[0]:marks[1]], text[marks[1]:]
         blocks = [head.sub("## Q%d" % n, (answered if n <= 200 else open_), count=1) for n in range(1, 401)]
-        with open(path, "w", encoding="utf-8") as f:
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write(lead + "".join(b if b.endswith("\n") else b + "\n" for b in blocks))
         q, size = self.block()
         self.assertLess(size, 256 * 1024)
@@ -777,9 +777,9 @@ class TestRunning(Base):
 
     def test_junk_journal_and_no_role_table(self):
         d = self.task("a", files={"plan.md": plan_text(["1"])})
-        with open(os.path.join(d, "journal.jsonl"), "w") as fh:
+        with open(os.path.join(d, "journal.jsonl"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write('not json\n[1]\n{"kind":"spawn","role":7,"steps":"x"}\n{"kind":"task_start","request":5}\n')
-        with open(os.path.join(d, "status.md"), "w") as fh:
+        with open(os.path.join(d, "status.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("# Status\n\n- task_state: implementing\n- repo: unknown\n")
         t = self.one(cwd=self.repo)
         self.assertEqual(t["running"]["roles"], [])
@@ -828,10 +828,10 @@ class TestThisSession(Base):
     def with_driver(self, slug, sid):
         d = self.task(slug)
         path = os.path.join(d, "status.md")
-        with open(path) as fh:
+        with open(path, encoding="utf-8") as fh:
             text = fh.read()
         text = text.replace("- repo:", "- driver_session: %s\n- repo:" % sid, 1)
-        with open(path, "w") as fh:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
         return d
 
