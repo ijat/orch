@@ -221,6 +221,8 @@ git -C src init -q || exit 95      # a git tree with one commit, as a checkout i
 git -C src add -A >/dev/null 2>&1 || exit 94
 git -C src -c user.name=orch-check -c user.email=orch-check@example.invalid -c commit.gpgsign=false commit -q -m tree || exit 93
 unset PYTHONUTF8 PYTHONIOENCODING CLAUDECODE ORCH_DIR ORCH_DATA
+# the host's private tools folder beside the run dirs (jq.exe, node.exe: tests that need them), never the system PATH
+if [ -d "$base/../tools" ]; then PATH="$(cd "$base/../tools" && pwd):$PATH"; export PATH; echo "tools: $(ls "$base/../tools" | tr '\n' ' ')"; fi
 PY=
 for cand in python "py -3" python3; do
     if $cand -c "import sys" >/dev/null 2>&1; then PY=$cand; break; fi    # the Store stub fails here
