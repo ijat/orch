@@ -121,6 +121,33 @@ class Launcher(unittest.TestCase):
                 self.assertEqual(r.returncode, 127)
                 self.assertIn("%s: no working Python 3.9+ found (tried python3, python, py -3)" % entry, r.stderr)
 
+    def test_probe_answers_without_running_the_program(self):
+        """--orch-launcher-probe (what the git hook shims ask before they exec bin/orch): 0 when a Python would start,
+        127 when not; POSIX starts no Python at all."""
+        self.uname("Linux")
+        self.fake("python3", 'echo python3 >> "%s"\nexit 0\n' % self.log)
+        for entry in ENTRIES:
+            with self.subTest(entry=entry, system="posix"):
+                r = self.run_entry(entry, "--orch-launcher-probe")
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+        self.assertEqual(self.calls(), [])                       # python3 was found, never run
+        os.unlink(os.path.join(self.fakebin, "python3"))
+        r = self.run_entry("orch", "--orch-launcher-probe")
+        self.assertEqual(r.returncode, 127, r.stderr)
+        self.assertIn("python3 not found", r.stderr)
+
+    def test_probe_on_windows_takes_the_first_working_python_and_runs_nothing_else(self):
+        self.uname("MINGW64_NT-10.0-26100")
+        self.stub()
+        self.real("python")
+        r = self.run_entry("orch", "--orch-launcher-probe")
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+        self.assertEqual(self.calls(), ["python3", "python"])   # the version probes only: the program never ran
+        os.unlink(os.path.join(self.fakebin, "python"))
+        r = self.run_entry("orch", "--orch-launcher-probe")
+        self.assertEqual(r.returncode, 127)
+        self.assertIn("no working Python 3.9+ found", r.stderr)
+
     def test_the_python_body_is_unchanged_for_direct_use(self):
         # `python3 bin/orch ...` and `bin/orch ...` agree (the sh block is just a string to Python)
         a = subprocess.run([sys.executable, os.path.join(BIN, "orch"), "--version"], capture_output=True, encoding="utf-8", errors="replace")
