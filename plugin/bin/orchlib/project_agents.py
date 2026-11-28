@@ -52,6 +52,8 @@ from .paths import OrchError
 DEFAULT_KEY = "general"
 BIN = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # plugin/bin
 PA_EXEC = os.path.join(BIN, "orch-pa-exec")
+# The role text every opened agent starts with (D9): `--append-system-prompt-file` on a new and a resumed launch alike.
+ROLE_FILE = os.path.join(os.path.dirname(BIN), "skills", "project-agents", "agent.md")
 DATA_ROOT_VARS = ("ORCH_DIR", "ORCH_DATA")
 TAB_ID_RE = re.compile(r"0|[1-9][0-9]{0,19}")    # the plain decimal Luneterm gives a tab
 OFF_MESSAGE = "project agents are off: orch setting set project_agents auto"
@@ -275,15 +277,22 @@ def _driver():
     return drv
 
 
+def _role_file():
+    """ROLE_FILE when it is a readable regular file, else exit 2: `open` makes nothing without the role text."""
+    if not os.path.isfile(ROLE_FILE) or not os.access(ROLE_FILE, os.R_OK):
+        raise OrchError("orch's role text for project agents is missing (%s); nothing opened" % ROLE_FILE, 2)
+    return ROLE_FILE
+
+
 def launch_argv(python, claude, agent_id, session_args, env=None):
     """The tab's argument list (D2'/D3): orch's launcher, the marker, the data-root variables the caller has set, then
-    `claude` with `session_args`. Never a shell string, a positional prompt or task text."""
+    `claude` with `session_args` and the role file. Never a shell string, a positional prompt or task text."""
     env = os.environ if env is None else env
     argv = [python, "-I", PA_EXEC, "--agent", agent_id]
     for name in DATA_ROOT_VARS:
         if env.get(name):
             argv += ["--env", "%s=%s" % (name, env[name])]
-    return argv + ["--", claude] + list(session_args)
+    return argv + ["--", claude] + list(session_args) + ["--append-system-prompt-file", ROLE_FILE]
 
 
 def _owner_entry(caller, my_repo, me):
@@ -483,6 +492,7 @@ def cmd_open(ns):
         pa_store.require_known_class(caller)
     drv = _driver()
     python, claude = _executables()
+    _role_file()
     um_before = None
     if not ns.new:    # outside the lock: this reads the session files and runs git
         um_before = sessionfacts.unmanaged_in_main_checkout(repo, pa_store.load_records()[0])

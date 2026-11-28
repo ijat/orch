@@ -19,6 +19,8 @@ each meaningful step, and a restart resumes by reading those files — never by 
 scratch. Anything that matters goes in the files first; `SendMessage` to a live agent is optional
 extra, never the medium.
 
+When this project needs work in another repository, follow the `project-agents` skill (`orch_open`, `orch_send`).
+
 ## The `orch` CLI
 
 Bookkeeping is one call per state transition: `orch [-t <task>] <command>` (`orch --help`;

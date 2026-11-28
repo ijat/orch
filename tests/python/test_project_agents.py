@@ -270,16 +270,19 @@ class TestOpen(Env):
         program = words[words.index("--") + 1:]
         self.assertEqual(program, [sys.executable, "-I", pa.PA_EXEC, "--agent", rec["id"],
                                    "--env", "ORCH_DIR=%s" % os.environ["ORCH_DIR"], "--", self.claude,
-                                   "--session-id", rec["session_id"], "-n", "proj: general"])
+                                   "--session-id", rec["session_id"], "-n", "proj: general",
+                                   "--append-system-prompt-file", pa.ROLE_FILE])
         self.assertNotIn("SECRET TASK TEXT", " ".join(words))
         with open(store.task_path(rec["id"]), encoding="utf-8") as fh:    # the task travels in its file (TestFirstTask)
             self.assertEqual(json.load(fh)["text"], "SECRET TASK TEXT")
 
     def test_launch_argv_passes_only_the_variables_set(self):
         self.assertEqual(pa.launch_argv("/py", "/claude", aid(1), ["-x"], env={"ORCH_DATA": "/d"}),
-                         ["/py", "-I", pa.PA_EXEC, "--agent", aid(1), "--env", "ORCH_DATA=/d", "--", "/claude", "-x"])
+                         ["/py", "-I", pa.PA_EXEC, "--agent", aid(1), "--env", "ORCH_DATA=/d", "--", "/claude", "-x",
+                          "--append-system-prompt-file", pa.ROLE_FILE])
         self.assertEqual(pa.launch_argv("/py", "/claude", aid(1), [], env={"ORCH_DIR": ""}),
-                         ["/py", "-I", pa.PA_EXEC, "--agent", aid(1), "--", "/claude"])
+                         ["/py", "-I", pa.PA_EXEC, "--agent", aid(1), "--", "/claude",
+                          "--append-system-prompt-file", pa.ROLE_FILE])
 
     def test_data_root_without_orch_dir_passes_orch_data_only(self):
         del self.env["ORCH_DIR"]    # run_orch lays self.env over os.environ
@@ -459,7 +462,7 @@ class TestOpen(Env):
         ra = self.rec(a)
         self.assertEqual((ra["session_id"], ra["state"], ra["closed_reason"]), (sid, "starting", None))
         words = self.calls("ctl", "tab", "new")[-1]
-        self.assertEqual(words[-3:], [self.claude, "--resume", sid])
+        self.assertEqual(words[-5:], [self.claude, "--resume", sid, "--append-system-prompt-file", pa.ROLE_FILE])
         self.assertEqual(ra["terminal"]["tab_id"], max(t["id"] for t in self.tabs()))
 
     def test_reopen_of_a_missing_folder_is_refused(self):
@@ -523,6 +526,20 @@ class TestOpen(Env):
         plain = os.path.join(self.tmp, "plain")
         os.makedirs(plain)
         self.open(plain, code=2)
+
+    def test_a_missing_role_file_refuses_open_and_makes_nothing(self):
+        missing = os.path.join(self.tmp, "no-such-dir", "agent.md")
+        with mock.patch.object(pa, "ROLE_FILE", missing):
+            err = self.open(self.proj, code=2)
+        self.assertIn("role text", err)
+        self.assertEqual(self.branches(self.proj), [])
+        self.assertFalse(os.path.exists(store.root()))
+        self.assertEqual(self.calls("ctl", "tab", "new"), [])
+
+    def test_the_role_file_is_the_one_in_the_skill_folder_and_is_short(self):
+        self.assertEqual(pa.ROLE_FILE, os.path.join(os.path.dirname(os.path.dirname(base.HERE)), "plugin", "skills", "project-agents", "agent.md"))
+        with open(pa.ROLE_FILE, encoding="utf-8") as fh:
+            self.assertLess(len(fh.read()), 6000)
 
     def test_terminal_control_off_is_refused(self):
         os.environ["FAKE_LUNETERM_CONTROL"] = "off"
