@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import unittest
@@ -14,8 +15,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "plugin", "bin"))
 
+import pa_testbase as pb  # noqa: E402
 import test_core as core  # noqa: E402
-from orchlib import merge, policy, status as st  # noqa: E402
+from orchlib import merge, pa_gate, policy, status as st  # noqa: E402
 from orchlib.paths import OrchError  # noqa: E402
 
 T = "myapp/add-login"
@@ -1938,6 +1940,131 @@ class TestConcurrency(GitBase):
         self.assertEqual(len(self.kinds("auto_merge")), 1)
         merges = self.git(self.repo, "log", "--merges", "--format=%H")
         self.assertEqual(len(merges.split()), 1)
+
+
+class TestClashCheck(GitBase):
+    """Row 11 (D7): while project agents are on, the merge needs a clear or overridden clash check."""
+    ASKER = "00000000-0000-4000-8000-000000009000"
+
+    def setUp(self):
+        GitBase.setUp(self)
+        home = os.path.join(self.tmp, "claude")
+        os.makedirs(home)
+        if os.path.isdir(pb.SESSIONS_FIXTURE):    # live sessions elsewhere: nobody is affected by this merge
+            shutil.copytree(pb.SESSIONS_FIXTURE, os.path.join(home, "sessions"))
+            if pb.DRIVE:
+                pb._on_a_drive(os.path.join(home, "sessions"))
+        else:
+            os.makedirs(os.path.join(home, "sessions"))
+        self.env["ORCH_USAGE_HOME"] = home
+        self.on = mock.patch.object(pa_gate, "effective", lambda settings, env: ("auto", None, None))
+        self.on.start()
+        self.addCleanup(self.on.stop)
+        self.setup_task()
+        self.ready()
+
+    def clash(self):
+        """A check the way a `wait` reply leaves it: final, `clash`."""
+        cid, _ = self.ask()
+        path = os.path.join(self.root, ".orch-project-agents", "checks", cid + ".json")
+        rec = json.loads(rd(path))
+        rec.update({"state": "clash", "decided_at": rec["created"]})
+        wr(path, json.dumps(rec))
+        return cid
+
+    def ask(self, branch="orch/add-login", now=None):
+        kw = {"now": now} if now else {}
+        out, _ = self.ok("project-agents", "check", "ask", self.repo, "--for", "merge", "--branch", branch,
+                         "--caller", self.ASKER, "--json", **kw)
+        got = json.loads(out)
+        return got["id"], got
+
+    def off(self):
+        self.on.stop()
+        p = mock.patch.object(pa_gate, "effective", lambda settings, env: ("off", "setting", None))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_off_the_row_is_ok_and_the_flag_is_ignored(self):
+        self.off()
+        out, _ = self.merge_ok("--check", "--recheck-ok")
+        self.assertIn("ok   11 clash check: project agents are off", out)
+        out, _ = self.merge_ok("--check", "--recheck-ok", "--clash-check", "ck-000000000000")
+        self.assertIn("ok   11 clash check: project agents are off", out)
+        self.merge_ok("--clash-check", "ck-000000000000", "--recheck-ok")
+        self.assertEqual(len(self.kinds("auto_merge")), 1)
+
+    def test_on_without_an_id_is_refused_with_the_command_to_run(self):
+        err = self.refuse_merge("FAIL 11 clash check: pass --clash-check <id> from: orch project-agents check ask %s "
+                                "--for merge --branch orch/add-login" % self.repo)
+        self.assertNotIn("Traceback", err)
+
+    def test_check_shows_the_row_in_both_states(self):
+        rc, out, err = self.merge("--check", "--recheck-ok")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("FAIL 11 clash check: pass --clash-check <id>", out)
+        cid, got = self.ask()
+        self.assertEqual(got["state"], "clear", got)
+        rc, out, err = self.merge("--check", "--recheck-ok", "--clash-check", cid)
+        self.assertEqual(rc, 0, out + err)
+        self.assertRegex(out, r"ok   11 clash check: check %s clear, \d+ s old" % cid)
+        self.assertEqual(self.kinds("auto_merge"), [])
+
+    def test_an_unknown_id_and_a_malformed_one_are_refused(self):
+        self.refuse_merge("FAIL 11 clash check:", "ck-0123456789ab is not a readable check", flags=(
+            "--recheck-ok", "--clash-check", "ck-0123456789ab"))
+        self.refuse_merge("FAIL 11 clash check:", flags=("--recheck-ok", "--clash-check", "../../x"))
+
+    def test_a_check_for_another_branch_is_refused(self):
+        self.git(self.repo, "branch", "orch/other", "main")
+        cid, _ = self.ask(branch="orch/other")
+        self.refuse_merge("FAIL 11 clash check:", "is for branch orch/other", "orch/add-login",
+                          flags=("--recheck-ok", "--clash-check", cid))
+
+    def test_a_check_for_another_action_is_refused(self):
+        out, _ = self.ok("project-agents", "check", "ask", self.repo, "--for", "push", "--branch", "orch/add-login",
+                         "--caller", self.ASKER, "--json")
+        cid = json.loads(out)["id"]
+        self.refuse_merge("FAIL 11 clash check:", "is for push, not merge", flags=("--recheck-ok", "--clash-check", cid))
+
+    def test_an_expired_check_is_refused(self):
+        cid, _ = self.ask()
+        later = "2026-03-01T10:11Z"    # 660 s after the ask at DEFAULT_NOW
+        rc, out, err = self.run_orch("merge", "--recheck-ok", "--clash-check", cid, "-t", T, now=later)
+        self.assertEqual(rc, 2, out + err)
+        self.assertIn("FAIL 11 clash check:", err)
+        self.assertIn("older than 10 minutes", err)
+        self.assertEqual(self.kinds("auto_merge"), [])
+
+    def test_a_clear_check_merges(self):
+        cid, got = self.ask()
+        self.assertEqual(got["state"], "clear", got)
+        out, _ = self.merge_ok("--recheck-ok", "--clash-check", cid)
+        self.assertTrue(out.startswith("merged "), out)
+        self.assertEqual(len(self.kinds("auto_merge")), 1)
+
+    def test_an_overridden_check_merges(self):
+        cid = self.clash()
+        self.ok("project-agents", "check", "override", cid, "--caller", self.ASKER)
+        self.merge_ok("--recheck-ok", "--clash-check", cid)
+        self.assertEqual(len(self.kinds("auto_merge")), 1)
+
+    def test_a_clash_without_an_override_is_refused(self):
+        cid = self.clash()
+        self.refuse_merge("FAIL 11 clash check:", "is clash, not clear", flags=("--recheck-ok", "--clash-check", cid))
+
+    def test_a_clear_check_lifts_no_other_refusal(self):
+        cid, _ = self.ask()
+        self.set_field(task_state="implementing")
+        err = self.refuse_merge("task_state", flags=("--recheck-ok", "--clash-check", cid))
+        self.assertNotIn("FAIL 11", err)
+
+    def test_the_lock_order_is_task_lock_then_registry_lock_only_here(self):
+        """R4: no module that holds pa_store.lock() takes a task's TaskLock (the registry's own lock is TaskLock(root()))."""
+        src = os.path.join(os.path.dirname(os.path.dirname(HERE)), "plugin", "bin", "orchlib")
+        for name in ("project_agents.py", "pa_check.py", "clash.py", "pa_worktree.py", "sessionfacts.py"):
+            self.assertNotIn("TaskLock(", rd(os.path.join(src, name)), name)
+        self.assertEqual(re.findall(r"TaskLock\(\w+\(\)\)", rd(os.path.join(src, "pa_store.py"))), ["TaskLock(root())"])
 
 
 if __name__ == "__main__":
