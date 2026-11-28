@@ -2711,6 +2711,11 @@ export const registerPane: Register = on => {
     const paChoice = (key: string, label: string, run: () => Promise<void>) => (
       <Button key={key} plain onPress={run}><Text color="suggestion">{label}</Text></Button>
     )
+    // The pending clash check's `Go ahead anyway` / `Cancel` pair, built here only: its row in Clash checks and the fallback for a
+    // check with no row both draw this, so `Go ahead anyway` (paGoAhead, the one place `check override` runs) has one button site.
+    const paGoCancel = (id: string) => (
+      <Box flexDirection="row" columnGap={2}>{paChoice(`pa:go:${id}`, 'Go ahead anyway', () => paGoAhead($))}{paChoice(`pa:cancel:${id}`, 'Cancel', () => paCancel($))}</Box>
+    )
     // What the action in flight and the line a finished one left show under their row (`key`: an agent id, a session id or `add`).
     const paLines = (key: string): RenderChildren[] => {
       const out: RenderChildren[] = []
@@ -2852,7 +2857,7 @@ export const registerPane: Register = on => {
           <Box flexDirection="column" paddingLeft={2}>
             {checkLines(c).map(line => <Text dimColor>{clip(line, inner - 2)}</Text>)}
             {paNow && paNow.checkId === c.id && (paNow.phase === 'waiting' || paNow.phase === 'clash')
-              ? <Box flexDirection="row" columnGap={2}>{paChoice(`pa:go:${c.id}`, 'Go ahead anyway', () => paGoAhead($))}{paChoice(`pa:cancel:${c.id}`, 'Cancel', () => paCancel($))}</Box>
+              ? paGoCancel(c.id)
               : null}
           </Box>
         </Box>
@@ -2921,7 +2926,7 @@ export const registerPane: Register = on => {
       const orphan: RenderChildren[] = [
         ...orphanKeys.flatMap(k => paLines(k)),
         ...(checkPending && !checkShown && paNow.checkId !== null
-          ? [<Box flexDirection="row" columnGap={2}>{paChoice(`pa:go:${paNow.checkId}`, 'Go ahead anyway', () => paGoAhead($))}{paChoice(`pa:cancel:${paNow.checkId}`, 'Cancel', () => paCancel($))}</Box>]
+          ? [paGoCancel(paNow.checkId)]
           : []),
       ]
 

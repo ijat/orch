@@ -673,7 +673,7 @@ class PaneOverrideSource(unittest.TestCase):
     def test_overrideargv_is_called_once_and_paGoAhead_has_one_caller(self):
         self.assertEqual(len(re.findall(r"\boverrideArgv\(", self.src)), 1)
         self.assertEqual(len(re.findall(r"\bpaGoAhead\(", self.src)), 2)    # its definition and the button
-        self.assertIn("paChoice(`pa:go:${c.id}`, 'Go ahead anyway', () => paGoAhead($))", self.src)
+        self.assertIn("paChoice(`pa:go:${id}`, 'Go ahead anyway', () => paGoAhead($))", self.src)    # in paGoCancel, the pair's one builder
 
     def test_the_pane_builds_no_reply_forget_send_or_ack(self):
         for word in ("'reply'", "'forget'", "'send'", "'--ack'", "'override'"):
