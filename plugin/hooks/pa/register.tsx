@@ -20,7 +20,7 @@ import {
   COMPACT_AFTER_MS, COMPACT_MIN_TOKENS, IDLE_MIN_FLOOR, PRIMER, ROLE_PATH, askText, taskPrompt, closeBlocker, parseIdleMin, permissionText, roleKey, rolePrompt,
   OPEN_DESCRIPTION, OPEN_SCHEMA, OPEN_TOOL, OPEN_TOOL_FULL, REFUSE_AGENT, REFUSE_LONG_ARGV, SEND_DESCRIPTION, SEND_SCHEMA, SEND_TOOL,
   SEND_TOOL_FULL, argvTooLongOnWindows, earlierNoticesLine, heldLine, noticeLine, openArgv, parseGate, parsePoll, parseTask, promptText, refusalFor, sendArgv,
-  toolResult, NO_TRIES, afterRefusal, refusalOf, undeliveredLine, undeliveredTaskLine,
+  toolResult, DOUBT_TRIES, NO_TRIES, PRIMER_STOPPED, ROLE_STOPPED, afterRefusal, refusalOf, undeliveredLine, undeliveredTaskLine,
 } from './lib'
 import type { Gate, Owner, Poll, Self, Tries, Verdict } from './lib'
 
@@ -58,6 +58,7 @@ let closeTried = false // a self-close of this idle period was tried
 let closing = false // `close --self` exited 0 or is running: the session is ending
 let confirmTries = 0
 let role: 'todo' | 'done' | 'skip' = 'todo' // the role text of an adopted agent, in this mod's life
+let roleTries: Tries = NO_TRIES // its refused submits: the DOUBT_TRIES-th one skips it (F6)
 
 // The first-task handshake (step 5).
 type ModeRun = { sid: string; mode: string; done?: (written: boolean) => void } // `done`: a delivery check waits on its own run
@@ -66,6 +67,7 @@ let modeRunning: ModeRun | null = null
 let modeDraining = false
 let modeWritten: ModeRun | null = null // the last mode a run wrote with exit 0 (per session id)
 let primerSent = false // the primer was submitted in this mod's life
+let primerTries: Tries = NO_TRIES // its refused submits: the DOUBT_TRIES-th one stops it for the mod's life (F6)
 let primerWait = false // the primer's turn has not ended
 let primerTurnSeen = false
 let primerTicks = 0 // ticks spent waiting for a primer whose turn never started
@@ -95,6 +97,7 @@ function resetSession(id: string) {
   closeTried = false
   confirmTries = 0
   role = 'todo'
+  roleTries = NO_TRIES
   nullTaken = false
   pendingTask = null
   delivering = null
@@ -227,7 +230,7 @@ async function deliver($: EngineInterface, id: string, poll: Poll) {
     submitting = false
   }
   if (!sent) {
-    refused.set(m.seq, await noteRefused($, d, before, why => undeliveredLine(m.seq, m.fromName, why)))
+    refused.set(m.seq, await noteRefused($, d, before, why => undeliveredLine(m.seq, m.fromName, why, poll.self !== null)))
     return
   }
   refused.delete(m.seq)
@@ -265,16 +268,21 @@ async function tick($: EngineInterface) {
     if (!known) flushEarly($, id)
     if (closing) return
     const self = poll.self
+    let step: Step = 'go'
     if (self !== null) {
       if (self.state === 'adopting') {
         await confirmAdoption($, id)
         return
       }
       if (self.origin === 'adopted' && !(await roleTextDone($, id, self))) return
-      if (!(await handshake($, id, self))) return
+      step = await handshake($, id, self)
+      if (step === 'wait') return
     }
-    await deliver($, id, poll)
-    if (self !== null && poll.message === null) await idleWork($, self, poll)
+    if (step === 'go') await deliver($, id, poll)
+    // A stopped item keeps the inbox waiting but not the idle work (F7): compaction goes on, and closeBlocker still refuses
+    // the close while the poll hands a message or a task waits on disk (step 4's conditions).
+    const stopped = poll.message !== null && refused.get(poll.message.seq)?.stopped === true
+    if (self !== null && (step === 'stuck' || poll.message === null || stopped)) await idleWork($, self, poll)
   } catch (err) {
     debug($, `tick failed: ${String(err)}`)
   } finally {
@@ -490,36 +498,51 @@ async function sendPrimer($: EngineInterface) {
   } finally {
     submitting = false
   }
-  if (sent) primerSent = true
-  else primerWait = false
+  if (sent) {
+    primerSent = true
+    return
+  }
+  primerWait = false
+  primerTries = afterRefusal(primerTries, 'doubt') // not checked, so a refusal has no verdict (F6)
+  if (primerTries.stopped) {
+    debug($, `the start-up check was refused ${DOUBT_TRIES} times; it is not submitted again in this mod's life`)
+    await notify($, PRIMER_STOPPED)
+  }
 }
 
-// True when the inbox may go on this tick. A fresh agent with a first task: the primer first (its turn makes the mode
-// known), then `take-task` on each tick while the class is known; nothing from the inbox before the task.
-async function handshake($: EngineInterface, id: string, self: Self): Promise<boolean> {
+// What this tick may do after the handshake: `go`, the inbox goes on; `wait`, nothing more this tick (a submit or a turn of
+// the handshake is in flight or due); `stuck`, the inbox waits behind a first task that no submit of this mod's life will
+// hand over (held with the class unknown after the start-up check, or stopped), but the idle work goes on (F7).
+type Step = 'go' | 'wait' | 'stuck'
+
+// A fresh agent with a first task: the primer first (its turn makes the mode known), then `take-task` on each tick while
+// the class is known; nothing from the inbox before the task.
+async function handshake($: EngineInterface, id: string, self: Self): Promise<Step> {
   if (pendingTask !== null) {
+    if (pendingTask.tries.stopped) return 'stuck'
     await submitTask($, self)
-    return false
+    return 'wait'
   }
   if (primerWait) {
     if (!primerTurnSeen && ++primerTicks > 8) primerWait = false // the primer never started a turn: stop waiting
-    return false
+    return 'wait'
   }
   if (!self.task) {
     // a fresh agent with no task has nothing to wait for
     if (self.state === 'starting' && reports.length === 0 && !draining) report($, ['--state=idle'])
-    return true
+    return 'go'
   }
-  if (turnRunning || submitting || modesBusy()) return false
+  if (turnRunning || submitting || modesBusy()) return 'wait'
   if (self.class === null) {
-    if (!primerSent && self.state === 'starting' && gateOn()) await sendPrimer($)
-    else if (primerSent && !nullTaken) {
+    const primerOver = primerSent || primerTries.stopped
+    if (!primerOver && self.state === 'starting' && gateOn()) await sendPrimer($)
+    else if (primerOver && !nullTaken) {
       nullTaken = true
       await takeTask($, id, self) // still unknown: held, and each root hears of it
-    }
-    return false
+    } else if (nullTaken) return 'stuck' // until the class is known: a prompt of the user's own reports it
+    return 'wait'
   }
-  return !(await takeTask($, id, self))
+  return (await takeTask($, id, self)) ? 'wait' : 'go'
 }
 
 // -- the managed session: adoption, role text, idle -------------------------------------------------
@@ -564,7 +587,14 @@ async function roleTextDone($: EngineInterface, id: string, self: Self): Promise
   } finally {
     submitting = false
   }
-  if (!sent) return false
+  if (!sent) {
+    roleTries = afterRefusal(roleTries, 'doubt') // not checked, so a refusal has no verdict (F6)
+    if (!roleTries.stopped) return false
+    role = 'skip' // guidance, not a gate: the inbox goes on, as for an unreadable file
+    debug($, `the role text was refused ${DOUBT_TRIES} times; it is skipped in this mod's life`)
+    await notify($, ROLE_STOPPED)
+    return false // the inbox goes on from the next tick
+  }
   role = 'done'
   try {
     await $.store.set(roleKey(id), true)
@@ -576,7 +606,7 @@ async function roleTextDone($: EngineInterface, id: string, self: Self): Promise
 
 // Once per idle period: the self-close when its conditions hold (read on this tick), else the compaction (D8).
 async function idleWork($: EngineInterface, self: Self, poll: Poll) {
-  const blocker = () => closeBlocker({ idle: idleSince !== null, turnRunning, questionOpen: questionOpen(), submitting, message: poll.message !== null, taskWaiting: self.task || pendingTask !== null, self })
+  const blocker = () => closeBlocker({ idle: idleSince !== null, turnRunning, questionOpen: questionOpen(), submitting, message: poll.message !== null, taskWaiting: self.task || (pendingTask !== null && !pendingTask.tries.stopped), self })
   if (idleSince === null || turnRunning) return
   const idle = (await $.clock.now()) - idleSince
   if (!closeTried && idle >= IDLE_MIN_FLOOR * 60_000 && blocker() === null) {
@@ -657,11 +687,13 @@ export async function startProjectAgents($: EngineInterface): Promise<void> {
   closing = false
   confirmTries = 0
   role = 'todo'
+  roleTries = NO_TRIES
   modeQueue.length = 0
   modeRunning = null
   modeDraining = false
   modeWritten = null
   primerSent = false
+  primerTries = NO_TRIES
   primerWait = false
   primerTurnSeen = false
   primerTicks = 0

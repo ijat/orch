@@ -395,11 +395,28 @@ const REFUSED_WORDS: Record<'rewritten' | 'doubt', string> = {
   doubt: `orch could not check it against this session's permission mode in ${DOUBT_TRIES} tries, or a hook refused it`,
 }
 
-// What the user is told, once, when the mod stops submitting a message: it stays queued and unacked (orch still lists it),
-// and the messages after it wait, since poll hands them out in order. A cause that has passed waits for the restart too.
-export const undeliveredLine = (seq: number, name: string, why: 'rewritten' | 'doubt') =>
-  `orch: message ${seq} from ${sanitize(name) || 'another session'} cannot be delivered here: ${REFUSED_WORDS[why]}. It stays queued, with later messages behind it; orch tries it again when this session restarts`
+// What the user can do about an item the mod stopped (F7): only the mod's next start tries it again. An agent's own idle
+// close is no restart (it closes the record), so the user is told the one way to restart it: a reopen resumes the same
+// session and its queued messages wait for it. A main session restarts when Claude Code resumes it.
+const AGENT_RETRY = 'only a restart of this session tries it again: close this tab, then have the session that owns this agent reopen it (orch_open, same repo and key)'
+const MAIN_RETRY = 'only a restart of this session tries it again: exit Claude Code and resume this session (claude --resume)'
 
-// The same for a first task. take-task deleted its file, so it lives in the mod's memory only and is gone at a restart.
+// What the user is told, once, when the mod stops submitting a message: it stays queued and unacked (orch still lists it),
+// and the messages after it wait, since poll hands them out in order. An agent does not close itself while a message is
+// queued (step 4: the poll handed no message), so it stays open until the user acts. A cause that has passed waits for
+// the restart too. `agent`: the session is a project agent (its poll names its own record).
+export const undeliveredLine = (seq: number, name: string, why: 'rewritten' | 'doubt', agent: boolean) =>
+  `orch: message ${seq} from ${sanitize(name) || 'another session'} cannot be delivered here: ${REFUSED_WORDS[why]}. It stays queued, with later messages behind it${agent ? ', and this agent does not close itself while it waits' : ''}; ${agent ? AGENT_RETRY : MAIN_RETRY}`
+
+// The same for a first task. take-task deleted its file, so it lives in the mod's memory only and is gone at a restart;
+// the inbox waits behind it until then, so a message sent again waits too.
 export const undeliveredTaskLine = (why: 'rewritten' | 'doubt') =>
-  `orch: the first task from the session that started this one cannot be handed over here: ${REFUSED_WORDS[why]}. orch will not try it again, later messages wait behind it, and the task is gone once this session restarts: ask that session to send it again`
+  `orch: the first task from the session that started this one cannot be handed over here: ${REFUSED_WORDS[why]}. orch will not try it again and later messages wait behind it until this session restarts, which loses the task: close this tab, then have that session reopen this agent (orch_open, same repo and key) and send the task again`
+
+// The start-up check and the role text carry no other session's text, so no delivery check judges them: every refused
+// submit (a hook that blocks it, another plugin's drop, a throw) counts as a doubt toward the same bound (F6).
+export const PRIMER_STOPPED =
+  `orch: the start-up check of this project agent was refused ${DOUBT_TRIES} times (a hook or another plugin may block prompts), so its first task stays held and later messages wait behind it; ${AGENT_RETRY}`
+
+export const ROLE_STOPPED =
+  `orch: orch's role text for project agents was refused ${DOUBT_TRIES} times (a hook or another plugin may block prompts), so this agent goes on without it and its messages are delivered; ${AGENT_RETRY}, even when the cause has passed`

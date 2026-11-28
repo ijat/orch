@@ -5,7 +5,7 @@ import { SLOW_TEST_MS, test } from './fixtures/budget'
 
 import {
   PRIMER, closeBlocker, OPEN_DESCRIPTION, OPEN_SCHEMA, OPEN_TOOL_FULL, REFUSE_AGENT, REFUSE_NO_TERMINAL, REFUSE_OFF, SEND_DESCRIPTION, SEND_SCHEMA, SEND_TOOL_FULL,
-  header, parseGate, parsePoll, sanitize, taskPrompt, toolResult, DOUBT_TRIES, NO_TRIES, afterRefusal, refusalOf, undeliveredLine, undeliveredTaskLine,
+  header, parseGate, parsePoll, sanitize, taskPrompt, toolResult, DOUBT_TRIES, NO_TRIES, afterRefusal, refusalOf, undeliveredLine, undeliveredTaskLine, PRIMER_STOPPED, ROLE_STOPPED,
 } from '../hooks/pa/lib'
 import type { CloseFacts, PollMessage, Verdict } from '../hooks/pa/lib'
 
@@ -1544,7 +1544,7 @@ test('S1, F5: a prompt another plugin rewrote is blocked, not acked, and not sub
   expect(polls(w)).toHaveLength(1) // no verdict poll: the text alone decided
   expect(acks(w)).toEqual([])
   expect(w.notes).toEqual([
-    'orch: message 3 from main session cannot be delivered here: Claude Code received a different text than orch submitted (another plugin may rewrite prompts), so orch could not check it. It stays queued, with later messages behind it; orch tries it again when this session restarts',
+    'orch: message 3 from main session cannot be delivered here: Claude Code received a different text than orch submitted (another plugin may rewrite prompts), so orch could not check it. It stays queued, with later messages behind it; only a restart of this session tries it again: exit Claude Code and resume this session (claude --resume)',
   ])
   for (let i = 0; i < 4; i++) await tick(w)
   expect(polls(w)).toHaveLength(5) // polled on every tick: it stays queued
@@ -1652,9 +1652,11 @@ test('F5: what a refused delivery counts toward, and the one line the user is to
   expect([DOUBT_TRIES, t]).toEqual([3, { doubts: 3, stopped: true }])
   expect(afterRefusal(t, 'doubt')).toBe(t)
   expect(afterRefusal(t, 'rewritten')).toBe(t)
-  expect(undeliveredLine(5, 'lib\n‮: general', 'doubt')).toBe("orch: message 5 from lib: general cannot be delivered here: orch could not check it against this session's permission mode in 3 tries, or a hook refused it. It stays queued, with later messages behind it; orch tries it again when this session restarts")
-  expect(undeliveredLine(5, '\u0007', 'rewritten')).toMatch(/^orch: message 5 from another session cannot be delivered here: Claude Code received a different text than orch submitted/)
-  expect(undeliveredTaskLine('doubt')).toBe("orch: the first task from the session that started this one cannot be handed over here: orch could not check it against this session's permission mode in 3 tries, or a hook refused it. orch will not try it again, later messages wait behind it, and the task is gone once this session restarts: ask that session to send it again")
+  expect(undeliveredLine(5, 'lib\n‮: general', 'doubt', false)).toBe("orch: message 5 from lib: general cannot be delivered here: orch could not check it against this session's permission mode in 3 tries, or a hook refused it. It stays queued, with later messages behind it; only a restart of this session tries it again: exit Claude Code and resume this session (claude --resume)")
+  // F7: an agent's line says it does not close itself meanwhile, and how the user restarts it
+  expect(undeliveredLine(5, 'lib: general', 'doubt', true)).toBe("orch: message 5 from lib: general cannot be delivered here: orch could not check it against this session's permission mode in 3 tries, or a hook refused it. It stays queued, with later messages behind it, and this agent does not close itself while it waits; only a restart of this session tries it again: close this tab, then have the session that owns this agent reopen it (orch_open, same repo and key)")
+  expect(undeliveredLine(5, '\u0007', 'rewritten', false)).toMatch(/^orch: message 5 from another session cannot be delivered here: Claude Code received a different text than orch submitted/)
+  expect(undeliveredTaskLine('doubt')).toBe("orch: the first task from the session that started this one cannot be handed over here: orch could not check it against this session's permission mode in 3 tries, or a hook refused it. orch will not try it again and later messages wait behind it until this session restarts, which loses the task: close this tab, then have that session reopen this agent (orch_open, same repo and key) and send the task again")
 })
 
 test('F5: a submit refused with no verdict is tried again, at most 3 times in the mod\'s life; then the user is told once', async ($, on) => {
@@ -1677,7 +1679,7 @@ test('F5: a submit refused with no verdict is tried again, at most 3 times in th
   await tick(w)
   expect(w.submits).toHaveLength(3)
   expect(w.blocks).toHaveLength(2)
-  expect(w.notes).toEqual([undeliveredLine(3, 'main session', 'doubt')])
+  expect(w.notes).toEqual([undeliveredLine(3, 'main session', 'doubt', false)])
   w.engine = () => 'auto' // all would be well now: it waits for the mod's next start all the same
   w.submit = text => ({ text })
   for (let i = 0; i < 3; i++) await tick(w)
@@ -1756,7 +1758,7 @@ test('F5: a first task Claude Code received changed is not submitted again in th
   expect(w.submits[0]).toContain('do the thing')
   expect(w.blocks).toHaveLength(1)
   expect(w.notes).toEqual([
-    'orch: the first task from the session that started this one cannot be handed over here: Claude Code received a different text than orch submitted (another plugin may rewrite prompts), so orch could not check it. orch will not try it again, later messages wait behind it, and the task is gone once this session restarts: ask that session to send it again',
+    'orch: the first task from the session that started this one cannot be handed over here: Claude Code received a different text than orch submitted (another plugin may rewrite prompts), so orch could not check it. orch will not try it again and later messages wait behind it until this session restarts, which loses the task: close this tab, then have that session reopen this agent (orch_open, same repo and key) and send the task again',
   ])
   for (let i = 0; i < 3; i++) await tick(w)
   expect(w.submits).toHaveLength(1) // neither the task again nor the message behind it
@@ -1775,4 +1777,98 @@ test('F5: a printed task refused with no verdict is tried at most 3 times, then 
   expect(w.submits.every(t => t.endsWith('\n\ndo the thing'))).toBe(true)
   expect(w.notes).toEqual([undeliveredTaskLine('doubt')])
   expect(acks(w)).toEqual([])
+})
+
+// -- F6, F7: the start-up texts get the same bound; a stopped item does not stop the idle work ----------------------
+
+test('F6: the bound\'s notices for the start-up check and the role text say what goes on and how to retry', () => {
+  expect(PRIMER_STOPPED).toBe("orch: the start-up check of this project agent was refused 3 times (a hook or another plugin may block prompts), so its first task stays held and later messages wait behind it; only a restart of this session tries it again: close this tab, then have the session that owns this agent reopen it (orch_open, same repo and key)")
+  expect(ROLE_STOPPED).toBe("orch: orch's role text for project agents was refused 3 times (a hook or another plugin may block prompts), so this agent goes on without it and its messages are delivered; only a restart of this session tries it again: close this tab, then have the session that owns this agent reopen it (orch_open, same repo and key), even when the cause has passed")
+})
+
+test('F6: a primer refused 3 times is not submitted again in the mod\'s life; take-task runs once so the roots hear; told once', async ($, on) => {
+  const { w, h } = fresh(on, { inbox: [{ seq: 2 }] })
+  w.submit = () => ({ drop: 'a UserPromptSubmit hook blocked it' })
+  await start($, w)
+  for (let i = 0; i < 8; i++) await tick(w)
+  expect(w.submits).toEqual([PRIMER, PRIMER, PRIMER])
+  expect(w.notes.filter(t => t !== PRIMER_STOPPED && !t.includes('earlier'))).toEqual([])
+  expect(w.notes.filter(t => t === PRIMER_STOPPED)).toHaveLength(1)
+  expect(takes(w)).toHaveLength(1) // the class stays unknown: held, and the roots hear of it once
+  expect(h.task).toBe(true)
+  expect(acks(w)).toEqual([]) // the message waits behind the task
+  await start($, w) // the mod's next start tries again
+  await tick(w)
+  expect(w.submits.length).toBeGreaterThan(3)
+  expect(w.submits.every(t => t === PRIMER)).toBe(true)
+})
+
+test('F6: a role text refused 3 times is skipped for the mod\'s life: told once, no store key, the inbox goes on', async ($, on) => {
+  const w = world(on)
+  w.files.set(ROLE_FILE, 'ROLE TEXT')
+  w.poll = () => pollOut({ me: { origin: 'adopted' }, inbox: [{ seq: 1 }] })
+  w.submit = text => (text.startsWith(ROLE_LEAD) ? { drop: 'blocked by a hook' } : { text })
+  await start($, w)
+  for (let i = 0; i < 3; i++) await tick(w)
+  expect(w.submits.filter(t => t.startsWith(ROLE_LEAD))).toHaveLength(3)
+  expect(w.notes.filter(t => t === ROLE_STOPPED)).toHaveLength(1)
+  expect(acks(w)).toEqual([])
+  await tick(w)
+  expect(w.submits.at(-1)).toMatch(/^\[orch\] Message 1/)
+  expect(acks(w)).toEqual(['--ack=1'])
+  for (let i = 0; i < 3; i++) await tick(w)
+  expect(w.submits.filter(t => t.startsWith(ROLE_LEAD))).toHaveLength(3)
+  expect(w.notes.filter(t => t === ROLE_STOPPED)).toHaveLength(1)
+  expect(w.store.has(`pa-role:${SID}`)).toBe(false)
+})
+
+test('F7: an agent\'s stopped message does not stop its compaction; it keeps the agent from closing itself; its line says so', async ($, on) => {
+  const w = world(on)
+  w.poll = () => pollOut({ me: {}, inbox: [{ seq: 1 }] })
+  w.submit = () => ({ drop: 'refused by another hook' })
+  w.setting = () => ok('5\n')
+  await start($, w)
+  for (let i = 0; i < 4; i++) await tick(w)
+  expect(w.submits).toHaveLength(3)
+  expect(w.notes.filter(t => t.includes('cannot be delivered'))).toEqual([undeliveredLine(1, 'main session', 'doubt', true)])
+  await turn($, w)
+  await idleFor(w, 136_000)
+  expect(w.compacts).toBe(1)
+  expect(reported(w).at(-1)).toBe('--compacted')
+  await idleFor(w, 6 * 60_000)
+  expect(closes(w)).toEqual([]) // the poll hands a message: step 4's close condition
+  expect(w.submits).toHaveLength(3)
+  expect(acks(w)).toEqual([])
+})
+
+test('F7: a stopped first task does not stop the idle work: the agent compacts and closes itself', async ($, on) => {
+  const { w, h } = fresh(on, { cls: 'prompting' })
+  w.submit = () => ({ drop: 'no' })
+  w.setting = () => ok('5\n')
+  await start($, w)
+  for (let i = 0; i < 4; i++) await tick(w)
+  expect(w.notes.filter(t => t === undeliveredTaskLine('doubt'))).toHaveLength(1)
+  h.state = 'idle'
+  await turn($, w)
+  await idleFor(w, 136_000)
+  expect(w.compacts).toBe(1)
+  await idleFor(w, 4 * 60_000)
+  expect(closes(w)).toEqual([['project-agents', 'close', AGENT, '--self']])
+  expect(w.submits).toHaveLength(3)
+})
+
+test('F7: a first task held while the class stays unknown does not stop compaction; it keeps the agent from closing', async ($, on) => {
+  const { w } = fresh(on, { inbox: [{ seq: 2 }], held: true })
+  w.setting = () => ok('5\n')
+  await start($, w)
+  await tick(w)
+  expect(w.submits).toEqual([PRIMER])
+  await turn($, w, 'p1') // the primer's turn; no event reached the listener: the class stays unknown
+  await tick(w)
+  expect(takes(w)).toHaveLength(1)
+  await idleFor(w, 136_000)
+  expect(w.compacts).toBe(1)
+  await idleFor(w, 6 * 60_000)
+  expect(closes(w)).toEqual([])
+  expect(w.submits).toEqual([PRIMER])
 })
