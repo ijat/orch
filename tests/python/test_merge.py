@@ -8,6 +8,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import types
 import unittest
 from unittest import mock
 
@@ -18,7 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "plugin"
 import pa_testbase as pb  # noqa: E402
 import test_core as core  # noqa: E402
 from orchlib import merge, pa_gate, policy, status as st  # noqa: E402
-from orchlib.paths import OrchError  # noqa: E402
+from orchlib.paths import OrchError, is_link, link_dir  # noqa: E402
 
 T = "myapp/add-login"
 # the test's own list (merge.FORBIDDEN is checked against it, not the other way round)
@@ -504,6 +505,63 @@ class TestMergeAndCleanup(GitBase):
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("development copy: set ORCH_DIR", r.stderr)
         self.assertEqual(self.tip("main"), self.git(self.repo, "rev-parse", "HEAD"))
+
+
+class TestCleanupLeftovers(core.Base):
+    """do_cleanup after `git worktree remove` said done but left the worktree's links (Git for Windows). Git is mocked:
+    it answers done and removes nothing, so what goes is what do_cleanup itself sweeps."""
+
+    def setUp(self):
+        core.Base.setUp(self)
+        self.target = os.path.join(self.tmp, "target")
+        os.makedirs(self.target)
+        self.write(os.path.join(self.target, "keep.md"), "keep\n")
+        self.wt = os.path.join(self.tmp, "repo", ".claude", "worktrees", "orch-x")
+        os.makedirs(os.path.join(self.wt, "docs"))
+        link_dir(self.target, os.path.join(self.wt, ".agent"))
+        link_dir(self.target, os.path.join(self.wt, "docs", "notes"))
+        self.ctx = types.SimpleNamespace(repo=os.path.join(self.tmp, "repo"), wt=self.wt, branch="orch/x", slug="x")
+        self.calls = []
+
+    def write(self, path, text):
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+
+    def cleanup(self):
+        def fake_git(path, *args, **kw):
+            self.calls.append(args)
+            return merge.Res(0, "", "")
+        warnings = []
+        with mock.patch.object(merge, "git", side_effect=fake_git):
+            ok = merge.do_cleanup(self.ctx, "abc1234", warnings)
+        self.assertEqual(self.calls, [("worktree", "remove", self.ctx.wt), ("branch", "-d", "orch/x"),
+                                      ("worktree", "list", "--porcelain")])
+        self.assertEqual(os.listdir(self.target), ["keep.md"])    # a link is removed, never followed
+        return ok, warnings
+
+    def test_links_and_the_folders_left_empty_go_without_a_warning(self):
+        ok, warnings = self.cleanup()
+        self.assertTrue(ok)
+        self.assertEqual(warnings, [])
+        self.assertFalse(os.path.lexists(self.wt))
+
+    def test_a_real_file_stays_with_its_folders_and_is_warned_once(self):
+        self.write(os.path.join(self.wt, "docs", "mine.txt"), "mine\n")
+        ok, warnings = self.cleanup()
+        self.assertEqual(warnings, ["%s is no longer a worktree but could not be removed" % self.wt])
+        self.assertEqual(os.listdir(self.wt), ["docs"])
+        self.assertEqual(os.listdir(os.path.join(self.wt, "docs")), ["mine.txt"])
+
+    def test_a_worktree_path_that_is_itself_a_link_is_not_entered(self):
+        other = os.path.join(self.tmp, "other")
+        os.makedirs(os.path.join(other, "empty"))
+        linked = os.path.join(self.tmp, "linked")
+        link_dir(other, linked)
+        self.ctx.wt = linked
+        ok, warnings = self.cleanup()
+        self.assertEqual(warnings, ["%s is no longer a worktree but could not be removed" % linked])
+        self.assertTrue(os.path.isdir(os.path.join(other, "empty")))
+        self.assertTrue(is_link(linked))
 
 
 class TestReviewAndGate(GitBase):

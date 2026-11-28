@@ -15,7 +15,7 @@ from . import flow
 from . import journal as jr
 from . import policy as pol
 from . import status as st
-from .paths import OrchError, TaskLock, agent_key, refresh_index, task_names, warn_stderr, write_atomic, require_write_allowed, now
+from .paths import OrchError, TaskLock, agent_key, refresh_index, sweep_links, task_names, warn_stderr, write_atomic, require_write_allowed, now
 
 # -- git layer -----------------------------------------------------------------------------------
 
@@ -720,6 +720,10 @@ def do_cleanup(ctx, sha, warnings):
         r = git(ctx.repo, "worktree", "remove", ctx.wt)
         if r.ok:
             removed = True
+            if os.path.lexists(ctx.wt):             # Git for Windows: the links it leaves (.agent, docs)
+                sweep_links(ctx.wt)
+                if os.path.lexists(ctx.wt):
+                    warnings.append("%s is no longer a worktree but could not be removed" % ctx.wt)
         else:
             ok = False
             warnings.append("worktree not removed: %s" % first_lines(r, 2))
