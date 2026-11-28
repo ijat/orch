@@ -133,7 +133,7 @@ const INDEX_RAN: Ran = { exitCode: 0, stdout: JSON.stringify(INDEX), stderr: '' 
 // The engine beneath the plugin: env, cwd, the command, panes, and `orch status` itself.
 // `env` replaces the environment.
 // Moving the mock clock (animation ticks, polls) is CPU-bound work, so every test here runs with the budget of
-// fixtures/budget.ts, not the kit's 5 s; the two that take ~2 s alone carry SLOW_TEST_MS.
+// fixtures/budget.ts, not the kit's 5 s; three (~1.5 to ~4 s alone) carry SLOW_TEST_MS.
 // The CLI runs from the plugin's own bin: the mod reads its root from `$.plugin.root`, which in these tests is the plugin
 // dir above this file (nothing is written down, so a checkout anywhere passes).
 const PLUGIN_ROOT = import.meta.dir.replace(/\\/g, '/').replace(/\/tests$/, '')
@@ -1165,9 +1165,16 @@ test('actions: a clash shows its facts, and Cancel drops the action and runs not
   await h.ui.unmount()
 })
 
-test('actions: a clash older than ten minutes still offers Go ahead anyway and Cancel; after Cancel another press runs', async ($, on) => {
+// The person is away for 15 minutes: the pane stays open and is polled (every 8 s), but is not drawn, and is drawn again on return.
+// Drawn throughout, the 7,500 spinner frames (120 ms) on the way would each be a full redraw: ~25 s of a 30 s budget, so a loaded
+// machine timed it out. Not drawn, the test takes ~4 s alone, so it carries SLOW_TEST_MS (fixtures/budget.ts).
+test('actions: a clash older than ten minutes still offers Go ahead anyway and Cancel; after Cancel another press runs', { timeoutMs: SLOW_TEST_MS }, async ($, on) => {
   const { w, clock, h, press, tick, texts } = await clashPane($, on, 'wait')
+  const read = readsOf(w).checks
+  await h.ui.unmount()
   await clock.advance(15 * 60000)
+  expect(readsOf(w).checks - read).toBeGreaterThanOrEqual(112) // every 8 s poll still ran, and read the checks, while not drawn
+  h.ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await tick()
   expect((await texts()).includes('Clash: stop dark-glass')).toBe(true)
   expect((await h.ui.find({ type: 'Button', key: `pa:go:${CK}` }))?.text).toBe('Go ahead anyway')
