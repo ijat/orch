@@ -236,8 +236,8 @@ test('the two tool descriptions are each under 1,500 characters and say what the
 })
 
 test('the gate and poll answers are read strictly', () => {
-  expect(parseGate('{"v":1,"value":"auto","why":null}')).toEqual({ on: true, value: 'auto', why: null })
-  expect(parseGate('{"v":1,"value":"off","why":"no-terminal"}')).toEqual({ on: false, value: 'off', why: 'no-terminal' })
+  expect(parseGate('{"v":1,"value":"auto","why":null}')).toEqual({ on: true, value: 'auto', why: null, detail: null, setting: null })
+  expect(parseGate('{"v":1,"value":"off","why":"no-terminal"}')).toEqual({ on: false, value: 'off', why: 'no-terminal', detail: null, setting: null })
   for (const bad of ['', 'x', '[]', '{}', '{"v":2,"value":"auto"}', '{"v":1,"value":"AUTO"}', '{"v":1,"value":1}', '{"value":"auto"}']) expect(parseGate(bad)).toBeNull()
   expect(parsePoll('{"inbox":[],"notices":[],"held":[]}')).toEqual({ message: null, notices: [], held: [], self: null, mode: null })
   expect(parsePoll('{"inbox":[],"notices":[],"held":[],"mode":"auto"}')!.mode).toBe('auto')
@@ -245,7 +245,7 @@ test('the gate and poll answers are read strictly', () => {
   for (const bad of ['', '[]', '{}', '{"inbox":{},"notices":[],"held":[]}', '{"inbox":[],"notices":[]}']) expect(parsePoll(bad)).toBeNull()
   // an inbox entry without its shape is no message; a notice or held entry without its shape is left out
   const odd = parsePoll(JSON.stringify({ inbox: [{ seq: 'x' }], notices: [{ seq: 1 }, null, { seq: 2, text: 't' }], held: [{ seq: 1 }, { seq: 2, reason: 'class' }] }))
-  expect(odd).toEqual({ message: null, notices: [{ seq: 2, name: '', text: 't' }], held: [{ seq: 2, name: '', reason: 'class' }], self: null, mode: null })
+  expect(odd).toEqual({ message: null, notices: [{ seq: 2, name: '', text: 't', kind: '', at: null }], held: [{ seq: 2, name: '', reason: 'class' }], self: null, mode: null })
   expect(toolResult(5, '', 'not a pair\n')).toBe("exit 5\nnot a pair\nThis session and that one are not a pair of orch's, so orch will not carry the message. Use no other route (no SendMessage, no Bash, no file).")
   expect(toolResult(0, '{"use":"agent"}\n', '')).toBe('exit 0\n{"use":"agent"}')
 })

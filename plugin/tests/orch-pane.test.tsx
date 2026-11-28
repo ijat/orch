@@ -99,6 +99,12 @@ type World = {
   doctorRuns: { argv: string[]; timeoutMs: unknown }[]; doctor: Ran; doctorFixed: Ran; doctorHang?: Promise<void>
   // Paths `fs.exists` finds (the orch-index candidates), and what `uname -sm` prints (null: it fails).
   files: Set<string>; uname: string | null
+  // The Project agents card (M5). `pa` unset: every `project-agents` call exits 1 and nothing is recorded (the worlds that
+  // do not look at the card). Set: those calls and `setting get project_agent*` are answered from it and recorded in
+  // `paRuns` (argv from `project-agents` or `setting` on, the project-agents mod's own tick included; the pane's poll has
+  // `--session <id>` apart, the mod's `--session=<id>`). `gitRuns`: the repo read; `gitOut` null: git fails.
+  pa?: { gate: Ran; list: Ran; poll: Ran; checks: Ran; settings: Record<string, string> }
+  paRuns: string[][]; paFull: string[][]; gitRuns: string[][]; gitOut: string | null
 }
 
 const INDEX: IndexStatus = {
@@ -134,6 +140,7 @@ function world(on: On, result: Ran = { exitCode: 0, stdout: OUTPUT, stderr: '' }
     changes: [], changed: { exitCode: 0, stdout: 'Q1 changed', stderr: '' }, onChange: () => {}, idRuns: [], toasts: [], wakes: [], notes: [], tools: [], compacts: [], compactFails: 0, order: [], settingRuns: [], mythos: 'off', docsRuns: [], agentDocs: 'off', docsOut: 'orch docs enable: done', memoryRuns: [], memoryLocal: 'unset', memoryGlobal: 'unset',
     doctorRuns: [], doctor: { exitCode: 0, stdout: '', stderr: '' }, doctorFixed: { exitCode: 0, stdout: '', stderr: '' },
     files: new Set(['/home/u/.claude/orch-data/bin/orch-index', 'C:/home/u/.claude/orch-data/bin/orch-index.exe']), uname: 'Darwin arm64\n',
+    paRuns: [], paFull: [], gitRuns: [], gitOut: '/proj/.git\n',
   }
   mock.env(on, env)
   // A test host that is not Windows resolves `C:/…` against the working directory: compare from the drive letter on.
@@ -150,9 +157,31 @@ function world(on: On, result: Ran = { exitCode: 0, stdout: OUTPUT, stderr: '' }
       : [],
   }))
   on('process.run', (_, e) => {
-    // The project-agents mod's own tick (its `gate` read, every 8 s) is not the pane's poll: it fails here, and is not counted.
+    const out = (ran: Ran) => ({ value: { ...ran, isStdoutTruncated: false, isStderrTruncated: false } })
+    // The pane's repo read (`git -C <cwd> rev-parse …`).
+    if (e.argv[0] === 'git') {
+      w.gitRuns.push([...e.argv])
+      return out({ exitCode: w.gitOut === null ? 128 : 0, stdout: w.gitOut ?? '', stderr: w.gitOut === null ? 'fatal: not a git repository' : '' })
+    }
+    // The project-agents mod's own tick (its `gate` read, every 8 s) is not the pane's poll: with no `pa` it fails here, and is not counted.
     if (e.argv.includes('project-agents')) {
-      return { value: { exitCode: 1, stdout: '', stderr: 'no gate here', isStdoutTruncated: false, isStderrTruncated: false } }
+      if (!w.pa) return out({ exitCode: 1, stdout: '', stderr: 'no gate here' })
+      const args = e.argv.slice(e.argv.indexOf('project-agents'))
+      w.paRuns.push(args)
+      w.paFull.push([...e.argv])
+      if (args[1] === 'gate') return out(w.pa.gate)
+      if (args[1] === 'list') return out(w.pa.list)
+      if (args[1] === 'check' && args[2] === 'list') return out(w.pa.checks)
+      // the project-agents mod's own poll (`--session=<id>`) has nothing to say; the pane's is `--session <id>`
+      if (args[1] === 'poll') return out(args.some(a => a.startsWith('--session=')) ? { exitCode: 0, stdout: '{"inbox":[],"notices":[],"held":[]}', stderr: '' } : w.pa.poll)
+      return out({ exitCode: 1, stdout: '', stderr: `orch: no answer for ${args.join(' ')}` })
+    }
+    if (w.pa && e.argv.includes('setting') && /^project_agent/.test(e.argv[e.argv.indexOf('setting') + 2] ?? '')) {
+      const args = e.argv.slice(e.argv.indexOf('setting'))
+      w.paRuns.push(args)
+      w.paFull.push([...e.argv])
+      const value = w.pa.settings[args[2]!]
+      return out(value === undefined ? { exitCode: 1, stdout: '', stderr: 'orch: no such setting' } : { exitCode: 0, stdout: `${value}\n`, stderr: '' })
     }
     if (e.argv[0] === 'uname') {
       return { value: { exitCode: w.uname === null ? 1 : 0, stdout: w.uname ?? '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
@@ -454,6 +483,172 @@ test('a finished turn refreshes the open pane', async ($, on) => {
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't2', reason: 'answer' })
   await clock.settle()
   expect(w.runs.length).toBe(2)
+})
+
+// -- the Project agents card's reads (M5 step 2) ---------------------------------------------------------
+
+const PA_ME = '33333333-3333-4333-8333-333333333333'
+const paOk = (value: unknown): Ran => ({ exitCode: 0, stdout: typeof value === 'string' ? value : JSON.stringify(value), stderr: '' })
+const paGate = (value: 'auto' | 'offer' | 'off', why: 'setting' | 'no-terminal' | null = null): Ran =>
+  paOk({ v: 1, value, setting: value === 'off' && why === 'no-terminal' ? 'auto' : value, stored: true, terminal: why === 'no-terminal' ? null : 'luneterm', why, detail: why === 'no-terminal' ? 'LUNETERM_BIN is not set' : null })
+
+// A world whose `project-agents` answers come from `w.pa`; the session id is a UUID.
+function paWorld(on: On, sessionId: string | null = PA_ME) {
+  on('session.id', () => { if (sessionId === null) throw new Error('no session id'); return { value: sessionId } })
+  const clock = mock.clock(on, { now: NOW })
+  const w = world(on)
+  w.pa = {
+    gate: paGate('auto'), list: paOk({ v: 1, sessions: 'ok', agents: [], unmanaged: [], unreadable: [] }),
+    poll: paOk({ inbox: [], notices: [], held: [] }), checks: paOk({ v: 1, checks: [], unreadable: [] }),
+    settings: { project_agents: 'auto', project_agents_max: '6', project_agent_idle_min: '30' },
+  }
+  return { w, clock }
+}
+// What the pane itself ran: the project-agents mod's tick adds its own `gate` and `poll --session=<id>` to `paRuns`.
+const paneRuns = (w: World) => w.paRuns.filter(a => !a.some(x => x.startsWith('--session=')))
+const startsWith = (argv: string[], ...words: string[]) => words.every((word, i) => argv[i] === word)
+const verbCount = (w: World, ...words: string[]) => paneRuns(w).filter(a => startsWith(a, ...words)).length
+const readsOf = (w: World) => ({
+  gate: verbCount(w, 'project-agents', 'gate'), list: verbCount(w, 'project-agents', 'list'), poll: verbCount(w, 'project-agents', 'poll'),
+  checks: verbCount(w, 'project-agents', 'check', 'list'), settings: verbCount(w, 'setting'),
+})
+
+test('card reads, gate on: list, poll and check list beside the gate, each tick, with their exact argv', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  await start($, clock)
+  // the first read (pane start): the gate, the three answers, and the three settings once
+  expect(paneRuns(w).filter(a => a[0] === 'project-agents' && a[1] !== 'gate')).toEqual([
+    ['project-agents', 'list', '--json'],
+    ['project-agents', 'poll', '--session', PA_ME, '--json'],
+    ['project-agents', 'check', 'list', '--json'],
+  ].sort((x, y) => paneRuns(w).findIndex(a => a.join() === x.join()) - paneRuns(w).findIndex(a => a.join() === y.join())))
+  expect(paneRuns(w).filter(a => a[0] === 'setting')).toEqual([
+    ['setting', 'get', 'project_agents'], ['setting', 'get', 'project_agents_max'], ['setting', 'get', 'project_agent_idle_min'],
+  ])
+  expect(w.gitRuns).toEqual([['git', '-C', '/proj', 'rev-parse', '--path-format=absolute', '--git-common-dir']])
+  w.paRuns.length = 0
+  await clock.advance(8000)
+  const one = readsOf(w)
+  expect(one).toMatchObject({ list: 1, poll: 1, checks: 1, settings: 0 })
+  expect(one.gate).toBeGreaterThanOrEqual(1)
+  await clock.advance(8000)
+  expect(readsOf(w)).toMatchObject({ list: 2, poll: 2, checks: 2, settings: 0 })
+  // never `--ack`, a reply, or any other verb
+  const all = w.paRuns.flat()
+  for (const word of ['--ack', 'reply', 'override', 'forget', 'send', 'close', 'open', 'adopt', 'release', 'focus']) expect(all).not.toContain(word)
+  expect(w.gitRuns).toHaveLength(1) // the repo is read at start, not per tick
+})
+
+test('card reads, gate off: only the gate runs, each tick', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.pa!.gate = paGate('off', 'setting')
+  await start($, clock)
+  await clock.advance(8000)
+  await clock.advance(8000)
+  expect(w.paRuns.length).toBeGreaterThan(0)
+  expect(w.paRuns.every(a => startsWith(a, 'project-agents', 'gate'))).toBe(true)
+})
+
+const GATE_ONLY: [string, (w: World) => void][] = [
+  ['fails', w => { w.pa!.gate = { exitCode: 1, stdout: '', stderr: 'orch: broken' } }],
+  ['is not JSON', w => { w.pa!.gate = paOk('not json') }],
+  ['has a bad value', w => { w.pa!.gate = paOk({ v: 1, value: 'sometimes' }) }],
+  ['says no terminal', w => { w.pa!.gate = paGate('off', 'no-terminal') }],
+]
+for (const [what, make] of GATE_ONLY) {
+  test(`card reads: a gate that ${what}: only the gate runs`, async ($, on) => {
+    const { w, clock } = paWorld(on)
+    make(w)
+    await start($, clock)
+    await clock.advance(8000)
+    expect(paneRuns(w).length).toBeGreaterThan(0)
+    expect(paneRuns(w).every(a => startsWith(a, 'project-agents', 'gate'))).toBe(true)
+  })
+}
+
+for (const [label, id] of [['not a UUID', 'sess-1'], ['upper case', 'ABCDEFAB-1111-4111-8111-111111111111'], ['missing', null]] as const) {
+  test(`card reads: a session id that is ${label}: only the gate runs`, async ($, on) => {
+    const { w, clock } = paWorld(on, id)
+    await start($, clock)
+    await clock.advance(8000)
+    expect(paneRuns(w).length).toBeGreaterThan(0)
+    expect(paneRuns(w).every(a => startsWith(a, 'project-agents', 'gate'))).toBe(true)
+  })
+}
+
+test('card reads: nothing from the card runs while the pane is closed or waits undrawn', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  await start($, clock)
+  w.paneOpen = false
+  w.paRuns.length = 0
+  await clock.advance(16000)
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await clock.settle()
+  // the project-agents mod's own tick still reads its gate; the card's list, poll and check list do not run
+  expect(readsOf(w)).toMatchObject({ list: 0, poll: 0, checks: 0, settings: 0 })
+  w.paneOpen = true
+  w.placed = false
+  await clock.advance(16000)
+  expect(readsOf(w)).toMatchObject({ list: 0, poll: 0, checks: 0 })
+  w.placed = true
+  await clock.advance(8000)
+  expect(readsOf(w)).toMatchObject({ list: 1, poll: 1, checks: 1 })
+})
+
+test('card reads: a finished turn reads them at once', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  await start($, clock)
+  w.paRuns.length = 0
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await clock.settle()
+  expect(readsOf(w)).toMatchObject({ list: 1, poll: 1, checks: 1, settings: 0 })
+})
+
+test('card reads: the settings are read when the gate first reads on, not again until it turns off and on', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.pa!.gate = paGate('off', 'setting')
+  await start($, clock)
+  expect(readsOf(w)).toMatchObject({ list: 0, settings: 0 })
+  w.pa!.gate = paGate('auto')
+  await clock.advance(8000)
+  expect(readsOf(w)).toMatchObject({ list: 1, poll: 1, checks: 1, settings: 3 })
+  await clock.advance(8000)
+  expect(readsOf(w)).toMatchObject({ list: 2, settings: 3 })
+  w.pa!.gate = paGate('off', 'setting')
+  await clock.advance(8000)
+  expect(readsOf(w)).toMatchObject({ list: 2, settings: 3 })
+  w.pa!.gate = paGate('offer')
+  await clock.advance(8000)
+  expect(readsOf(w)).toMatchObject({ list: 3, settings: 6 })
+})
+
+test('card reads: one failing read does not stop the others', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.pa!.list = { exitCode: 1, stdout: '', stderr: 'orch: cannot read the project agent store' }
+  w.pa!.checks = paOk('{"v":1}')
+  await start($, clock)
+  w.paRuns.length = 0
+  await clock.advance(8000)
+  expect(readsOf(w)).toMatchObject({ list: 1, poll: 1, checks: 1 })
+})
+
+test('card reads: the repo read fails quietly', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.gitOut = null
+  await start($, clock)
+  expect(w.gitRuns).toEqual([['git', '-C', '/proj', 'rev-parse', '--path-format=absolute', '--git-common-dir']])
+  expect(readsOf(w)).toMatchObject({ list: 1 })
+})
+
+test('card reads on Windows run orch through python', async ($, on) => {
+  on('session.id', () => ({ value: PA_ME }))
+  const clock = mock.clock(on, { now: NOW })
+  const w = world(on, undefined, { OS: 'Windows_NT', USERPROFILE: 'C:\\home\\u', HOME: '/c/home/u' })
+  w.pa = { gate: paGate('auto'), list: paOk({ v: 1, sessions: 'ok', agents: [], unmanaged: [], unreadable: [] }), poll: paOk({ inbox: [], notices: [], held: [] }), checks: paOk({ v: 1, checks: [], unreadable: [] }), settings: { project_agents: 'auto' } }
+  await start($, clock)
+  expect(readsOf(w)).toMatchObject({ gate: 1, list: 1, poll: 1, checks: 1, settings: 3 })
+  expect(w.paFull.length).toBeGreaterThan(0)
+  expect(w.paFull.every(a => a[0] === 'python' && a[1] === ORCH)).toBe(true)
 })
 
 test('a snapshot an earlier version stored is declined', async ($, on) => {

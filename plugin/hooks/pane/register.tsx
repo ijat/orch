@@ -16,6 +16,12 @@ import {
 } from './lib'
 import type { ItemState, MdLine, MemoryState } from './lib'
 import { noteTurnEnd } from '../pa/register'
+import { parseGate, parsePoll } from '../pa/lib'
+import type { Gate, Poll } from '../pa/lib'
+import {
+  CHECK_LIST_ARGV, GATE_ARGV, LIST_ARGV, NO_SETTINGS, SETTING_NAMES, isUuid, parseChecks, parseList, parseSetting, pollArgv, repoOf, settingGetArgv,
+} from './agents'
+import type { PaCheck, PaList, PaSettings, SettingName } from './agents'
 import { ensureLoaded, formatRow, pillsRow, pressFormat, pressPills, pressSetting, settingRows } from '../ui/format-view'
 
 const PANE = 'orch-pane'
@@ -76,6 +82,20 @@ const DRAFTS_KEY = 'drafts'
 const EMPTY_Q: QState = { current: {}, group: {}, fetched: {}, full: {}, viewing: {}, pinned: {}, changes: {}, sending: {}, error: {} }
 const qstate = atom({ plugin: 'orch', key: 'qstate' } as const, EMPTY_Q)
 const hist = atom({ plugin: 'orch', key: 'hist' } as const, { query: '', page: 0 })
+
+// The Project agents card's reads (steps 2 and 3 of M5). `gate` is null until it has been read (or when it failed or printed a
+// bad shape): the card is then not drawn. The three answers keep their last good value and the last error of each read.
+type PaData = {
+  list: PaList | null; poll: Poll | null; checks: PaCheck[] | null
+  errors: { list: string | null; poll: string | null; checks: string | null }
+}
+const PA_EMPTY: PaData = { list: null, poll: null, checks: null, errors: { list: null, poll: null, checks: null } }
+const paGate = atom({ plugin: 'orch', key: 'paGate' } as const, null as Gate | null, { shape: 'pa-gate-1' })
+const paData = atom({ plugin: 'orch', key: 'paData' } as const, PA_EMPTY, { shape: 'pa-data-1' })
+const paSettings = atom({ plugin: 'orch', key: 'paSettings' } as const, NO_SETTINGS, { shape: 'pa-settings-1' })
+// This session's repo root (D1), read at pane start and on /orch:pane; null when unknown.
+const paRepo = atom({ plugin: 'orch', key: 'paRepo' } as const, null as string | null, { shape: 'pa-repo-1' })
+let paReading = false
 
 const AGENTS_SHOWN = 3
 const ROWS_SHOWN = 6   // list rows of Needs you, around the one in view
@@ -723,7 +743,9 @@ async function isOpen($: EngineInterface) {
 }
 
 async function refreshIfOpen($: EngineInterface) {
-  if (await isOpen($)) await fetchStatus($)
+  if (!(await isOpen($))) return
+  await fetchStatus($)
+  await readAgents($)
 }
 
 // A busy Ask or a pending summary whose call was lost (a hot reload drops the code that would settle it; a
@@ -868,6 +890,103 @@ async function toggleMythos($: EngineInterface) {
     // Read back below: the box shows the stored value either way.
   }
   await loadMythos($)
+}
+
+// -- Project agents: what the card reads ----------------------------------------------------------------
+// Four reads per tick while the pane is open and the gate is on, one while it is off or unread (D3): `gate`, then `list`,
+// `poll` (never `--ack`) and `check list` in parallel. Nothing here writes; the actions are separate.
+
+type PaRan = { ok: true; stdout: string } | { ok: false; error: string }
+
+// One CLI call; a failure to start, a non-zero exit and a timeout all come back as one line of text.
+async function paRun($: EngineInterface, where: Where, args: string[], timeoutMs: number = RUN_TIMEOUT_MS): Promise<PaRan> {
+  try {
+    const ran = await $.process.run([...(where.windows ? ['python'] : []), where.orch, ...args], { timeoutMs })
+    return ran.exitCode === 0 ? { ok: true, stdout: ran.stdout } : { ok: false, error: firstLine(ran.stderr) || `exit ${ran.exitCode}` }
+  } catch (err) {
+    return { ok: false, error: errorText(err) }
+  }
+}
+
+// This session's id when it is a lowercase UUID, else null.
+async function paMe($: EngineInterface): Promise<string | null> {
+  try {
+    const id = await $.session.id()
+    return isUuid(id) ? id : null
+  } catch {
+    return null
+  }
+}
+
+// `orch setting get` of the three settings (in parallel); a read that fails leaves its value as it was.
+async function loadPaSettings($: EngineInterface) {
+  const where = await whereIsOrch($)
+  if (!where) return
+  const got = await Promise.all(SETTING_NAMES.map(async name => ({ name, ran: await paRun($, where, settingGetArgv(name)) })))
+  const next: Partial<PaSettings> = {}
+  for (const { name, ran } of got) {
+    if (!ran.ok) continue
+    const value = parseSetting(name as SettingName, ran.stdout)
+    if (value === null) continue
+    if (name === 'project_agents') next.mode = value as PaSettings['mode']
+    else if (name === 'project_agents_max') next.max = value as number
+    else next.idleMin = value as number
+  }
+  await update($, paSettings, s => ({ ...(s ?? NO_SETTINGS), ...next }))
+}
+
+// The repo root of this session's folder (one git call): the card's scope rule for "a new session in the same repo".
+async function loadPaRepo($: EngineInterface) {
+  const where = await whereIsOrch($)
+  if (!where) return
+  let root: string | null = null
+  try {
+    const ran = await $.process.run(['git', '-C', where.cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { timeoutMs: RUN_TIMEOUT_MS })
+    root = ran.exitCode === 0 ? repoOf(ran.stdout, where.windows) : null
+  } catch {
+    root = null
+  }
+  await update($, paRepo, () => root)
+}
+
+// `settings`: read the three settings now too (the gate first reading on does it anyway).
+async function readAgents($: EngineInterface, settings: boolean = false) {
+  if (paReading) return
+  paReading = true
+  try {
+    const where = await whereIsOrch($)
+    if (!where) return
+    const before = await read($, paGate)
+    const gateRan = await paRun($, where, GATE_ARGV)
+    const gate = gateRan.ok ? parseGate(gateRan.stdout) : null
+    await update($, paGate, () => gate)
+    const me = gate?.on ? await paMe($) : null
+    if (!gate || !gate.on || me === null) {
+      // Off, unread or no session id: nothing else is read, and nothing stale stays.
+      await update($, paData, () => PA_EMPTY)
+      return
+    }
+    if (settings || !before?.on) await loadPaSettings($)
+    const poll = pollArgv(me)!
+    const [list, polled, checks] = await Promise.all([paRun($, where, LIST_ARGV), paRun($, where, poll), paRun($, where, CHECK_LIST_ARGV)])
+    const bad = (what: string) => `${what} printed something unexpected`
+    await update($, paData, (s): PaData => {
+      const cur = s ?? PA_EMPTY
+      const l = list.ok ? parseList(list.stdout) : null
+      const p = polled.ok ? parsePoll(polled.stdout) : null
+      const c = checks.ok ? parseChecks(checks.stdout) : null
+      return {
+        list: l ?? cur.list, poll: p ?? cur.poll, checks: c ?? cur.checks,
+        errors: {
+          list: list.ok ? (l ? null : bad('list')) : list.error,
+          poll: polled.ok ? (p ? null : bad('poll')) : polled.error,
+          checks: checks.ok ? (c ? null : bad('check list')) : checks.error,
+        },
+      }
+    })
+  } finally {
+    paReading = false
+  }
 }
 
 // `orch setting get agent_docs` -> the atom (on only when the CLI prints `on`; any failure leaves it as it was).
@@ -1279,11 +1398,13 @@ export async function startPane($: EngineInterface): Promise<void> {
   void loadMythos($)
   void loadAgentDocs($)
   void loadDrafts($)
+  void loadPaRepo($)
   void (async () => {
     const data = await fetchStatus($)
     if (data?.tasks.some(isMine) && !(await read($, dismissed))) {
       await $.ui.open({ id: PANE, title: TITLE })
     }
+    if (await isOpen($)) await readAgents($)
   })()
 }
 
@@ -1295,6 +1416,8 @@ export const registerPane: Register = on => {
     await update($, snapshot, s => ({ ...(s ?? EMPTY), about: null }))
     await $.ui.open({ id: PANE, title: TITLE })
     await fetchStatus($)
+    await loadPaRepo($)
+    await readAgents($, true)
 
     return { text: 'Orchestration pane opened.' }
   })

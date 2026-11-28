@@ -5,13 +5,14 @@ is patched, so every time the code reads is the test's."""
 import datetime
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
 import unittest
 from unittest import mock
 
-from pa_testbase import INSTANCE, aid, record, uid
+from pa_testbase import INSTANCE, aid, owner, record, uid
 from test_pa_clash import Facts
 
 from orchlib import pa_check, pa_gate, pa_worktree, paths
@@ -602,6 +603,62 @@ class CloseChecks(VerbBase):
         self.assertEqual(got["state"], "clear")
         self.assertIn("last one", self.verb(["close", aid(1), "--force", "--check", got["id"]], code=2))
         self.assertNotEqual(self.same()[0], "closed")
+
+
+PANE_TS = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                       "plugin", "hooks", "pane", "agents.ts")
+
+
+def pane_prefixes():
+    """The refusal prefixes the pane's card classifies (plugin/hooks/pane/agents.ts), read from that file: (the
+    needs-a-check text, the busy-below text, the driver-family prefixes)."""
+    with open(PANE_TS, encoding="utf-8") as fh:
+        text = fh.read()
+    one = lambda name: re.search(r"export const %s = (?:'([^']*)'|\"([^\"]*)\")" % name, text)    # noqa: E731
+    needs, below = one("NEEDS_CHECK"), one("BUSY_BELOW")
+    block = re.search(r"export const DRIVER_PREFIXES = \[(.*?)\n\]", text, re.S)
+    drivers = [a or b for a, b in re.findall(r"'([^']*)'|\"([^\"]*)\"", block.group(1))] if block else []
+    return (needs and (needs.group(1) or needs.group(2))), (below and (below.group(1) or below.group(2))), drivers
+
+
+class PaneRefusals(VerbBase):
+    """M5 D5: the pane runs the verb the user pressed and classifies the refusal by its first words. These are the CLI's
+    real stderr for the three cases it relies on; a rewording there fails here instead of turning the route off."""
+
+    def stderr(self, argv, **kw):
+        rc, out, err = self.run_orch("project-agents", *argv, **kw)
+        self.assertEqual(rc, 2, "%r: %s%s" % (argv, out, err))
+        self.assertTrue(err.startswith("orch: "), err)
+        return err[len("orch: "):]
+
+    def test_the_prefixes_come_from_the_panes_own_table(self):
+        needs, below, drivers = pane_prefixes()
+        self.assertEqual(needs, "this needs a clear clash check")
+        self.assertEqual(below, "has busy agents below it")
+        self.assertEqual(len(drivers), 6, drivers)
+
+    def test_a_plain_close_of_a_busy_agent_without_a_check_starts_with_the_needs_check_text(self):
+        needs, _below, _drivers = pane_prefixes()
+        self.put_record(record(3, repo_root=self.repo, state="working"))
+        self.assertTrue(self.stderr(["close", aid(3)]).startswith(needs))
+
+    def test_close_with_a_busy_agent_below_and_no_force_starts_with_the_agent_id_and_the_busy_below_text(self):
+        _needs, below, _drivers = pane_prefixes()
+        self.put_record(record(3, repo_root=self.repo, state="idle"))
+        self.put_record(record(4, repo_root=self.repo, state="working", owners=[owner(uid(1), aid(3))]))
+        self.assertTrue(self.stderr(["close", aid(3)]).startswith("%s %s" % (aid(3), below)))
+
+    def test_focus_with_no_terminal_starts_with_a_driver_family_prefix(self):
+        _needs, _below, drivers = pane_prefixes()
+        self.put_record(record(3, repo_root=self.repo, state="idle"))
+        err = self.stderr(["focus", aid(3)], env={"LUNETERM_INSTANCE": "bad"})
+        self.assertEqual([p for p in drivers if err.startswith(p)], ["no terminal:"], err)
+
+    def test_a_ctl_failure_message_starts_with_ctl(self):
+        from orchlib.terminal import TerminalError
+        _needs, _below, drivers = pane_prefixes()
+        self.assertIn("ctl ", drivers)
+        self.assertTrue(str(TerminalError("exit", "tab focus", "no such tab")).startswith("ctl tab focus: "))
 
 
 class AdoptChecks(VerbBase):
