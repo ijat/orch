@@ -9,6 +9,7 @@ import re
 import sys
 
 from . import dashboard as db
+from . import pa_store
 from . import plan as pl
 from . import questions as qs
 from . import status as st
@@ -560,10 +561,16 @@ def this_session(session, status):
     return bool(session) and status.get(st.DRIVER_FIELD) == session
 
 
+def driver_of(status):
+    """The task's driving session id when it is a lowercase UUID, else null (a project agent's task agents match it)."""
+    v = status.get(st.DRIVER_FIELD)
+    return v if v and pa_store.UUID_RE.fullmatch(v) else None
+
+
 # -- the data ----------------------------------------------------------------------------------------
 
-KEYS = ("id", "repo", "slug", "task_dir", "repo_path", "worktree", "in_cwd", "this_session", "state", "state_words", "mode",
-        "shape", "program", "milestone", "milestone_no", "summary", "updated", "last_log", "questions_open", "questions",
+KEYS = ("id", "repo", "slug", "task_dir", "repo_path", "worktree", "in_cwd", "this_session", "driver", "state", "state_words",
+        "mode", "shape", "program", "milestone", "milestone_no", "summary", "updated", "last_log", "questions_open", "questions",
         "running", "steps", "milestones", "overall", "error")
 
 
@@ -588,6 +595,7 @@ def build(repo, slug, d, text, state, cwd, question_group=None, question_skip=0,
     try:
         t["in_cwd"] = in_cwd(cwd, status)
         t["this_session"] = this_session(session, status)
+        t["driver"] = driver_of(status)
         try:
             rows = status.roles()
         except OrchError:

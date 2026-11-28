@@ -99,6 +99,18 @@ type World = {
   doctorRuns: { argv: string[]; timeoutMs: unknown }[]; doctor: Ran; doctorFixed: Ran; doctorHang?: Promise<void>
   // Paths `fs.exists` finds (the orch-index candidates), and what `uname -sm` prints (null: it fails).
   files: Set<string>; uname: string | null
+  // The Project agents card (M5). `pa` unset: every `project-agents` call exits 1 and nothing is recorded (the worlds that
+  // do not look at the card). Set: those calls and `setting get project_agent*` are answered from it and recorded in
+  // `paRuns` (argv from `project-agents` or `setting` on, the project-agents mod's own tick included; the pane's poll has
+  // `--session <id>` apart, the mod's `--session=<id>`). `gitRuns`: the repo read; `gitOut` null: git fails.
+  pa?: { gate: Ran; list: Ran; poll: Ran; checks: Ran; settings: Record<string, string> }
+  paRuns: string[][]; paFull: string[][]; gitRuns: string[][]; gitOut: string | null
+  // The More tab's Project agents settings (step 5): `setting set project_agent*` fails when `paSetRefuses`; `paOnSet` runs after a
+  // set that worked (a test makes the gate follow the value); `paSettingHang` holds every `setting get project_agent*` until it settles.
+  paSetRefuses?: boolean; paOnSet?: (name: string, value: string) => void; paSettingHang?: Promise<unknown>
+  // The verbs of the actions (close, focus, release, adopt, open, check ask|override), answered by this when set; it may return a
+  // promise (a call that waits) or throw (a call that times out). Recorded in `paRuns` like the reads.
+  paDo?: (args: string[]) => Ran | Promise<Ran>
 }
 
 const INDEX: IndexStatus = {
@@ -121,7 +133,7 @@ const INDEX_RAN: Ran = { exitCode: 0, stdout: JSON.stringify(INDEX), stderr: '' 
 // The engine beneath the plugin: env, cwd, the command, panes, and `orch status` itself.
 // `env` replaces the environment.
 // Moving the mock clock (animation ticks, polls) is CPU-bound work, so every test here runs with the budget of
-// fixtures/budget.ts, not the kit's 5 s; the two that take ~2 s alone carry SLOW_TEST_MS.
+// fixtures/budget.ts, not the kit's 5 s; three (~1.5 to ~4 s alone) carry SLOW_TEST_MS.
 // The CLI runs from the plugin's own bin: the mod reads its root from `$.plugin.root`, which in these tests is the plugin
 // dir above this file (nothing is written down, so a checkout anywhere passes).
 const PLUGIN_ROOT = import.meta.dir.replace(/\\/g, '/').replace(/\/tests$/, '')
@@ -134,6 +146,7 @@ function world(on: On, result: Ran = { exitCode: 0, stdout: OUTPUT, stderr: '' }
     changes: [], changed: { exitCode: 0, stdout: 'Q1 changed', stderr: '' }, onChange: () => {}, idRuns: [], toasts: [], wakes: [], notes: [], tools: [], compacts: [], compactFails: 0, order: [], settingRuns: [], mythos: 'off', docsRuns: [], agentDocs: 'off', docsOut: 'orch docs enable: done', memoryRuns: [], memoryLocal: 'unset', memoryGlobal: 'unset',
     doctorRuns: [], doctor: { exitCode: 0, stdout: '', stderr: '' }, doctorFixed: { exitCode: 0, stdout: '', stderr: '' },
     files: new Set(['/home/u/.claude/orch-data/bin/orch-index', 'C:/home/u/.claude/orch-data/bin/orch-index.exe']), uname: 'Darwin arm64\n',
+    paRuns: [], paFull: [], gitRuns: [], gitOut: '/proj/.git\n',
   }
   mock.env(on, env)
   // A test host that is not Windows resolves `C:/…` against the working directory: compare from the drive letter on.
@@ -150,9 +163,42 @@ function world(on: On, result: Ran = { exitCode: 0, stdout: OUTPUT, stderr: '' }
       : [],
   }))
   on('process.run', (_, e) => {
-    // The project-agents mod's own tick (its `gate` read, every 8 s) is not the pane's poll: it fails here, and is not counted.
+    const out = (ran: Ran) => ({ value: { ...ran, isStdoutTruncated: false, isStderrTruncated: false } })
+    // The pane's repo read (`git -C <cwd> rev-parse …`).
+    if (e.argv[0] === 'git') {
+      w.gitRuns.push([...e.argv])
+      return out({ exitCode: w.gitOut === null ? 128 : 0, stdout: w.gitOut ?? '', stderr: w.gitOut === null ? 'fatal: not a git repository' : '' })
+    }
+    // The project-agents mod's own tick (its `gate` read, every 8 s) is not the pane's poll: with no `pa` it fails here, and is not counted.
     if (e.argv.includes('project-agents')) {
-      return { value: { exitCode: 1, stdout: '', stderr: 'no gate here', isStdoutTruncated: false, isStderrTruncated: false } }
+      if (!w.pa) return out({ exitCode: 1, stdout: '', stderr: 'no gate here' })
+      const args = e.argv.slice(e.argv.indexOf('project-agents'))
+      w.paRuns.push(args)
+      w.paFull.push([...e.argv])
+      if (args[1] === 'gate') return out(w.pa.gate)
+      if (args[1] === 'list') return out(w.pa.list)
+      if (args[1] === 'check' && args[2] === 'list') return out(w.pa.checks)
+      // the project-agents mod's own poll (`--session=<id>`) has nothing to say; the pane's is `--session <id>`
+      if (args[1] === 'poll') return out(args.some(a => a.startsWith('--session=')) ? { exitCode: 0, stdout: '{"inbox":[],"notices":[],"held":[]}', stderr: '' } : w.pa.poll)
+      if (w.paDo) {
+        const done = w.paDo(args)
+        return done instanceof Promise ? done.then(out) : out(done)
+      }
+      return out({ exitCode: 1, stdout: '', stderr: `orch: no answer for ${args.join(' ')}` })
+    }
+    if (w.pa && e.argv.includes('setting') && /^project_agent/.test(e.argv[e.argv.indexOf('setting') + 2] ?? '')) {
+      const args = e.argv.slice(e.argv.indexOf('setting'))
+      w.paRuns.push(args)
+      w.paFull.push([...e.argv])
+      if (args[1] === 'set') {
+        if (w.paSetRefuses) return out({ exitCode: 1, stdout: '', stderr: 'orch: the setting file is read-only\n' })
+        w.pa.settings[args[2]!] = args[3]!
+        w.paOnSet?.(args[2]!, args[3]!)
+        return out({ exitCode: 0, stdout: `${args[3]}\n`, stderr: '' })
+      }
+      const value = w.pa.settings[args[2]!]
+      const answer = out(value === undefined ? { exitCode: 1, stdout: '', stderr: 'orch: no such setting' } : { exitCode: 0, stdout: `${value}\n`, stderr: '' })
+      return w.paSettingHang ? w.paSettingHang.then(() => answer) : answer
     }
     if (e.argv[0] === 'uname') {
       return { value: { exitCode: w.uname === null ? 1 : 0, stdout: w.uname ?? '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
@@ -201,6 +247,8 @@ function world(on: On, result: Ran = { exitCode: 0, stdout: OUTPUT, stderr: '' }
       // `orch setting get|set mythos_review`: the CLI's own file, here a field of the world.
       const [verb, name, value] = e.argv.slice(e.argv.indexOf('setting') + 1)
       w.settingRuns.push([...e.argv])
+      // Without `pa` the Project agents settings are not there (the generic answer below is the mythos value).
+      if (/^project_agent/.test(name ?? '')) return { value: { exitCode: 1, stdout: '', stderr: 'orch: no such setting', isStdoutTruncated: false, isStderrTruncated: false } }
       if (verb === 'set' && name === 'mythos_review' && !w.settingRefuses) w.mythos = value === 'on' ? 'on' : 'off'
       const out = verb === 'get' && name === 'agent_docs' ? `${w.agentDocs}\n` : verb === 'get' ? `${w.mythos}\n` : verb === 'set' && !w.settingRefuses ? `${value}\n` : ''
       return { value: { exitCode: verb === 'set' && w.settingRefuses ? 1 : 0, stdout: out, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
@@ -454,6 +502,981 @@ test('a finished turn refreshes the open pane', async ($, on) => {
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't2', reason: 'answer' })
   await clock.settle()
   expect(w.runs.length).toBe(2)
+})
+
+// -- the Project agents card's reads (M5 step 2) ---------------------------------------------------------
+
+const PA_ME = '33333333-3333-4333-8333-333333333333'
+const paOk = (value: unknown): Ran => ({ exitCode: 0, stdout: typeof value === 'string' ? value : JSON.stringify(value), stderr: '' })
+const paGate = (value: 'auto' | 'offer' | 'off', why: 'setting' | 'no-terminal' | null = null): Ran =>
+  paOk({ v: 1, value, setting: value === 'off' && why === 'no-terminal' ? 'auto' : value, stored: true, terminal: why === 'no-terminal' ? null : 'luneterm', why, detail: why === 'no-terminal' ? 'LUNETERM_BIN is not set' : null })
+
+// A world whose `project-agents` answers come from `w.pa`; the session id is a UUID.
+function paWorld(on: On, sessionId: string | null = PA_ME) {
+  on('session.id', () => { if (sessionId === null) throw new Error('no session id'); return { value: sessionId } })
+  const clock = mock.clock(on, { now: NOW })
+  const w = world(on)
+  w.pa = {
+    gate: paGate('auto'), list: paOk({ v: 1, sessions: 'ok', agents: [], unmanaged: [], unreadable: [] }),
+    poll: paOk({ inbox: [], notices: [], held: [] }), checks: paOk({ v: 1, checks: [], unreadable: [] }),
+    settings: { project_agents: 'auto', project_agents_max: '6', project_agent_idle_min: '30' },
+  }
+  return { w, clock }
+}
+// What the pane itself ran: the project-agents mod's tick adds its own `gate` and `poll --session=<id>` to `paRuns`.
+const paneRuns = (w: World) => w.paRuns.filter(a => !a.some(x => x.startsWith('--session=')))
+const startsWith = (argv: string[], ...words: string[]) => words.every((word, i) => argv[i] === word)
+const verbCount = (w: World, ...words: string[]) => paneRuns(w).filter(a => startsWith(a, ...words)).length
+const readsOf = (w: World) => ({
+  gate: verbCount(w, 'project-agents', 'gate'), list: verbCount(w, 'project-agents', 'list'), poll: verbCount(w, 'project-agents', 'poll'),
+  checks: verbCount(w, 'project-agents', 'check', 'list'), settings: verbCount(w, 'setting'),
+})
+
+test('card reads, gate on: list, poll and check list beside the gate, each tick, with their exact argv', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  await start($, clock)
+  // the first read (pane start): the gate, the three answers, and the three settings once
+  expect(paneRuns(w).filter(a => a[0] === 'project-agents' && a[1] !== 'gate')).toEqual([
+    ['project-agents', 'list', '--json'],
+    ['project-agents', 'poll', '--session', PA_ME, '--json'],
+    ['project-agents', 'check', 'list', '--json'],
+  ].sort((x, y) => paneRuns(w).findIndex(a => a.join() === x.join()) - paneRuns(w).findIndex(a => a.join() === y.join())))
+  expect(paneRuns(w).filter(a => a[0] === 'setting')).toEqual([
+    ['setting', 'get', 'project_agents'], ['setting', 'get', 'project_agents_max'], ['setting', 'get', 'project_agent_idle_min'],
+  ])
+  expect(w.gitRuns).toEqual([['git', '-C', '/proj', 'rev-parse', '--path-format=absolute', '--git-common-dir']])
+  w.paRuns.length = 0
+  await clock.advance(8000)
+  const one = readsOf(w)
+  expect(one).toMatchObject({ list: 1, poll: 1, checks: 1, settings: 0 })
+  expect(one.gate).toBeGreaterThanOrEqual(1)
+  await clock.advance(8000)
+  expect(readsOf(w)).toMatchObject({ list: 2, poll: 2, checks: 2, settings: 0 })
+  // never `--ack`, a reply, or any other verb
+  const all = w.paRuns.flat()
+  for (const word of ['--ack', 'reply', 'override', 'forget', 'send', 'close', 'open', 'adopt', 'release', 'focus']) expect(all).not.toContain(word)
+  expect(w.gitRuns).toHaveLength(1) // the repo is read at start, not per tick
+})
+
+test('card reads, gate off: only the gate runs, each tick', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.pa!.gate = paGate('off', 'setting')
+  await start($, clock)
+  await clock.advance(8000)
+  await clock.advance(8000)
+  expect(w.paRuns.length).toBeGreaterThan(0)
+  expect(w.paRuns.every(a => startsWith(a, 'project-agents', 'gate'))).toBe(true)
+})
+
+const GATE_ONLY: [string, (w: World) => void][] = [
+  ['fails', w => { w.pa!.gate = { exitCode: 1, stdout: '', stderr: 'orch: broken' } }],
+  ['is not JSON', w => { w.pa!.gate = paOk('not json') }],
+  ['has a bad value', w => { w.pa!.gate = paOk({ v: 1, value: 'sometimes' }) }],
+  ['says no terminal', w => { w.pa!.gate = paGate('off', 'no-terminal') }],
+]
+for (const [what, make] of GATE_ONLY) {
+  test(`card reads: a gate that ${what}: only the gate runs`, async ($, on) => {
+    const { w, clock } = paWorld(on)
+    make(w)
+    await start($, clock)
+    await clock.advance(8000)
+    expect(paneRuns(w).length).toBeGreaterThan(0)
+    expect(paneRuns(w).every(a => startsWith(a, 'project-agents', 'gate'))).toBe(true)
+  })
+}
+
+for (const [label, id] of [['not a UUID', 'sess-1'], ['upper case', 'ABCDEFAB-1111-4111-8111-111111111111'], ['missing', null]] as const) {
+  test(`card reads: a session id that is ${label}: only the gate runs`, async ($, on) => {
+    const { w, clock } = paWorld(on, id)
+    await start($, clock)
+    await clock.advance(8000)
+    expect(paneRuns(w).length).toBeGreaterThan(0)
+    expect(paneRuns(w).every(a => startsWith(a, 'project-agents', 'gate'))).toBe(true)
+  })
+}
+
+test('card reads: nothing from the card runs while the pane is closed or waits undrawn', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  await start($, clock)
+  w.paneOpen = false
+  w.paRuns.length = 0
+  await clock.advance(16000)
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await clock.settle()
+  // the project-agents mod's own tick still reads its gate; the card's list, poll and check list do not run
+  expect(readsOf(w)).toMatchObject({ list: 0, poll: 0, checks: 0, settings: 0 })
+  w.paneOpen = true
+  w.placed = false
+  await clock.advance(16000)
+  expect(readsOf(w)).toMatchObject({ list: 0, poll: 0, checks: 0 })
+  w.placed = true
+  await clock.advance(8000)
+  expect(readsOf(w)).toMatchObject({ list: 1, poll: 1, checks: 1 })
+})
+
+test('card reads: a finished turn reads them at once', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  await start($, clock)
+  w.paRuns.length = 0
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await clock.settle()
+  expect(readsOf(w)).toMatchObject({ list: 1, poll: 1, checks: 1, settings: 0 })
+})
+
+test('card reads: the settings are read when the gate first reads on, not again until it turns off and on', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.pa!.gate = paGate('off', 'setting')
+  await start($, clock)
+  expect(readsOf(w)).toMatchObject({ list: 0, settings: 0 })
+  w.pa!.gate = paGate('auto')
+  await clock.advance(8000)
+  expect(readsOf(w)).toMatchObject({ list: 1, poll: 1, checks: 1, settings: 3 })
+  await clock.advance(8000)
+  expect(readsOf(w)).toMatchObject({ list: 2, settings: 3 })
+  w.pa!.gate = paGate('off', 'setting')
+  await clock.advance(8000)
+  expect(readsOf(w)).toMatchObject({ list: 2, settings: 3 })
+  w.pa!.gate = paGate('offer')
+  await clock.advance(8000)
+  expect(readsOf(w)).toMatchObject({ list: 3, settings: 6 })
+})
+
+test('card reads: one failing read does not stop the others', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.pa!.list = { exitCode: 1, stdout: '', stderr: 'orch: cannot read the project agent store' }
+  w.pa!.checks = paOk('{"v":1}')
+  await start($, clock)
+  w.paRuns.length = 0
+  await clock.advance(8000)
+  expect(readsOf(w)).toMatchObject({ list: 1, poll: 1, checks: 1 })
+})
+
+test('card reads: the repo read fails quietly', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.gitOut = null
+  await start($, clock)
+  expect(w.gitRuns).toEqual([['git', '-C', '/proj', 'rev-parse', '--path-format=absolute', '--git-common-dir']])
+  expect(readsOf(w)).toMatchObject({ list: 1 })
+})
+
+test('card reads on Windows run orch through python', async ($, on) => {
+  on('session.id', () => ({ value: PA_ME }))
+  const clock = mock.clock(on, { now: NOW })
+  const w = world(on, undefined, { OS: 'Windows_NT', USERPROFILE: 'C:\\home\\u', HOME: '/c/home/u' })
+  w.pa = { gate: paGate('auto'), list: paOk({ v: 1, sessions: 'ok', agents: [], unmanaged: [], unreadable: [] }), poll: paOk({ inbox: [], notices: [], held: [] }), checks: paOk({ v: 1, checks: [], unreadable: [] }), settings: { project_agents: 'auto' } }
+  await start($, clock)
+  expect(readsOf(w)).toMatchObject({ gate: 1, list: 1, poll: 1, checks: 1, settings: 3 })
+  expect(w.paFull.length).toBeGreaterThan(0)
+  expect(w.paFull.every(a => a[0] === 'python' && a[1] === ORCH)).toBe(true)
+})
+
+// -- the Project agents card, drawn (M5 step 3) ----------------------------------------------------------
+
+const paUid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
+const paAid = (n: number) => `pa-${String(n).padStart(12, '0')}`
+const paAgo = (min: number) => new Date(NOW - min * 60000).toISOString().replace(/\.\d+Z$/, 'Z')
+const PA_REPO = '/home/u/luneterm'
+const PA_OTHER = '22222222-2222-4222-8222-222222222222'
+type PaRaw = Record<string, unknown>
+function paRec(n: number, fields: PaRaw = {}): PaRaw {
+  return {
+    v: 1, id: paAid(n), repo_root: `/home/u/repo${n}`, task: 'general', session_id: paUid(1000 + n), name: `repo${n}: general`, origin: 'opened', cwd: `/home/u/repo${n}`,
+    worktree: null, root: { session_id: PA_ME, repo_root: PA_REPO }, terminal: { kind: 'luneterm', instance: 'i', tab_id: n + 1, group: 'g', by_orch: true },
+    owners: [{ session_id: PA_ME, repo_root: PA_REPO, agent_id: null, since: paAgo(60) }], state: 'idle', state_at: paAgo(12), question: null, user_input_at: null,
+    served_at: null, compacted_at: null, closed_reason: null, close_blocked: null,
+    derived: { shown: fields.state ?? 'idle', twin: false, live: true, close_blocked: null }, ...fields,
+  }
+}
+const paList = (agents: PaRaw[], extra: PaRaw = {}) => paOk({ v: 1, sessions: 'ok', agents, unmanaged: [], unreadable: [], ...extra })
+
+// The approved mockup's sample: two repos below this session's, a child with a question, an idle agent that closes in 18m,
+// an adopted served agent, unmanaged sessions (one is this session's own, one is part of a chain), a closed agent that did
+// not open, an open check by this session, two notices, and a repo the card does not show (a suggestion for Add).
+function cardWorld(on: On) {
+  const { w, clock } = paWorld(on)
+  w.gitOut = `${PA_REPO}/.git\n`
+  const tab = paRec(1, { task: 'tab-labels', repo_root: '/home/u/luneui-rs', state: 'working', state_at: paAgo(4) })
+  const fix = paRec(2, {
+    task: 'publish-fix', repo_root: '/home/u/lunepack-rs', state: 'question', state_at: paAgo(2), question: { kind: 'push', text: 'Push 2 commits to origin/main?' },
+    owners: [{ session_id: tab.session_id, repo_root: '/home/u/luneui-rs', agent_id: tab.id, since: paAgo(30) }],
+  })
+  const dark = paRec(3, { task: 'dark-glass', repo_root: '/home/u/luneui-rs', state: 'idle', state_at: paAgo(12) })
+  const weekly = paRec(4, {
+    task: 'weekly-report', repo_root: '/home/u/lunestats', origin: 'adopted', state: 'idle', state_at: paAgo(5), served_at: paAgo(5),
+    terminal: { kind: 'luneterm', instance: 'i', tab_id: 9, group: 'g', by_orch: false },
+  })
+  const cache = paRec(5, { task: 'glyph-cache', repo_root: '/home/u/lune-rs', state: 'closed', state_at: paAgo(60), closed_reason: 'open-failed: no tab' })
+  const away = paRec(6, { task: 'general', repo_root: '/home/u/browser-app', root: { session_id: PA_OTHER, repo_root: '/elsewhere' }, owners: [{ session_id: PA_OTHER, repo_root: '/elsewhere', agent_id: null, since: paAgo(60) }] })
+  w.pa!.list = paList([tab, fix, dark, weekly, cache, away], {
+    unmanaged: [
+      { session_id: PA_ME, name: 'this session', cwd: PA_REPO },
+      { session_id: paUid(77), name: 'lunecrypto', cwd: '/home/u/lunecrypto' },
+      { session_id: paUid(78), name: 'chain', cwd: '/home/u/chain', adoptable: false },
+    ],
+  })
+  w.pa!.poll = paOk({
+    inbox: [], held: [],
+    notices: [
+      { seq: 1, name: 'lunepack-rs', text: 'lunepack-rs has a question', kind: 'question', at: paAgo(2) },
+      { seq: 2, name: 'lune-rs', text: 'lune-rs closed itself', kind: 'closed-idle', at: paAgo(60) },
+    ],
+  })
+  w.pa!.checks = paOk({
+    v: 1, unreadable: [],
+    checks: [{
+      v: 1, id: 'ck-000000000001', by: PA_ME, repo: PA_REPO, action: 'merge', target: { branch: 'main' }, asked: [{ session_id: paUid(55), reply: null }],
+      affected: [{ kind: 'session', id: paUid(55), name: 'lunestats', why: 'changes the same files', ask: paUid(55) }], unknown: [], blockers: [],
+      state: 'open', created: paAgo(1), decided_at: null, overridden_at: null, overridden_by: null,
+    }],
+  })
+  return { w, clock }
+}
+const ROOM = 60 - 4
+const textsOf = async (ui: { findAll: (q: { type: string; text: RegExp }) => Promise<{ text?: string }[]> }) =>
+  (await ui.findAll({ type: 'Text', text: /./ })).map(t => t.text ?? '')
+
+const paTexts = async (ui: Parameters<typeof textsOf>[0]) => (await textsOf(ui)).join('\n')
+const paButtonText = async (ui: { find: (q: { type: string; key: string }) => Promise<{ text?: string } | undefined> }, key: string) =>
+  (await ui.find({ type: 'Button', key }))?.text
+
+test('the card: header, every divider and every row of the mockup sample', async ($, on) => {
+  const { w, clock } = cardWorld(on)
+  await start($, clock)
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    const lines = await textsOf(ui)
+    const has = (line: string) => expect(lines).toContain(line)
+    // `this session` holds the card alone: the task of the sample folder is the repo's, not this session's
+    has(headingLine('this session', 58))
+    expect(await paButtonText(ui, 'pa:card')).toBe('▾ Project agents · luneterm')
+    // `? 1 question`, then `<k> of <max> open`: the cap counts every record on the machine that orch opened and has not closed
+    has('? 1 question  4 of 6 open')
+    // alerts, newest first
+    has(dividerLine('Alerts', undefined, ROOM))
+    has('? lunepack-rs asked a question · 2m')
+    has('✓ lune-rs closed after being idle · 1h 0m')
+    // the open check of this session
+    has(dividerLine('Clash checks', undefined, ROOM))
+    expect(lines.some(l => /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Waiting: merge main in luneterm$/.test(l))).toBe(true)
+    has('asked lunestats if it is changing those files · 1m')
+    // one section per repo, by repo dir; a child nests under its owner
+    for (const title of ['lunestats', 'luneui-rs']) has(dividerLine(title, undefined, ROOM))
+    has('dark-glass')
+    has('idle 12m')
+    has('opened by this session · closes in 18m')
+    has('tab-labels')
+    has('working 4m')
+    has('opened by this session · waiting on pub…') // clipped at 60 columns: the buttons keep their room
+    has('└ ')
+    has('lunepack-rs · publish-fix')
+    has('question 2m')
+    has('Push 2 commits to origin/main?')
+    has('opened by tab-labels')
+    has('weekly-report')
+    has('idle 5m')
+    has('yours, adopted · closes in 25m')
+    // buttons, with their keys
+    expect(await paButtonText(ui, `pa:open:${paAid(3)}`)).toBe('open')
+    expect(await paButtonText(ui, `pa:stop:${paAid(3)}`)).toBe('stop')
+    expect(await paButtonText(ui, `pa:open:${paAid(2)}`)).toBe('answer in tab')
+    expect(await paButtonText(ui, `pa:stop:${paAid(2)}`)).toBe('stop')
+    expect(await paButtonText(ui, `pa:open:${paAid(4)}`)).toBe('open')
+    expect(await paButtonText(ui, `pa:release:${paAid(4)}`)).toBe('release')
+    expect(await ui.find({ type: 'Button', key: `pa:stop:${paAid(4)}` })).toBeUndefined()
+    // the user's own sessions: this session's own entry is left out; a chain's session has a reason and no adopt
+    has(dividerLine('Your sessions, not managed', undefined, ROOM))
+    has('lunecrypto')
+    has('opened by you')
+    expect(await paButtonText(ui, `pa:adopt:${paUid(77)}`)).toBe('adopt')
+    has("part of an agent's chain")
+    expect(await ui.find({ type: 'Button', key: `pa:adopt:${paUid(78)}` })).toBeUndefined()
+    expect(await ui.find({ type: 'Button', key: `pa:adopt:${PA_ME}` })).toBeUndefined()
+    expect(lines).not.toContain('this session')
+    // closed, with its reason and a start button
+    has(dividerLine('Closed', undefined, ROOM))
+    has('lune-rs · glyph-cache')
+    has('closed 1h 0m ago')
+    has('did not open: no tab; a tab may still be open')
+    expect(await paButtonText(ui, `pa:start:${paAid(5)}`)).toBe('start')
+    // add: folded
+    has(dividerLine('Add', undefined, ROOM))
+    expect(await paButtonText(ui, 'pa:add')).toBe('▸ Start another project')
+    expect(await ui.find({ type: 'Input', key: 'pa:path' })).toBeUndefined()
+    // dividers come in the mockup's order
+    const order = ['Alerts', 'Clash checks', 'lunestats', 'luneui-rs', 'Your sessions, not managed', 'Closed', 'Add'].map(t => lines.indexOf(dividerLine(t, undefined, ROOM)))
+    expect(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1]!))).toBe(true)
+    await ui.unmount()
+  }
+  // nothing but reads ran for the drawing
+  const verbs = new Set(paneRuns(w).map(a => a[1]))
+  expect([...verbs].sort()).toEqual(['check', 'gate', 'get', 'list', 'poll'].sort())
+})
+
+test('the card: the title folds it to one line, and unfolds it', async ($, on) => {
+  const { clock } = cardWorld(on)
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'pa:card' })
+  expect(await paButtonText(ui, 'pa:card')).toBe('▸ Project agents')
+  const lines = await textsOf(ui)
+  // one working agent, one question; the spinner glyph leads
+  expect(lines.some(l => /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] 1 working$/.test(l))).toBe(true)
+  expect(lines).toContain('? 1 question')
+  expect(lines).not.toContain(dividerLine('Alerts', undefined, ROOM))
+  expect(await ui.find({ type: 'Button', key: `pa:stop:${paAid(3)}` })).toBeUndefined()
+  await ui.press({ key: 'pa:card' })
+  expect(await paButtonText(ui, 'pa:card')).toBe('▾ Project agents · luneterm')
+  expect(await ui.find({ type: 'Button', key: `pa:stop:${paAid(3)}` })).toBeDefined()
+  await ui.unmount()
+})
+
+test('the card: Add opens to the suggestions and a typed path (no input on mobile)', async ($, on) => {
+  const { clock } = cardWorld(on)
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'pa:add' })
+  expect(await paButtonText(ui, 'pa:add')).toBe('▾ Start another project')
+  expect(await paTexts(ui)).toContain('browser-app')
+  expect(await paButtonText(ui, 'pa:add:0')).toBe('start')
+  expect((await ui.find({ type: 'Input', key: 'pa:path' }))?.props.placeholder).toBe('Or type a folder path…')
+  await ui.unmount()
+  // the open state is kept in the pane's atom: the mobile pane draws it open too, without the input it has no table for
+  const mobile = await $.ui.mount({ ...PANE, surface: 'mobile' })
+  expect(await paTexts(mobile)).toContain('browser-app')
+  expect(await mobile.find({ type: 'Input', key: 'pa:path' })).toBeUndefined()
+  await mobile.unmount()
+})
+
+test('the card: with a task of this session, the card follows its cards under the same heading', async ($, on) => {
+  const { w, clock } = cardWorld(on)
+  w.result = { exitCode: 0, stdout: JSON.stringify({ schema: 1, generated: '2026-10-29T10:30Z', cwd: '/proj', tasks: [{ ...PROGRAM, this_session: true }, OTHER] }), stderr: '' }
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key)
+  expect(keys.indexOf('task:app/build')).toBeGreaterThanOrEqual(0)
+  expect(keys.indexOf('pa:card')).toBeGreaterThan(keys.indexOf('task:app/build'))
+  const lines = await textsOf(ui)
+  expect(lines.filter(l => l === headingLine('this session', 58))).toHaveLength(1)
+  // the card does not depend on the scope button
+  await ui.press({ key: 'scope' })
+  expect(await paButtonText(ui, 'pa:card')).toBe('▾ Project agents · luneterm')
+  await ui.unmount()
+})
+
+const cardTexts = async ($: Engine, surface: 'terminal' | 'desktop' = 'terminal') => {
+  const ui = await $.ui.mount({ ...PANE, surface })
+  const out = await paTexts(ui)
+  await ui.unmount()
+  return out
+}
+
+test('the card, gate off by setting: folded line, one line when opened, and only the gate runs', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.pa!.gate = paGate('off', 'setting')
+  await start($, clock)
+  await clock.advance(8000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await paButtonText(ui, 'pa:off')).toBe('▸ Project agents')
+  expect(await paTexts(ui)).toContain('off in orch settings')
+  expect(await paTexts(ui)).not.toContain('Project agents are off')
+  await ui.press({ key: 'pa:off' })
+  expect(await paButtonText(ui, 'pa:off')).toBe('▾ Project agents')
+  expect((await textsOf(ui)).filter(l => l.startsWith('Project agents are off')))
+    .toEqual(['Project agents are off. Turn them on in More › Project agents, or run orch setting set project_agents auto.'])
+  expect(await ui.find({ type: 'Button', key: 'pa:card' })).toBeUndefined()
+  expect(w.paRuns.every(a => startsWith(a, 'project-agents', 'gate'))).toBe(true)
+  // the setting turns on in the world: the next tick draws the open card
+  w.pa!.gate = paGate('auto')
+  await clock.advance(8000)
+  expect(await paButtonText(ui, 'pa:card')).toBe('▾ Project agents · proj')
+  expect(await ui.find({ type: 'Button', key: 'pa:off' })).toBeUndefined()
+  expect(readsOf(w)).toMatchObject({ list: 1, poll: 1, checks: 1 })
+  await ui.unmount()
+})
+
+test('the card, no terminal: folded `needs Luneterm`, opened it says why with the gate\'s detail', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.pa!.gate = paGate('off', 'no-terminal')
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await paButtonText(ui, 'pa:noterm')).toBe('▸ Project agents')
+  expect(await paTexts(ui)).toContain('needs Luneterm')
+  expect(await paTexts(ui)).not.toContain('This session runs in another terminal')
+  await ui.press({ key: 'pa:noterm' })
+  const lines = await textsOf(ui)
+  expect(lines).toContain('Needs Luneterm. This session runs in another terminal.')
+  expect(lines).toContain('LUNETERM_BIN is not set')
+  await ui.unmount()
+})
+
+const NO_CARD: [string, (w: World) => void][] = [
+  ['fails', w => { w.pa!.gate = { exitCode: 1, stdout: '', stderr: 'orch: broken' } }],
+  ['is not JSON', w => { w.pa!.gate = paOk('not json') }],
+  ['has a bad value', w => { w.pa!.gate = paOk({ v: 1, value: 'sometimes' }) }],
+]
+for (const [what, make] of NO_CARD) {
+  test(`the card is not drawn when the gate ${what}`, async ($, on) => {
+    const { w, clock } = paWorld(on)
+    make(w)
+    await start($, clock)
+    await clock.advance(8000)
+    expect(await cardTexts($)).not.toContain('Project agents')
+  })
+}
+
+test('the card is not drawn without a session id', async ($, on) => {
+  const { clock } = paWorld(on, null)
+  await start($, clock)
+  expect(await cardTexts($)).not.toContain('Project agents')
+})
+
+test('the card: sessions unknown, unreadable records, and a list that cannot be read', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.pa!.list = paList([paRec(1, { task: 'tab-labels', state: 'working' })], { unmanaged: null, unreadable: ['a.json', 'b.json'] })
+  await start($, clock)
+  let lines = await cardTexts($)
+  expect(lines).toContain("Claude Code's session files cannot be read")
+  expect(lines).toContain('2 agent records cannot be read')
+  w.pa!.list = { exitCode: 1, stdout: '', stderr: 'orch: store unreadable' }
+  await clock.advance(8000)
+  lines = await cardTexts($)
+  expect(lines).toContain('could not read agents: orch: store unreadable')
+  expect(lines).toContain('tab-labels') // the last good list stays
+})
+
+test('the card: text from other sessions is drawn without control characters', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.pa!.list = paList(
+    [paRec(1, { task: 'asks', repo_root: '/home/u/re\x1b[31mpo', state: 'question', question: { kind: 'x', text: 'run \x1b[2Jrm‮ now?' } })],
+    { unmanaged: [{ session_id: paUid(88), name: 'ev\x07il⁦ name', cwd: '/home/u/x' }] },
+  )
+  w.pa!.poll = paOk({ inbox: [], held: [], notices: [{ seq: 1, name: 'ba\x1bd', text: 'x', kind: 'question', at: paAgo(1) }] })
+  await start($, clock)
+  const out = await cardTexts($)
+  expect(out).toContain('run [2Jrm now?')
+  expect(out).toContain('evil name')
+  expect(out).toContain('bad asked a question · 1m')
+  expect(out).toContain(dividerLine('re[31mpo', undefined, ROOM)) // the repo's divider keeps its text without the escape byte
+  // eslint-disable-next-line no-control-regex
+  expect(/[\x00-\x08\x0b-\x1f\x7f‪-‮⁦-⁩]/.test(out.replace(/\n/g, ''))).toBe(false)
+})
+
+test('the card: a project agent shows the task agents of the task it drives', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  const agent = paRec(1, { task: 'tab-labels', repo_root: '/home/u/luneui-rs', state: 'working' })
+  w.pa!.list = paList([agent])
+  // a task of another folder, driven by that agent's session: it is not in the pane's scope, only under the agent
+  const driven = { ...PROGRAM, id: 'luneui/labels', slug: 'labels', in_cwd: false, this_session: false, driver: agent.session_id }
+  w.result = { exitCode: 0, stdout: JSON.stringify({ schema: 1, generated: '2026-10-29T10:30Z', cwd: '/proj', tasks: [driven] }), stderr: '' }
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const lines = await textsOf(ui)
+  expect(lines.some(l => /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] implementer$/.test(l))).toBe(true)
+  expect(lines).toContain('sonnet/high')
+  expect(lines).toContain('  steps 2 · running 12m')
+  // a task driven by nobody the card shows leaves it out
+  await ui.unmount()
+  w.result = { exitCode: 0, stdout: JSON.stringify({ schema: 1, generated: '2026-10-29T10:30Z', cwd: '/proj', tasks: [{ ...driven, driver: paUid(99) }] }), stderr: '' }
+  await clock.advance(8000)
+  expect(await cardTexts($)).not.toContain('sonnet/high')
+})
+
+test('the card: its spinner turns while an agent works, and stops when none does', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.pa!.list = paList([paRec(1, { task: 'tab-labels', state: 'working' })])
+  w.result = { exitCode: 0, stdout: JSON.stringify({ schema: 1, generated: '2026-10-29T10:30Z', cwd: '/proj', tasks: [] }), stderr: '' } // no task runs: only the card can turn the frame
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const glyph = async () => (await textsOf(ui)).find(l => /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]$/.test(l))
+  const first = await glyph()
+  await clock.advance(120)
+  expect(await glyph()).not.toBe(first)
+  w.pa!.list = paList([paRec(1, { task: 'tab-labels', state: 'idle' })])
+  await clock.advance(8000)
+  const still = await glyph()
+  await clock.advance(360)
+  expect(await glyph()).toBe(still)
+  await ui.unmount()
+})
+
+// -- the Project agents card: its actions and C5's route (M5 step 4) ------------------------------------------------
+
+const CK = 'ck-0000000000a1'
+const MY_REPO_ROOT = '/home/u/luneui-rs'
+const OK: Ran = { exitCode: 0, stdout: '', stderr: '' }
+const refused = (stderr: string, exitCode = 2): Ran => ({ exitCode, stdout: '', stderr })
+// The CLI's own refusals (project_agents.py `_need_check`, close; pa_store.UNKNOWN_MODE_MESSAGE).
+const NEED = (repo: string, action: string, flag: string, value: string) =>
+  refused(`orch: this needs a clear clash check: run \`orch project-agents check ask ${repo} --for ${action} ${flag} ${value} --json\`, then pass --check <id>\n`)
+const BUSY = (id: string, below: string) => refused(`orch: ${id} has busy agents below it: ${below}\n`)
+const UNKNOWN_MODE = refused("orch: this session's permission mode is not known to orch yet (orch learns it from its hooked tool calls); nothing was sent\n")
+
+function ckRec(state: 'open' | 'clear' | 'clash', fields: PaRaw = {}): PaRaw {
+  return {
+    v: 1, id: CK, by: PA_ME, repo: MY_REPO_ROOT, action: 'stop', target: { agent: paAid(3) }, asked: [{ session_id: paUid(55), reply: null }],
+    affected: [{ kind: 'session', id: paUid(55), name: 'lunestats', why: 'edits the same files', ask: paUid(55) }], unknown: [], blockers: [],
+    state, created: paAgo(0), decided_at: state === 'open' ? null : paAgo(0), overridden_at: null, overridden_by: null, ...fields,
+  }
+}
+const setChecks = (w: World, ...recs: PaRaw[]) => { w.pa!.checks = paOk({ v: 1, unreadable: [], checks: recs }) }
+
+const READ_VERBS = ['gate', 'list', 'poll']
+// What the pane ran besides its reads, as `<verb> <args…>` (after `project-agents`).
+const acts = (w: World) => paneRuns(w).filter(a => a[0] === 'project-agents' && !READ_VERBS.includes(a[1]!) && !(a[1] === 'check' && a[2] === 'list')).map(a => a.slice(1))
+const hasOverride = (w: World) => w.paRuns.some(a => a.includes('override'))
+const askStop = (n: number, repo: string) => ['check', 'ask', repo, '--for', 'stop', '--agent', paAid(n), '--caller', PA_ME, '--json']
+
+// The mockup's world with an empty check list and a session whose permission mode is known; the pane is mounted and the runs cleared.
+async function actPane($: Engine, on: On) {
+  const { w, clock } = cardWorld(on)
+  setChecks(w)
+  w.pa!.poll = paOk({ ...JSON.parse(w.pa!.poll.stdout), mode: 'default' })
+  await start($, clock)
+  const h = { ui: await $.ui.mount({ ...PANE, surface: 'terminal' }) }
+  w.paRuns.length = 0
+  const press = async (key: string) => { await h.ui.press({ key }); await clock.settle() }
+  const tick = async () => { await clock.advance(8000); await clock.settle() }
+  const texts = () => textsOf(h.ui)
+  return { w, clock, h, press, tick, texts }
+}
+
+test('actions: a stop of an idle agent runs only close, and clears its line', async ($, on) => {
+  const { w, h, press, texts } = await actPane($, on)
+  w.paDo = a => (a[1] === 'close' ? OK : refused('orch: no answer'))
+  await press(`pa:stop:${paAid(3)}`)
+  expect(acts(w)).toEqual([['close', paAid(3)]])
+  expect(await texts()).not.toContain('working…')
+  await h.ui.unmount()
+})
+
+test('actions: open runs focus, release runs release --all (adopted only), start runs open with the task', async ($, on) => {
+  const { w, h, press } = await actPane($, on)
+  w.paDo = () => OK
+  await press(`pa:open:${paAid(3)}`)
+  await press(`pa:release:${paAid(4)}`)
+  await press(`pa:start:${paAid(5)}`)
+  expect(acts(w)).toEqual([
+    ['focus', paAid(3)], ['release', paAid(4), '--all'], ['open', '/home/u/lune-rs', '--task', 'glyph-cache', '--caller', PA_ME],
+  ])
+  await h.ui.unmount()
+})
+
+test('actions: a busy stop is refused, asks a check, and runs close with it when the check is clear', async ($, on) => {
+  const { w, h, press, texts } = await actPane($, on)
+  w.paDo = a => {
+    if (a[1] === 'close' && !a.includes('--check')) return NEED(MY_REPO_ROOT, 'stop', '--agent', paAid(3))
+    if (a[1] === 'check' && a[2] === 'ask') {
+      setChecks(w, ckRec('clear'))
+      return paOk(ckRec('clear'))
+    }
+    return a[1] === 'close' ? OK : refused('orch: no answer')
+  }
+  await press(`pa:stop:${paAid(3)}`)
+  expect(acts(w)).toEqual([['close', paAid(3)], askStop(3, MY_REPO_ROOT), ['close', paAid(3), '--check', CK]])
+  expect(hasOverride(w)).toBe(false)
+  expect(await texts()).not.toContain('working…')
+  await h.ui.unmount()
+})
+
+test('actions: busy agents below -> confirm -> a forced stop -> its check waits, then runs once when clear', async ($, on) => {
+  const { w, h, press, tick, texts } = await actPane($, on)
+  const tab = paAid(1)
+  w.paDo = a => {
+    const verb = a.slice(1)
+    if (verb[0] === 'close' && !verb.includes('--force')) return BUSY(tab, paAid(2))
+    if (verb[0] === 'close' && !verb.includes('--check')) return NEED(MY_REPO_ROOT, 'stop', '--agent', tab)
+    if (verb[0] === 'check' && verb[1] === 'ask') {
+      setChecks(w, ckRec('open', { target: { agent: tab } }))
+      return paOk(ckRec('open', { target: { agent: tab } }))
+    }
+    return verb[0] === 'close' ? OK : refused('orch: no answer')
+  }
+  await press(`pa:stop:${tab}`)
+  expect(acts(w)).toEqual([['close', tab]])
+  expect(await texts()).toContain('publish-fix, opened by it, is still busy and keeps running. Stop tab-labels anyway?')
+  expect((await h.ui.find({ type: 'Button', key: 'pa:force' }))?.text).toBe('Stop tab-labels')
+  expect((await h.ui.find({ type: 'Button', key: 'pa:keep' }))?.text).toBe('Keep running')
+  await press('pa:force')
+  expect(acts(w)).toEqual([['close', tab], ['close', tab, '--force'], askStop(1, MY_REPO_ROOT)])
+  expect((await texts()).some(l => /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Waiting: stop tab-labels$/.test(l))).toBe(true)
+  expect((await h.ui.find({ type: 'Button', key: `pa:go:${CK}` }))?.text).toBe('Go ahead anyway')
+  // ticks with the check still open run nothing
+  for (let i = 0; i < 3; i++) await tick()
+  expect(acts(w)).toHaveLength(3)
+  // the check turns clear: the next tick runs the verb with it, once
+  setChecks(w, ckRec('clear', { target: { agent: tab } }))
+  await tick()
+  expect(acts(w)).toEqual([['close', tab], ['close', tab, '--force'], askStop(1, MY_REPO_ROOT), ['close', tab, '--force', '--check', CK]])
+  await tick()
+  await tick()
+  expect(acts(w)).toHaveLength(4)
+  expect(hasOverride(w)).toBe(false)
+  await h.ui.unmount()
+})
+
+test('actions: Keep running drops the confirm and runs nothing', async ($, on) => {
+  const { w, h, press, texts } = await actPane($, on)
+  w.paDo = a => (a[1] === 'close' ? BUSY(paAid(1), paAid(2)) : OK)
+  await press(`pa:stop:${paAid(1)}`)
+  await press('pa:keep')
+  expect(acts(w)).toEqual([['close', paAid(1)]])
+  expect((await texts()).some(l => l.includes('anyway?'))).toBe(false)
+  // and the next press runs
+  await press(`pa:open:${paAid(3)}`)
+  expect(acts(w)).toHaveLength(2)
+  await h.ui.unmount()
+})
+
+// A pending stop of the dark-glass agent whose check came back `clash`: the world for the override tests.
+async function clashPane($: Engine, on: On, reply: 'ok' | 'wait' | null = null) {
+  const r = await actPane($, on)
+  const { w } = r
+  const rec = () => ckRec('clash', { asked: [{ session_id: paUid(55), reply }] })
+  w.paDo = a => {
+    const verb = a.slice(1)
+    if (verb[0] === 'close' && !verb.includes('--check')) return NEED(MY_REPO_ROOT, 'stop', '--agent', paAid(3))
+    if (verb[0] === 'check' && verb[1] === 'ask') {
+      setChecks(w, rec())
+      return paOk(rec())
+    }
+    if (verb[0] === 'check' && verb[1] === 'override') return paOk({ id: CK, state: 'clash', overridden_at: paAgo(0) })
+    return verb[0] === 'close' ? OK : refused('orch: no answer')
+  }
+  await r.press(`pa:stop:${paAid(3)}`)
+  return { ...r, rec }
+}
+
+test('actions: a clash shows its facts, and Cancel drops the action and runs nothing', async ($, on) => {
+  const { w, h, press, tick, texts } = await clashPane($, on, 'wait')
+  expect(acts(w)).toEqual([['close', paAid(3)], askStop(3, MY_REPO_ROOT)])
+  const lines = await texts()
+  expect(lines).toContain('Clash: stop dark-glass')
+  expect(lines).toContain('affected: lunestats — edits the same files')
+  expect(lines).toContain('lunestats said wait')
+  expect(lines).toContain('clash found (see Clash checks)')
+  expect((await h.ui.find({ type: 'Button', key: `pa:cancel:${CK}` }))?.text).toBe('Cancel')
+  await press(`pa:cancel:${CK}`)
+  await tick()
+  expect(acts(w)).toHaveLength(2)
+  expect(hasOverride(w)).toBe(false)
+  expect(await h.ui.find({ type: 'Button', key: `pa:go:${CK}` })).toBeUndefined()
+  await press(`pa:open:${paAid(3)}`) // not held off by the dropped action
+  expect(acts(w)).toHaveLength(3)
+  await h.ui.unmount()
+})
+
+// The person is away for 15 minutes: the pane stays open and is polled (every 8 s), but is not drawn, and is drawn again on return.
+// Drawn throughout, the 7,500 spinner frames (120 ms) on the way would each be a full redraw: ~25 s of a 30 s budget, so a loaded
+// machine timed it out. Not drawn, the test takes ~4 s alone, so it carries SLOW_TEST_MS (fixtures/budget.ts).
+test('actions: a clash older than ten minutes still offers Go ahead anyway and Cancel; after Cancel another press runs', { timeoutMs: SLOW_TEST_MS }, async ($, on) => {
+  const { w, clock, h, press, tick, texts } = await clashPane($, on, 'wait')
+  const read = readsOf(w).checks
+  await h.ui.unmount()
+  await clock.advance(15 * 60000)
+  expect(readsOf(w).checks - read).toBeGreaterThanOrEqual(112) // every 8 s poll still ran, and read the checks, while not drawn
+  h.ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await tick()
+  expect((await texts()).includes('Clash: stop dark-glass')).toBe(true)
+  expect((await h.ui.find({ type: 'Button', key: `pa:go:${CK}` }))?.text).toBe('Go ahead anyway')
+  expect((await h.ui.find({ type: 'Button', key: `pa:cancel:${CK}` }))?.text).toBe('Cancel')
+  expect(hasOverride(w)).toBe(false)
+  await press(`pa:open:${paAid(3)}`) // held off while the action waits
+  expect(acts(w)).toHaveLength(2)
+  await press(`pa:cancel:${CK}`)
+  await tick()
+  expect(await h.ui.find({ type: 'Button', key: `pa:go:${CK}` })).toBeUndefined()
+  expect((await texts()).includes('Clash: stop dark-glass')).toBe(false) // another check is cut at ten minutes as before
+  await press(`pa:open:${paAid(3)}`)
+  expect(acts(w)).toHaveLength(3)
+  await h.ui.unmount()
+})
+
+test('actions: a pending action whose row is no longer drawn shows its buttons under the header', async ($, on) => {
+  const { w, h, press, tick, texts } = await actPane($, on)
+  const tab = paAid(1)
+  w.paDo = a => {
+    const verb = a.slice(1)
+    if (verb[0] === 'close' && !verb.includes('--force')) return BUSY(tab, paAid(2))
+    return verb[0] === 'close' ? OK : refused('orch: no answer')
+  }
+  await press(`pa:stop:${tab}`)
+  expect((await h.ui.find({ type: 'Button', key: 'pa:force' }))?.text).toBe('Stop tab-labels')
+  // the record is forgotten by another session: its row is gone, the confirm is still drawn
+  const list = JSON.parse(w.pa!.list.stdout)
+  list.agents = list.agents.filter((x: { id: string }) => x.id !== tab)
+  w.pa!.list = paOk(list)
+  await tick()
+  expect((await texts()).some(l => l.includes('anyway?'))).toBe(true)
+  expect((await h.ui.find({ type: 'Button', key: 'pa:keep' }))?.text).toBe('Keep running')
+  await press('pa:keep')
+  expect(await h.ui.find({ type: 'Button', key: 'pa:keep' })).toBeUndefined()
+  await press(`pa:open:${paAid(3)}`)
+  expect(acts(w)).toHaveLength(2)
+  await h.ui.unmount()
+})
+
+test('actions: only the press overrides (R1): nothing else runs `check override`; the press runs one, then the verb', async ($, on) => {
+  const { w, clock, h, press, tick } = await clashPane($, on, null)
+  const quiet = async (what: string) => {
+    await clock.settle()
+    expect(hasOverride(w), what).toBe(false)
+    expect(acts(w).map(a => a.join(' ')), what).toEqual([`close ${paAid(3)}`, askStop(3, MY_REPO_ROOT).join(' ')])
+  }
+  // 10 poll ticks
+  for (let i = 0; i < 10; i++) await tick()
+  await quiet('ticks')
+  // a redraw
+  await h.ui.unmount()
+  h.ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await quiet('redraw')
+  expect((await h.ui.find({ type: 'Button', key: `pa:go:${CK}` }))?.text).toBe('Go ahead anyway')
+  // a finished turn
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await quiet('turn end')
+  // /orch:pane again
+  await $.command.run({ command: 'orch:pane' })
+  await quiet('/orch:pane')
+  // a check-result message, a check notice and a held entry in the poll
+  w.pa!.poll = paOk({
+    mode: 'default',
+    inbox: [{ seq: 1, kind: 'check-result', text: `check ${CK} is clear`, from: { session_id: paUid(55), agent_id: null, name: 'lunestats' } }],
+    notices: [{ seq: 5, name: 'lunestats', text: `check ${CK} was answered`, kind: 'check', at: paAgo(0) }],
+    held: [{ seq: 2, from: { name: 'lunestats' }, reason: 'class-unknown' }],
+  })
+  await tick()
+  await quiet('poll with a check-result, a notice and a held entry')
+  // the asked session's reply changes to ok, the check stays clash
+  setChecks(w, ckRec('clash', { asked: [{ session_id: paUid(55), reply: 'ok' }] }))
+  await tick()
+  await quiet('a reply of ok')
+  // the model's own tool
+  await $.tool.call({ tool: COMPACT_TOOL_FULL })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't2', reason: 'answer' })
+  await quiet('compact_when_idle')
+  // the press: one override, then the verb with the check
+  await press(`pa:go:${CK}`)
+  expect(acts(w)).toEqual([['close', paAid(3)], askStop(3, MY_REPO_ROOT), ['check', 'override', CK, '--caller', PA_ME], ['close', paAid(3), '--check', CK]])
+  expect(w.paRuns.filter(a => a.includes('override'))).toHaveLength(1)
+  expect(await h.ui.find({ type: 'Button', key: `pa:go:${CK}` })).toBeUndefined()
+  await tick()
+  expect(w.paRuns.filter(a => a.includes('override'))).toHaveLength(1)
+  await h.ui.unmount()
+})
+
+test('actions: a check another session overrode counts as clear: the verb runs with it, and no override of the pane', async ($, on) => {
+  const { w, h, tick } = await clashPane($, on, null)
+  setChecks(w, ckRec('clash', { overridden_at: paAgo(0), overridden_by: PA_OTHER }))
+  await tick()
+  expect(acts(w)).toEqual([['close', paAid(3)], askStop(3, MY_REPO_ROOT), ['close', paAid(3), '--check', CK]])
+  expect(hasOverride(w)).toBe(false)
+  await h.ui.unmount()
+})
+
+test('actions: an override answered `is clear: nothing to override` goes on to the verb', async ($, on) => {
+  const { w, h, press } = await clashPane($, on, null)
+  const base = w.paDo!
+  w.paDo = a => (a[2] === 'override' ? refused(`orch: check ${CK} is clear: nothing to override\n`) : base(a))
+  await press(`pa:go:${CK}`)
+  expect(acts(w).map(a => a.join(' '))).toEqual([
+    `close ${paAid(3)}`, askStop(3, MY_REPO_ROOT).join(' '), `check override ${CK} --caller ${PA_ME}`, `close ${paAid(3)} --check ${CK}`,
+  ])
+  await h.ui.unmount()
+})
+
+test('actions: another refusal of the override shows its line and the verb does not run', async ($, on) => {
+  const { w, h, press, texts } = await clashPane($, on, null)
+  const base = w.paDo!
+  w.paDo = a => (a[2] === 'override' ? refused(`orch: check ${CK} is not a readable check\n`) : base(a))
+  await press(`pa:go:${CK}`)
+  expect(acts(w).at(-1)).toEqual(['check', 'override', CK, '--caller', PA_ME])
+  expect(await texts()).toContain(`check ${CK} is not a readable check`)
+  await h.ui.unmount()
+})
+
+test('actions: a check that is gone from `check list` ends the action', async ($, on) => {
+  const { w, h, tick, texts } = await clashPane($, on, null)
+  setChecks(w)
+  await tick()
+  expect(await texts()).toContain('the check is gone; ask again')
+  expect(acts(w)).toHaveLength(2)
+  expect(await h.ui.find({ type: 'Button', key: `pa:go:${CK}` })).toBeUndefined()
+  await h.ui.unmount()
+})
+
+test('actions: two ticks that see a clear check run the verb once, also while it is slow', async ($, on) => {
+  const { w, h, tick } = await actPane($, on)
+  let release: (r: Ran) => void = () => {}
+  const slow = new Promise<Ran>(resolve => { release = resolve })
+  w.paDo = a => {
+    const verb = a.slice(1)
+    if (verb[0] === 'close' && verb.includes('--check')) return slow
+    if (verb[0] === 'close') return NEED(MY_REPO_ROOT, 'stop', '--agent', paAid(3))
+    setChecks(w, ckRec('open'))
+    return paOk(ckRec('open'))
+  }
+  await h.ui.press({ key: `pa:stop:${paAid(3)}` })
+  setChecks(w, ckRec('clear'))
+  await tick()
+  await tick()
+  await tick()
+  expect(acts(w).filter(a => a[0] === 'close' && a.includes('--check'))).toHaveLength(1)
+  release(OK)
+  await tick()
+  expect(acts(w).filter(a => a[0] === 'close' && a.includes('--check'))).toHaveLength(1)
+  await h.ui.unmount()
+})
+
+test('actions: a double press runs one close', async ($, on) => {
+  const { w, clock, h } = await actPane($, on)
+  let release: (r: Ran) => void = () => {}
+  w.paDo = () => new Promise<Ran>(resolve => { release = resolve })
+  const first = h.ui.press({ key: `pa:stop:${paAid(3)}` })
+  await clock.settle()
+  const second = h.ui.press({ key: `pa:stop:${paAid(3)}` })
+  await clock.settle()
+  release(OK)
+  await Promise.all([first, second])
+  await clock.settle()
+  expect(acts(w)).toEqual([['close', paAid(3)]])
+  await h.ui.unmount()
+})
+
+test('actions: adopt with no known permission mode says why and runs nothing', async ($, on) => {
+  const { w, clock, h, texts } = await actPane($, on)
+  w.pa!.poll = paOk({ inbox: [], notices: [], held: [] })
+  await clock.advance(8000)
+  await clock.settle()
+  w.paDo = () => OK
+  await h.ui.press({ key: `pa:adopt:${paUid(77)}` })
+  await clock.settle()
+  expect(await texts()).toContain("this session's permission mode is not known to orch yet (it learns it from your first tool call here); adopt it after that")
+  expect(acts(w)).toEqual([])
+  await h.ui.unmount()
+})
+
+test('actions: adopt -> refused for a check -> ask -> adopt with the check; a refusal after the check is shown', async ($, on) => {
+  const { w, h, press, texts } = await actPane($, on)
+  const sid = paUid(77)
+  w.paDo = a => {
+    const verb = a.slice(1)
+    if (verb[0] === 'adopt' && !verb.includes('--check')) return NEED('/home/u/lunecrypto', 'adopt', '--session', sid)
+    if (verb[0] === 'check' && verb[1] === 'ask') return paOk(ckRec('clear', { action: 'adopt', target: { session: sid }, repo: '/home/u/lunecrypto' }))
+    return UNKNOWN_MODE
+  }
+  await press(`pa:adopt:${sid}`)
+  expect(acts(w)).toEqual([
+    ['adopt', sid, '--caller', PA_ME],
+    ['check', 'ask', '/home/u/lunecrypto', '--for', 'adopt', '--session', sid, '--caller', PA_ME, '--json'],
+    ['adopt', sid, '--caller', PA_ME, '--check', CK],
+  ])
+  expect(await texts()).toContain("this session's permission mode is not known to orch yet (orch learns it from its hooked tool calls); nothing was sent")
+  await h.ui.unmount()
+})
+
+test('actions: an adopt that goes through runs once and the row line is gone', async ($, on) => {
+  const { w, h, press, texts } = await actPane($, on)
+  w.paDo = () => OK
+  await press(`pa:adopt:${paUid(77)}`)
+  expect(acts(w)).toEqual([['adopt', paUid(77), '--caller', PA_ME]])
+  expect(await texts()).not.toContain('working…')
+  await h.ui.unmount()
+})
+
+test('actions: the limit (exit 3) shows the CLI\'s own line under the row', async ($, on) => {
+  const { w, h, press, texts } = await actPane($, on)
+  w.paDo = () => refused('orch: project agent limit reached (6/6): pa-000000000001, pa-000000000002\n', 3)
+  await press(`pa:start:${paAid(5)}`)
+  expect(await texts()).toContain('project agent limit reached (6/6): pa-000000000001, pa-000000000002')
+  expect(acts(w)).toEqual([['open', '/home/u/lune-rs', '--task', 'glyph-cache', '--caller', PA_ME]])
+  await h.ui.unmount()
+})
+
+const UNMANAGED_HERE = JSON.stringify({ unmanaged: [{ session_id: paUid(90), name: 'old session', cwd: '/home/u/lune-rs' }] })
+
+test('actions: exit 4 offers Use it, Open a separate one and Not now', async ($, on) => {
+  const { w, h, press, texts } = await actPane($, on)
+  w.paDo = a => (a[1] === 'open' && !a.includes('--new') ? { exitCode: 4, stdout: UNMANAGED_HERE, stderr: '' } : OK)
+  await press(`pa:start:${paAid(5)}`)
+  expect(await texts()).toContain('You already have a session open in lune-rs')
+  expect((await h.ui.find({ type: 'Button', key: 'pa:use' }))?.text).toBe('Use it')
+  expect((await h.ui.find({ type: 'Button', key: 'pa:new' }))?.text).toBe('Open a separate one')
+  expect((await h.ui.find({ type: 'Button', key: 'pa:notnow' }))?.text).toBe('Not now')
+  // a separate one: the same open with --new
+  await press('pa:new')
+  expect(acts(w)).toEqual([
+    ['open', '/home/u/lune-rs', '--task', 'glyph-cache', '--caller', PA_ME],
+    ['open', '/home/u/lune-rs', '--task', 'glyph-cache', '--caller', PA_ME, '--new'],
+  ])
+  await h.ui.unmount()
+})
+
+test('actions: exit 4 -> Use it adopts that session with the task; Not now runs nothing', async ($, on) => {
+  const { w, h, press } = await actPane($, on)
+  w.paDo = a => (a[1] === 'open' ? { exitCode: 4, stdout: UNMANAGED_HERE, stderr: '' } : OK)
+  await press(`pa:start:${paAid(5)}`)
+  await press('pa:use')
+  expect(acts(w)).toEqual([
+    ['open', '/home/u/lune-rs', '--task', 'glyph-cache', '--caller', PA_ME],
+    ['adopt', paUid(90), '--caller', PA_ME, '--task', 'glyph-cache'],
+  ])
+  w.paRuns.length = 0
+  await press(`pa:start:${paAid(5)}`)
+  await press('pa:notnow')
+  expect(acts(w)).toEqual([['open', '/home/u/lune-rs', '--task', 'glyph-cache', '--caller', PA_ME]])
+  expect(await h.ui.find({ type: 'Button', key: 'pa:use' })).toBeUndefined()
+  await h.ui.unmount()
+})
+
+test('actions: an open that times out says it may still be opening', async ($, on) => {
+  const { w, h, press, texts } = await actPane($, on)
+  w.paDo = () => { throw new Error('timed out') }
+  await press(`pa:start:${paAid(5)}`)
+  expect(await texts()).toContain('may still be opening; it shows here once it does')
+  expect(acts(w)).toHaveLength(1)
+  await h.ui.unmount()
+})
+
+test('actions: a driver refusal sets the banner, the next success through ctl clears it', async ($, on) => {
+  const { w, h, press, texts } = await actPane($, on)
+  w.paDo = () => refused("orch: Luneterm's tab control is off: turn it on in Luneterm's settings\n")
+  await press(`pa:open:${paAid(3)}`)
+  expect(await texts()).toContain("Luneterm's tab control is off: nothing will be opened.")
+  w.paDo = () => refused('orch: ctl tab focus: connection refused\n')
+  await press(`pa:open:${paAid(3)}`)
+  expect(await texts()).toContain('Luneterm is not answering: ctl tab focus: connection refused')
+  w.paDo = () => OK
+  await press(`pa:open:${paAid(3)}`)
+  expect((await texts()).some(l => l.startsWith('Luneterm'))).toBe(false)
+  await h.ui.unmount()
+})
+
+test('actions: Add runs open for a suggestion and for a typed path; a bad path runs nothing', async ($, on) => {
+  const { w, h, press, texts } = await actPane($, on)
+  w.paDo = () => OK
+  await press('pa:add')
+  await press('pa:add:0')
+  for (const bad of ['-x', 'relative/path', '--new', '', '~x']) {
+    await h.ui.input({ key: 'pa:path', text: bad })
+    expect(await texts(), bad).toContain('Type an absolute folder path, or one that starts with ~/')
+  }
+  expect(acts(w)).toEqual([['open', '/home/u/browser-app', '--caller', PA_ME]])
+  await h.ui.input({ key: 'pa:path', text: '/work/new-project' })
+  await h.ui.input({ key: 'pa:path', text: '~/code/x' })
+  expect(acts(w).slice(1)).toEqual([['open', '/work/new-project', '--caller', PA_ME], ['open', '/home/u/code/x', '--caller', PA_ME]])
+  await h.ui.unmount()
+})
+
+test('actions: a forged id in list has no button and nothing runs for it', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.pa!.list = paList([paRec(1, { id: '--force', task: 'forged' }), paRec(2, { task: 'real' })])
+  w.paDo = () => OK
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key ?? '')
+  expect(keys.some(k => k.includes('--force'))).toBe(false)
+  expect(keys).toContain(`pa:stop:${paAid(2)}`)
+  expect(acts(w)).toEqual([])
+  await ui.unmount()
 })
 
 test('a snapshot an earlier version stored is declined', async ($, on) => {
@@ -1490,6 +2513,13 @@ test('askContext sends only the question counts, not the questions', () => {
   const sent = JSON.parse(askContext([t]))[0]
   expect(sent.questions).toEqual({ counts })
   expect(JSON.parse(askContext([task({})]))[0].questions).toBeUndefined()
+})
+
+test('askContext never sends the driving session id (driver)', () => {
+  const SID = '9f2c1a6e-3b7d-4c58-8a10-5d2e7b4f6a01'
+  const sent = askContext([task({ driver: SID })])
+  expect(sent).not.toContain(SID)
+  expect(JSON.parse(sent)[0]).not.toHaveProperty('driver')
 })
 
 // -- answering: Needs you, groups, Next/Send, drafts, auto-answer, notify, History ------------------------
@@ -3555,7 +4585,7 @@ test('the More tab is sectioned: Index, Advanced options, orch-ui, Doctor, About
   const all = await drawnRows(ui)
   const card = all.slice(all.lastIndexOf('╭'))
   const dividers = card.flatMap((r, i) => (r.startsWith('── ') ? [{ r, i }] : []))
-  expect(dividers.map(d => d.r.replace(/ ─+$/, '').slice(3))).toEqual(['Index', 'Advanced options', 'orch-ui', 'Doctor', 'About'])
+  expect(dividers.map(d => d.r.replace(/ ─+$/, '').slice(3))).toEqual(['Index', 'Project agents', 'Advanced options', 'orch-ui', 'Doctor', 'About'])
   for (const d of dividers) {
     expect(d.r).toHaveLength(56)
     expect(card[d.i - 1]).toBe('')
@@ -3564,10 +4594,10 @@ test('the More tab is sectioned: Index, Advanced options, orch-ui, Doctor, About
     expect(card[d.i + 2]).not.toBe('')
   }
   // Notes stay, one blank row between rows; the two About rows stay together.
-  const opts = card.slice(dividers[1]!.i, dividers[2]!.i)
+  const opts = card.slice(dividers[2]!.i, dividers[3]!.i)
   expect(opts[2]).toMatch(/^\[x\] AI summaries/)
   expect(opts.slice(3, 6)).toEqual(['off shows the original text', '', expect.stringMatching(/^\[ \] Auto-answer/)])
-  expect(card.slice(dividers[4]!.i + 2, -1).map(r => r.split(' ')[0])).toEqual(['orch', 'orch-index'])
+  expect(card.slice(dividers[5]!.i + 2, -1).map(r => r.split(' ')[0])).toEqual(['orch', 'orch-index'])
   await ui.unmount()
 })
 
@@ -3577,7 +4607,7 @@ test('the Index section is drawn only when it has rows', async ($, on) => {
   const ui = await $.ui.mount(PANE60('terminal'))
   await ui.press({ key: 'tab:more' })
   const all = await drawnRows(ui)
-  expect(all.filter(r => r.startsWith('── ')).map(r => r.replace(/ ─+$/, '').slice(3))).toEqual(['Advanced options', 'orch-ui', 'Doctor'])
+  expect(all.filter(r => r.startsWith('── ')).map(r => r.replace(/ ─+$/, '').slice(3))).toEqual(['Project agents', 'Advanced options', 'orch-ui', 'Doctor'])
   await ui.unmount()
 })
 
@@ -3585,4 +4615,115 @@ test('busyReason counts this session\'s task in another folder', () => {
   const spawn = { ts: 't', role: 'planner', agent: 'orch-planner', tier: 'opus/high', steps: null, milestone: null, returned: false }
   expect(busyReason([task({ in_cwd: false, this_session: true, running: { roles: [], last_spawn: spawn } })]))
     .toBe('planner was spawned and has not returned (task r/t)')
+})
+
+// -- the More tab's Project agents settings (M5 step 5) ----------------------------------------------------
+
+test('More: the three Project agents rows show the settings; each press runs `setting set` with the next value (D14)', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab:more' })
+  expect(await buttonText(ui, 'pa-set:mode')).toBe('Open project agents: auto')
+  expect(await buttonText(ui, 'pa-set:max')).toBe('Most open at once: 6')
+  expect(await buttonText(ui, 'pa-set:idle')).toBe('Close after idle: 30 min')
+  await ui.press({ key: 'pa-set:mode' })                       // auto -> offer
+  expect(w.paRuns).toContainEqual(['setting', 'set', 'project_agents', 'offer'])
+  expect(w.paFull).toContainEqual([ORCH, 'setting', 'set', 'project_agents', 'offer'])
+  expect(await buttonText(ui, 'pa-set:mode')).toBe('Open project agents: offer')
+  await ui.press({ key: 'pa-set:max' })                        // 6 -> 8
+  expect(w.paRuns).toContainEqual(['setting', 'set', 'project_agents_max', '8'])
+  expect(await buttonText(ui, 'pa-set:max')).toBe('Most open at once: 8')
+  await ui.press({ key: 'pa-set:idle' })                       // 30 -> 60
+  expect(w.paRuns).toContainEqual(['setting', 'set', 'project_agent_idle_min', '60'])
+  expect(await buttonText(ui, 'pa-set:idle')).toBe('Close after idle: 60 min')
+  await ui.unmount()
+})
+
+test('More: a value outside the steps shows as it is, and the next press goes to the first step above it', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.pa!.settings.project_agents_max = '7'
+  w.pa!.settings.project_agent_idle_min = '45'
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab:more' })
+  expect(await buttonText(ui, 'pa-set:max')).toBe('Most open at once: 7')
+  await ui.press({ key: 'pa-set:max' })                        // 7 -> 8
+  expect(w.paRuns).toContainEqual(['setting', 'set', 'project_agents_max', '8'])
+  await ui.press({ key: 'pa-set:idle' })                       // 45 -> 60
+  expect(w.paRuns).toContainEqual(['setting', 'set', 'project_agent_idle_min', '60'])
+  await ui.unmount()
+})
+
+test('More: a press that turns Project agents on draws the open card on the same refresh', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.pa!.gate = paGate('off', 'setting')
+  w.pa!.settings.project_agents = 'off'
+  w.paOnSet = (name, value) => { if (name === 'project_agents') w.pa!.gate = paGate(value as 'auto') }
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await paButtonText(ui, 'pa:off')).toBe('▸ Project agents')
+  await ui.press({ key: 'tab:more' })
+  expect(await buttonText(ui, 'pa-set:mode')).toBe('Open project agents: off')
+  expect(await paTexts(ui)).toContain('off: no tools and no messages; the card shows how to turn it on')
+  await ui.press({ key: 'pa-set:mode' })                       // off -> auto
+  expect(await ui.find({ type: 'Button', key: 'pa:off' })).toBeUndefined()
+  expect(await paButtonText(ui, 'pa:card')).toMatch(/^[▾▸] Project agents/)
+  expect(await buttonText(ui, 'pa-set:mode')).toBe('Open project agents: auto')
+  await ui.unmount()
+})
+
+test('More: the note under Open project agents says no-terminal and carries the gate\'s detail', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.pa!.gate = paGate('off', 'no-terminal')
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab:more' })
+  expect(await paTexts(ui)).toContain('on in settings, but this session is not in a supported terminal (Luneterm): LUNETERM_BIN is not set')
+  expect(await paTexts(ui)).not.toContain('off: no tools and no messages')
+  await ui.unmount()
+})
+
+test('More: an unreadable setting shows ? and takes no press', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.pa!.settings.project_agents_max = 'many'
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab:more' })
+  expect(await buttonText(ui, 'pa-set:max')).toBe('Most open at once: ?')
+  await ui.press({ key: 'pa-set:max' })
+  expect(w.paRuns.some(a => a[1] === 'set')).toBe(false)
+  await ui.unmount()
+})
+
+test('More: a refused `setting set` shows its first stderr line under the row, and the row keeps the stored value', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.paSetRefuses = true
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab:more' })
+  await ui.press({ key: 'pa-set:mode' })
+  expect(w.paRuns).toContainEqual(['setting', 'set', 'project_agents', 'offer'])
+  expect(await paTexts(ui)).toContain('the setting file is read-only')
+  expect(await buttonText(ui, 'pa-set:mode')).toBe('Open project agents: auto')
+  await ui.unmount()
+})
+
+test('More: folding the tab runs no load; opening it does not wait for a setting read that never answers (F4)', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab:more' })
+  const runs = w.settingRuns.length
+  const paRuns = w.paRuns.length
+  await ui.press({ key: 'tab:more' })                          // folds
+  expect(w.settingRuns.length).toBe(runs)
+  expect(w.paRuns.length).toBe(paRuns)
+  let release: () => void = () => {}
+  w.paSettingHang = new Promise<void>(r => { release = r })   // the project_agent reads never answer
+  await ui.press({ key: 'tab:more' })                          // opens: the tab draws without them
+  expect(await buttonText(ui, 'pa-set:mode')).toBe('Open project agents: auto')
+  expect(await buttonText(ui, 'opt-mythos')).toMatch(/^\[ \] Offer Mythos/)
+  release()
+  await ui.unmount()
 })

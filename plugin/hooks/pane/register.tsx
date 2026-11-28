@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { About, AboutPart, AskState, ChangeDraft, DoctorState, Draft, Drafts, IndexStatus, PlainEntry, QState, Snapshot, StatusJson, StatusMilestone, StatusQuestion, StatusStep, StatusTask, Tab } from '../../types'
+import type { About, AboutPart, AskState, ChangeDraft, DoctorState, Draft, Drafts, IndexStatus, PaData, PlainEntry, QState, Snapshot, StatusJson, StatusMilestone, StatusQuestion, StatusStep, StatusTask, Tab } from '../../types'
 import {
   ago, askContext, barCells, barLayout, clip, dividerLine, elapsed, fold, headingLine, goalLine, hhmm, idleMinutes, indexCandidates, indexDetails, indexHeadline, indexTarget,
   doctorAutoCount, doctorCouldNot, doctorProblems, doctorUnfixed, parseDoctor,
@@ -16,6 +16,14 @@ import {
 } from './lib'
 import type { ItemState, MdLine, MemoryState } from './lib'
 import { noteTurnEnd } from '../pa/register'
+import { parseGate, parsePoll, sanitize } from '../pa/lib'
+import type { Gate } from '../pa/lib'
+import {
+  ADOPT_NO_MODE, ASK_FAILED, CHECK_GONE, CHECK_LIST_ARGV, GATE_ARGV, LIST_ARGV, NOTERM_TEXT, NO_SETTINGS, OFF_TEXT, OPEN_TIMEOUT, SETTING_NAMES, addPath, advance, busyBelow,
+  busyIds, cardKind, cardModel, checkAskArgv, checkLines, driverBanner, forceConfirm, foldedWords, headerWords, inScope, isPath, isTaskKey, isUuid, needsCheck, nextValue, nothingToOverride,
+  overrideArgv, parseCheckRecord, parseChecks, parseList, parseOpenUnmanaged, parseSetting, pollArgv, refusalLine, repoOf, repoTitle, settingGetArgv, verbArgv,
+} from './agents'
+import type { AgentRow, PaAction, PaCheck, PaPress, PaResult, PaSettings, SettingName, VerbSpec } from './agents'
 import { ensureLoaded, formatRow, pillsRow, pressFormat, pressPills, pressSetting, settingRows } from '../ui/format-view'
 
 const PANE = 'orch-pane'
@@ -76,6 +84,31 @@ const DRAFTS_KEY = 'drafts'
 const EMPTY_Q: QState = { current: {}, group: {}, fetched: {}, full: {}, viewing: {}, pinned: {}, changes: {}, sending: {}, error: {} }
 const qstate = atom({ plugin: 'orch', key: 'qstate' } as const, EMPTY_Q)
 const hist = atom({ plugin: 'orch', key: 'hist' } as const, { query: '', page: 0 })
+
+// The Project agents card's reads (steps 2 and 3 of M5). `gate` is null until it has been read (or when it failed or printed a
+// bad shape): the card is then not drawn. The three answers keep their last good value and the last error of each read (PaData).
+const PA_EMPTY: PaData = { list: null, poll: null, checks: null, errors: { list: null, poll: null, checks: null } }
+const paGate = atom({ plugin: 'orch', key: 'paGate' } as const, null as Gate | null, { shape: 'pa-gate-1' })
+const paData = atom({ plugin: 'orch', key: 'paData' } as const, PA_EMPTY, { shape: 'pa-data-1' })
+const paSettings = atom({ plugin: 'orch', key: 'paSettings' } as const, NO_SETTINGS, { shape: 'pa-settings-1' })
+// This session's repo root (D1), read at pane start and on /orch:pane; null when unknown.
+const paRepo = atom({ plugin: 'orch', key: 'paRepo' } as const, null as string | null, { shape: 'pa-repo-1' })
+// The card's one banner line (D4): a driver-family refusal sets it (step 4), the next action that succeeds through `ctl` clears it.
+const paBanner = atom({ plugin: 'orch', key: 'paBanner' } as const, null as string | null, { shape: 'pa-banner-1' })
+// A More-tab setting press the CLI refused: its row and the first line (shown until the next press or the next opening of More).
+const paSettingError = atom({ plugin: 'orch', key: 'paSettingError' } as const, null as { name: SettingName; line: string } | null, { shape: 'pa-setting-error-1' })
+// The one action in flight (kept for the drawing; `paCurrent` is the truth, set before any await) and the line a finished one leaves
+// under its row until the next action.
+const paActionAtom = atom({ plugin: 'orch', key: 'paAction' } as const, null as PaAction | null, { shape: 'pa-action-1' })
+const paResult = atom({ plugin: 'orch', key: 'paResult' } as const, null as PaResult | null, { shape: 'pa-result-1' })
+let paReading = false
+// A read asked for while another runs goes once more when that one ends (an action's own refresh); `paReadCount` numbers the reads.
+let paAgain = false
+let paReadCount = 0
+let paCurrent: PaAction | null = null
+let paStarting = false
+const PA_OPEN_TIMEOUT_MS = 120000
+const PA_ASK_TIMEOUT_MS = 30000
 
 const AGENTS_SHOWN = 3
 const ROWS_SHOWN = 6   // list rows of Needs you, around the one in view
@@ -723,7 +756,9 @@ async function isOpen($: EngineInterface) {
 }
 
 async function refreshIfOpen($: EngineInterface) {
-  if (await isOpen($)) await fetchStatus($)
+  if (!(await isOpen($))) return
+  await fetchStatus($)
+  await readAgents($)
 }
 
 // A busy Ask or a pending summary whose call was lost (a hot reload drops the code that would settle it; a
@@ -743,10 +778,25 @@ async function expireLost($: EngineInterface) {
   }
 }
 
+// An agent the card shows that is working, starting or being adopted, or a clash check of the card's that waits: the card's spinners
+// turn (gate on only). The same scope as the card (`inScope`, and checks by this session or a shown record's session).
+async function paBusy($: EngineInterface): Promise<boolean> {
+  const gate = await read($, paGate)
+  if (!gate?.on) return false
+  const me = await paMe($)
+  if (me === null) return false
+  const data = await read($, paData)
+  const windows = (await $.env.get('OS')) === 'Windows_NT'
+  const scoped = data.list ? inScope(data.list, me, await read($, paRepo), windows) : []
+  const mine = new Set([me, ...scoped.map(a => a.sessionId)])
+  return scoped.some(a => a.state !== 'closed' && ['working', 'starting', 'adopting'].includes(a.shown))
+    || (data.checks ?? []).some(c => c.state === 'open' && c.overriddenAt === null && mine.has(c.by))
+}
+
 async function spinIfRunning($: EngineInterface) {
   await expireLost($)
   const [snap, all] = [await read($, snapshot), await read($, showAll)]
-  const running = (snap.data?.tasks ?? []).some(t => (all || isMine(t)) && isRunning(t))
+  const running = (snap.data?.tasks ?? []).some(t => (all || isMine(t)) && isRunning(t)) || (await paBusy($))
   const loading = (await read($, ask)).state === 'busy' || Object.values(await read($, plain)).some(p => p.state === 'pending')
   if ((running || loading) && (await isOpen($))) await update($, frame, n => ((n ?? 0) + 1) % FRAME_WRAP)
 }
@@ -868,6 +918,414 @@ async function toggleMythos($: EngineInterface) {
     // Read back below: the box shows the stored value either way.
   }
   await loadMythos($)
+}
+
+// -- Project agents: what the card reads ----------------------------------------------------------------
+// Four reads per tick while the pane is open and the gate is on, one while it is off or unread (D3): `gate`, then `list`,
+// `poll` (never `--ack`) and `check list` in parallel. Nothing here writes; the actions are separate.
+
+type PaRan = { ok: true; stdout: string } | { ok: false; error: string }
+
+// One CLI call; a failure to start, a non-zero exit and a timeout all come back as one line of text.
+async function paRun($: EngineInterface, where: Where, args: string[], timeoutMs: number = RUN_TIMEOUT_MS): Promise<PaRan> {
+  try {
+    const ran = await $.process.run([...(where.windows ? ['python'] : []), where.orch, ...args], { timeoutMs })
+    return ran.exitCode === 0 ? { ok: true, stdout: ran.stdout } : { ok: false, error: firstLine(ran.stderr) || `exit ${ran.exitCode}` }
+  } catch (err) {
+    return { ok: false, error: errorText(err) }
+  }
+}
+
+// This session's id when it is a lowercase UUID, else null.
+async function paMe($: EngineInterface): Promise<string | null> {
+  try {
+    const id = await $.session.id()
+    return isUuid(id) ? id : null
+  } catch {
+    return null
+  }
+}
+
+// `orch setting get` of the three settings (in parallel); a read that fails leaves its value as it was.
+async function loadPaSettings($: EngineInterface) {
+  const where = await whereIsOrch($)
+  if (!where) return
+  const got = await Promise.all(SETTING_NAMES.map(async name => ({ name, ran: await paRun($, where, settingGetArgv(name)) })))
+  const next: Partial<PaSettings> = {}
+  for (const { name, ran } of got) {
+    if (!ran.ok) continue
+    const value = parseSetting(name as SettingName, ran.stdout)
+    if (value === null) continue
+    if (name === 'project_agents') next.mode = value as PaSettings['mode']
+    else if (name === 'project_agents_max') next.max = value as number
+    else next.idleMin = value as number
+  }
+  await update($, paSettings, s => ({ ...(s ?? NO_SETTINGS), ...next }))
+}
+
+// The repo root of this session's folder (one git call): the card's scope rule for "a new session in the same repo".
+async function loadPaRepo($: EngineInterface) {
+  const where = await whereIsOrch($)
+  if (!where) return
+  let root: string | null = null
+  try {
+    const ran = await $.process.run(['git', '-C', where.cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { timeoutMs: RUN_TIMEOUT_MS })
+    root = ran.exitCode === 0 ? repoOf(ran.stdout, where.windows) : null
+  } catch {
+    root = null
+  }
+  await update($, paRepo, () => root)
+}
+
+// -- Project agents: the More tab's three settings (D14) -------------------------------------------------
+// A press sets the next value through the CLI (argv array, never a string), then reads the settings and the gate, so the card
+// leaves or enters its off state at once. A value that is not read (`?`) takes no press.
+async function pressPaSetting($: EngineInterface, name: SettingName) {
+  const where = await whereIsOrch($)
+  if (!where) return
+  const cur = (await read($, paSettings)) ?? NO_SETTINGS
+  const current = name === 'project_agents' ? cur.mode : name === 'project_agents_max' ? cur.max : cur.idleMin
+  if (current === null) return
+  await update($, paSettingError, () => null)
+  const ran = await paExec($, where, ['setting', 'set', name, nextValue(name, current)], RUN_TIMEOUT_MS)
+  if ('timedOut' in ran) await update($, paSettingError, () => ({ name, line: sanitize(ran.error, 200) }))
+  else if (ran.exitCode !== 0) await update($, paSettingError, () => ({ name, line: refusalLine(ran.stderr) || `exit ${ran.exitCode}` }))
+  await loadPaSettings($)
+  await readAgents($, false, true)
+}
+
+// -- Project agents: the actions and the C5 route ------------------------------------------------------
+// A press runs the verb the user pressed. Only the CLI's fixed "needs a clear clash check" refusal sends it into the route
+// (`check ask`, then the verb with `--check`); `check override` runs only from the `Go ahead anyway` button (paGoAhead). One action
+// at a time: `paCurrent` is set before any await, and a phase is written before the call that follows it.
+
+type PaExec = { exitCode: number; stdout: string; stderr: string } | { timedOut: true; error: string }
+
+// One CLI call that keeps its exit code and stderr; a call that cannot start or is still running at its time limit is `timedOut`.
+async function paExec($: EngineInterface, where: Where, args: string[], timeoutMs: number): Promise<PaExec> {
+  try {
+    const ran = await $.process.run([...(where.windows ? ['python'] : []), where.orch, ...args], { timeoutMs })
+    return { exitCode: ran.exitCode, stdout: ran.stdout, stderr: ran.stderr }
+  } catch (err) {
+    return { timedOut: true, error: errorText(err) }
+  }
+}
+
+async function paSet($: EngineInterface, a: PaAction | null) {
+  paCurrent = a
+  await update($, paActionAtom, () => (a ? { ...a } : null))
+}
+
+// The action ends: its line (when it has one) goes under its row, and the data is read again at once.
+async function paFinish($: EngineInterface, a: PaAction, line: string | null, tone: PaResult['tone'] = 'error') {
+  if (paCurrent === a) await paSet($, null)
+  await update($, paResult, () => (line === null || line === '' ? null : { key: a.rowKey, line: sanitize(line, 200), tone }))
+  await readAgents($, false, true)
+}
+
+const paBase = { phase: 'running', checkId: null, askedRead: -1, text: null, forceLabel: '', unmanaged: [] } as const
+
+// What a press asks: the action to run, or null (nothing runs: a stale id, or a line was shown instead).
+async function paPlan($: EngineInterface, press: PaPress, rowKey: string | null): Promise<PaAction | null> {
+  const where = await whereIsOrch($)
+  const me = await paMe($)
+  if (!where || me === null) return null
+  const data = await read($, paData)
+  const agent = (id: string) => data.list?.agents.find(a => a.id === id)
+  const show = (key: string, line: string) => update($, paResult, () => ({ key, line, tone: 'error' as const }))
+  const open = (key: string, path: string, task: string | null): PaAction =>
+    ({ ...paBase, unmanaged: [], rowKey: key, spec: { v: 'open', path, task, fresh: false }, route: null })
+  switch (press.kind) {
+    case 'focus': {
+      const rec = agent(press.id)
+      return rec && rec.state !== 'closed' ? { ...paBase, unmanaged: [], rowKey: press.id, spec: { v: 'focus', id: press.id }, route: null } : null
+    }
+    case 'stop': {
+      const rec = agent(press.id)
+      if (!rec || rec.state === 'closed') return null
+      return {
+        ...paBase, unmanaged: [], rowKey: press.id, spec: { v: 'close', id: press.id, force: false },
+        route: { repo: rec.repoRoot, target: { action: 'stop', flag: '--agent', value: press.id } },
+      }
+    }
+    case 'release': {
+      const rec = agent(press.id)
+      return rec && rec.state !== 'closed' && rec.origin === 'adopted' ? { ...paBase, unmanaged: [], rowKey: press.id, spec: { v: 'release', id: press.id }, route: null } : null
+    }
+    case 'start': {
+      const rec = agent(press.id)
+      return rec && rec.state === 'closed' && isPath(rec.repoRoot, where.windows) && isTaskKey(rec.task) ? open(press.id, rec.repoRoot, rec.task) : null
+    }
+    case 'add':
+      return isPath(press.path, where.windows) ? open('add', press.path, null) : null
+    case 'typed': {
+      const typed = addPath(press.text, where.home, where.windows)
+      if (!typed.ok) {
+        await show('add', typed.reason)
+        return null
+      }
+      return open('add', typed.path, null)
+    }
+    case 'adopt': {
+      const key = rowKey ?? press.sessionId
+      const task = press.task ?? null
+      if (!isUuid(press.sessionId) || (task !== null && !isTaskKey(task))) return null
+      if ((data.poll?.mode ?? null) === null) {
+        await show(key, ADOPT_NO_MODE)
+        return null
+      }
+      return {
+        ...paBase, unmanaged: [], rowKey: key, spec: { v: 'adopt', sessionId: press.sessionId, task },
+        route: { repo: press.cwd, target: { action: 'adopt', flag: '--session', value: press.sessionId } },
+      }
+    }
+  }
+}
+
+// What a press on one of the card's buttons does.
+async function paAct($: EngineInterface, press: PaPress, rowKey: string | null = null): Promise<void> {
+  if (paCurrent !== null || paStarting) return // one action at a time: one that runs, asks or waits holds the others off
+  paStarting = true
+  let a: PaAction | null = null
+  try {
+    a = await paPlan($, press, rowKey)
+    if (a) paCurrent = a
+  } finally {
+    paStarting = false
+  }
+  if (!a) return
+  await paSet($, a)
+  await update($, paResult, () => null)
+  await paAttempt($, a, null)
+}
+
+// Run the action's verb once (with `check` after the route), then act on what the CLI answered.
+async function paAttempt($: EngineInterface, a: PaAction, check: string | null) {
+  try {
+    const where = await whereIsOrch($)
+    const me = await paMe($)
+    const argv = where && me !== null ? verbArgv(a.spec, me, where.windows, check) : null
+    if (!where || !argv) {
+      await paFinish($, a, 'this cannot run here')
+      return
+    }
+    const ran = await paExec($, where, argv, a.spec.v === 'open' ? PA_OPEN_TIMEOUT_MS : RUN_TIMEOUT_MS)
+    await paOutcome($, a, ran, check)
+  } catch (err) {
+    await paFinish($, a, errorText(err))
+  }
+}
+
+async function paOutcome($: EngineInterface, a: PaAction, ran: PaExec, check: string | null) {
+  if ('timedOut' in ran) {
+    // `open` may well finish after its time limit: say so, never invite a second press.
+    await (a.spec.v === 'open' ? paFinish($, a, OPEN_TIMEOUT, 'warning') : paFinish($, a, ran.error || 'timed out'))
+    return
+  }
+  if (ran.exitCode === 0) {
+    if (a.spec.v === 'focus' || a.spec.v === 'close' || a.spec.v === 'open') await update($, paBanner, () => null) // it went through `ctl`
+    await paFinish($, a, null)
+    return
+  }
+  if (ran.exitCode === 4 && a.spec.v === 'open') {
+    const found = parseOpenUnmanaged(ran.stdout) ?? []
+    if (found.length > 0) {
+      a.phase = 'unmanaged'
+      a.unmanaged = found
+      a.text = `You already have a session open in ${repoTitle(a.spec.path) ?? 'that folder'}`
+      await paSet($, a)
+      return
+    }
+  }
+  if (check === null && a.route !== null && needsCheck(ran.stderr)) {
+    await paRoute($, a)
+    return
+  }
+  if (a.spec.v === 'close' && !a.spec.force && busyBelow(ran.stderr)) {
+    const data = await read($, paData)
+    const task = data.list?.agents.find(x => x.id === a.rowKey)?.task ?? 'it'
+    const below = busyIds(ran.stderr).map(id => data.list?.agents.find(x => x.id === id)?.task ?? id)
+    a.phase = 'confirm'
+    a.text = forceConfirm(task, below)
+    a.forceLabel = `Stop ${sanitize(task, 40)}`
+    await paSet($, a)
+    return
+  }
+  const banner = driverBanner(ran.stderr)
+  if (banner) await update($, paBanner, () => banner)
+  await paFinish($, a, refusalLine(ran.stderr) || `exit ${ran.exitCode}`)
+}
+
+// C5's route: ask a check for the action; a clear one runs the verb with it at once, an open or clash one waits (paAdvance).
+async function paRoute($: EngineInterface, a: PaAction) {
+  const where = await whereIsOrch($)
+  const me = await paMe($)
+  const argv = a.route && where && me !== null ? checkAskArgv(a.route.repo, a.route.target, me, where.windows) : null
+  if (!where || !argv) {
+    await paFinish($, a, ASK_FAILED)
+    return
+  }
+  const ran = await paExec($, where, argv, PA_ASK_TIMEOUT_MS)
+  if ('timedOut' in ran) {
+    await paFinish($, a, `${ASK_FAILED}: ${ran.error}`)
+    return
+  }
+  const rec = ran.exitCode === 0 ? parseCheckRecord(ran.stdout) : null
+  if (!rec) {
+    await paFinish($, a, refusalLine(ran.stderr) || ASK_FAILED)
+    return
+  }
+  a.checkId = rec.id
+  a.askedRead = paReadCount
+  if (rec.state === 'clear' || rec.overriddenAt !== null) {
+    await paAttempt($, a, rec.id)
+    return
+  }
+  a.phase = rec.state === 'clash' ? 'clash' : 'waiting'
+  await paSet($, a)
+  await readAgents($, false, true)
+}
+
+// A read of `check list` just returned (`checks` null: it failed or was not understood). A pending action moves on from it: its
+// check turned clear (or was overridden by someone) -> the verb runs once; it is gone -> the action ends; else it waits or clashes.
+// Never an override.
+async function paAdvance($: EngineInterface, checks: PaCheck[] | null, readAt: number) {
+  const a = paCurrent
+  if (!a) return
+  const next = advance(a, checks, readAt)
+  if (next === 'none') return
+  if (next === 'waiting' || next === 'clash') {
+    if (a.phase !== next) {
+      a.phase = next
+      await paSet($, a)
+    }
+    return
+  }
+  a.phase = 'running' // before the first await: a second tick, a press or a read sees it
+  await paSet($, a)
+  if (next === 'gone') await paFinish($, a, CHECK_GONE)
+  else await paAttempt($, a, a.checkId)
+}
+
+// The `Go ahead anyway` button's press: the one place `check override` runs, and nothing else calls this. The user's own act (C5).
+async function paGoAhead($: EngineInterface) {
+  const a = paCurrent
+  if (!a || (a.phase !== 'waiting' && a.phase !== 'clash') || a.checkId === null) return
+  const checkId = a.checkId
+  a.phase = 'running'
+  await paSet($, a)
+  try {
+    const where = await whereIsOrch($)
+    const me = await paMe($)
+    const argv = me !== null ? overrideArgv(checkId, me) : null
+    if (!where || !argv) {
+      await paFinish($, a, 'this cannot run here')
+      return
+    }
+    const ran = await paExec($, where, argv, RUN_TIMEOUT_MS)
+    if ('timedOut' in ran) {
+      await paFinish($, a, ran.error || 'timed out')
+      return
+    }
+    if (ran.exitCode !== 0 && !nothingToOverride(ran.stderr, checkId)) {
+      await paFinish($, a, refusalLine(ran.stderr) || `exit ${ran.exitCode}`)
+      return
+    }
+    await paAttempt($, a, checkId)
+  } catch (err) {
+    await paFinish($, a, errorText(err))
+  }
+}
+
+// Cancel, Keep running, Not now: drop an action that waits for the user. Nothing runs.
+async function paCancel($: EngineInterface) {
+  const a = paCurrent
+  if (!a || a.phase === 'running') return
+  await paSet($, null)
+}
+
+// `Stop <task>` after the confirm: the stop again, forced (it then needs its own check).
+async function paForce($: EngineInterface) {
+  const a = paCurrent
+  if (!a || a.phase !== 'confirm' || a.spec.v !== 'close') return
+  a.spec = { ...a.spec, force: true }
+  a.phase = 'running'
+  await paSet($, a)
+  await paAttempt($, a, null)
+}
+
+// `Use it`: adopt the session that is already open there instead of opening a second one (the task, if the open had one, goes with it).
+async function paUse($: EngineInterface) {
+  const a = paCurrent
+  if (!a || a.phase !== 'unmanaged' || a.spec.v !== 'open') return
+  const entry = a.unmanaged.find(u => u.adoptable && isUuid(u.sessionId))
+  if (!entry) return
+  const { rowKey, spec } = a
+  await paSet($, null)
+  await paAct($, { kind: 'adopt', sessionId: entry.sessionId, cwd: entry.cwd || spec.path, ...(spec.task ? { task: spec.task } : {}) }, rowKey)
+}
+
+// `Open a separate one`: the same open, with `--new`.
+async function paSeparate($: EngineInterface) {
+  const a = paCurrent
+  if (!a || a.phase !== 'unmanaged' || a.spec.v !== 'open') return
+  a.spec = { ...a.spec, fresh: true }
+  a.phase = 'running'
+  a.unmanaged = []
+  a.text = null
+  await paSet($, a)
+  await paAttempt($, a, null)
+}
+
+// `settings`: read the three settings now too (the gate first reading on does it anyway). `again`: an action's own refresh, which
+// goes once more after a read that is running now (so it never sees data older than the action).
+async function readAgents($: EngineInterface, settings: boolean = false, again: boolean = false) {
+  if (paReading) {
+    if (again) paAgain = true
+    return
+  }
+  paReading = true
+  const readAt = ++paReadCount
+  try {
+    const where = await whereIsOrch($)
+    if (!where) return
+    const before = await read($, paGate)
+    const gateRan = await paRun($, where, GATE_ARGV)
+    const gate = gateRan.ok ? parseGate(gateRan.stdout) : null
+    await update($, paGate, () => gate)
+    const me = gate?.on ? await paMe($) : null
+    if (!gate || !gate.on || me === null) {
+      // Off, unread or no session id: nothing else is read, and nothing stale stays; an action that waits for a check ends with it.
+      await update($, paData, () => PA_EMPTY)
+      if (paCurrent !== null && paCurrent.phase !== 'running') await paSet($, null)
+      return
+    }
+    if (settings || !before?.on) await loadPaSettings($)
+    const poll = pollArgv(me)!
+    const [list, polled, checks] = await Promise.all([paRun($, where, LIST_ARGV), paRun($, where, poll), paRun($, where, CHECK_LIST_ARGV)])
+    const bad = (what: string) => `${what} printed something unexpected`
+    const l = list.ok ? parseList(list.stdout) : null
+    const p = polled.ok ? parsePoll(polled.stdout) : null
+    const c = checks.ok ? parseChecks(checks.stdout) : null
+    await update($, paData, (s): PaData => {
+      const cur = s ?? PA_EMPTY
+      return {
+        list: l ?? cur.list, poll: p ?? cur.poll, checks: c ?? cur.checks,
+        errors: {
+          list: list.ok ? (l ? null : bad('list')) : list.error,
+          poll: polled.ok ? (p ? null : bad('poll')) : polled.error,
+          checks: checks.ok ? (c ? null : bad('check list')) : checks.error,
+        },
+      }
+    })
+    await paAdvance($, c, readAt)
+  } finally {
+    paReading = false
+    if (paAgain) {
+      paAgain = false
+      await readAgents($)
+    }
+  }
 }
 
 // `orch setting get agent_docs` -> the atom (on only when the CLI prints `on`; any failure leaves it as it was).
@@ -1275,15 +1733,20 @@ export async function startPane($: EngineInterface): Promise<void> {
   autoFailed.clear()
   autoDone.clear()
   autoBusy = false
+  paCurrent = null
+  paStarting = false
+  paAgain = false
   void loadAi($)
   void loadMythos($)
   void loadAgentDocs($)
   void loadDrafts($)
+  void loadPaRepo($)
   void (async () => {
     const data = await fetchStatus($)
     if (data?.tasks.some(isMine) && !(await read($, dismissed))) {
       await $.ui.open({ id: PANE, title: TITLE })
     }
+    if (await isOpen($)) await readAgents($)
   })()
 }
 
@@ -1295,6 +1758,8 @@ export const registerPane: Register = on => {
     await update($, snapshot, s => ({ ...(s ?? EMPTY), about: null }))
     await $.ui.open({ id: PANE, title: TITLE })
     await fetchStatus($)
+    await loadPaRepo($)
+    await readAgents($, true)
 
     return { text: 'Orchestration pane opened.' }
   })
@@ -2098,11 +2563,14 @@ export const registerPane: Register = on => {
     let uiFormat: { on: boolean; note: string | null } | null = null
     let uiPills: { on: boolean; note: string | null } | null = null
     let uiRows: Awaited<ReturnType<typeof settingRows>> = []
+    // The Project agents settings (More only): the stored values and the gate's note (D14); nothing is read while More is shut.
+    let paMore: { settings: PaSettings; gate: Gate | null; error: { name: SettingName; line: string } | null } | null = null
     if (openTab === 'more') {
       await ensureLoaded($)
       uiFormat = await formatRow($)
       uiPills = await pillsRow($)
       uiRows = await settingRows($)
+      paMore = { settings: (await read($, paSettings)) ?? NO_SETTINGS, gate: await read($, paGate), error: await read($, paSettingError) }
     }
 
     // The Doctor section: problems only, fix text dim beneath; none -> one success line.
@@ -2133,11 +2601,27 @@ export const registerPane: Register = on => {
       return rows
     }
 
+    // The Project agents rows (D14): the three choices. The first one's note is the refused press's line, else the gate's note.
+    const paSettingRows = (m: NonNullable<typeof paMore>): RenderChildren[] => {
+      const gate = m.gate
+      const kind = gate ? cardKind(gate) : null
+      const gateNote = gate && kind === 'noterm'
+        ? `on in settings, but this session is not in a supported terminal (Luneterm)${gate.detail ? `: ${sanitize(gate.detail, 200)}` : ''}`
+        : kind === 'off' ? 'off: no tools and no messages; the card shows how to turn it on' : null
+      const refused = (name: SettingName) => (m.error?.name === name ? m.error.line : null)
+      return [
+        choice('pa-set:mode', 'Open project agents', m.settings.mode ?? '?', refused('project_agents') ?? gateNote, () => pressPaSetting($, 'project_agents')),
+        choice('pa-set:max', 'Most open at once', m.settings.max === null ? '?' : String(m.settings.max), refused('project_agents_max'), () => pressPaSetting($, 'project_agents_max')),
+        choice('pa-set:idle', 'Close after idle', m.settings.idleMin === null ? '?' : `${m.settings.idleMin} min`, refused('project_agent_idle_min'), () => pressPaSetting($, 'project_agent_idle_min')),
+      ]
+    }
+
     // The More tab: one titled divider per section, each section's rows indented. `spaced` puts a blank row between rows.
     const moreTab = () => {
       const index = indexRows()
       const sections: { title: string; rows: RenderChildren[]; spaced?: boolean }[] = [
         ...(index.length > 0 ? [{ title: 'Index', rows: index }] : []),
+        ...(paMore ? [{ title: 'Project agents', spaced: true, rows: paSettingRows(paMore) }] : []),
         {
           title: 'Advanced options',
           spaced: true,
@@ -2196,13 +2680,18 @@ export const registerPane: Register = on => {
         {TABS.flatMap((t, i) => [
           i > 0 ? <Text dimColor>{' │ '}</Text> : null,
           <Button key={`tab:${t.id}`} plain onPress={async () => {
-            if (t.id === 'more') {
-              await ensureLoaded($)   // orch-ui's stored settings, before the first draw of its section
-              await loadMythos($)     // the CLI's value, in case it changed since the last look
-              await loadAgentDocs($)
-              await loadMemory($)
-            }
+            const opening = t.id === 'more' && (await read($, tab)) !== 'more'
             await update($, tab, cur => (cur === t.id ? null : t.id))
+            // Opening More starts its loads without awaiting them (F4): the tab draws at once and each value shows when its read
+            // returns. Folding runs none. Mythos first, as before.
+            if (opening) {
+              await update($, paSettingError, () => null)   // a refused press's line lasts until the settings are read again
+              void ensureLoaded($)    // orch-ui's stored settings
+              void loadMythos($)      // the CLI's value, in case it changed since the last look
+              void loadAgentDocs($)
+              void loadMemory($)
+              void loadPaSettings($)  // the Project agents settings (D3)
+            }
           }}>
             <Text bold={openTab === t.id ? true : undefined} underline={openTab === t.id ? true : undefined}
               color={openTab === t.id ? 'suggestion' : undefined} dimColor={openTab === t.id ? undefined : true}>{t.label}</Text>
@@ -2212,12 +2701,260 @@ export const registerPane: Register = on => {
     )
     const tabBody = openTab === null ? [] : [blank, ...{ history: historyTab, ask: askTab, more: moreTab }[openTab]()]
 
-    // A section: its heading over its cards, two blank rows below what precedes it. An empty one is not drawn.
-    const section = (title: string, list: StatusTask[]) =>
-      list.length === 0 ? null : (
+    // -- the Project agents card (M5): drawn from agents.ts's model; its buttons all go to paAct (step 4 runs them) ----------
+    const paNow = await read($, paActionAtom)
+    const paRes = await read($, paResult)
+    const paChoice = (key: string, label: string, run: () => Promise<void>) => (
+      <Button key={key} plain onPress={run}><Text color="suggestion">{label}</Text></Button>
+    )
+    // The pending clash check's `Go ahead anyway` / `Cancel` pair, built here only: its row in Clash checks and the fallback for a
+    // check with no row both draw this, so `Go ahead anyway` (paGoAhead, the one place `check override` runs) has one button site.
+    const paGoCancel = (id: string) => (
+      <Box flexDirection="row" columnGap={2}>{paChoice(`pa:go:${id}`, 'Go ahead anyway', () => paGoAhead($))}{paChoice(`pa:cancel:${id}`, 'Cancel', () => paCancel($))}</Box>
+    )
+    // What the action in flight and the line a finished one left show under their row (`key`: an agent id, a session id or `add`).
+    const paLines = (key: string): RenderChildren[] => {
+      const out: RenderChildren[] = []
+      if (paRes && paRes.key === key) out.push(<Text color={paRes.tone}>{sanitize(paRes.line, 200)}</Text>)
+      if (paNow && paNow.rowKey === key) {
+        if (paNow.phase === 'running') out.push(<Text dimColor>working…</Text>)
+        else if (paNow.phase === 'waiting') out.push(<Text dimColor>waiting for a clash check (see Clash checks)</Text>)
+        else if (paNow.phase === 'clash') out.push(<Text color="warning">clash found (see Clash checks)</Text>)
+        else if (paNow.phase === 'confirm') {
+          out.push(
+            <Text color="warning">{paNow.text}</Text>,
+            <Box flexDirection="row" columnGap={2}>{paChoice('pa:force', paNow.forceLabel, () => paForce($))}{paChoice('pa:keep', 'Keep running', () => paCancel($))}</Box>,
+          )
+        } else if (paNow.phase === 'unmanaged') {
+          out.push(
+            <Text color="warning">{paNow.text}</Text>,
+            <Box flexDirection="row" columnGap={2}>
+              {paNow.unmanaged.some(u => u.adoptable && isUuid(u.sessionId)) ? paChoice('pa:use', 'Use it', () => paUse($)) : null}
+              {paChoice('pa:new', 'Open a separate one', () => paSeparate($))}
+              {paChoice('pa:notnow', 'Not now', () => paCancel($))}
+            </Box>,
+          )
+        }
+      }
+      return out
+    }
+    const paButton = (key: string, label: string, press: PaPress, dim: boolean = false) => (
+      <Button key={key} plain onPress={() => paAct($, press)}>
+        <Text color={dim ? undefined : 'suggestion'} dimColor={dim ? true : undefined}>{label}</Text>
+      </Button>
+    )
+    const paTitle = (key: string, fallback: boolean, left: string, right: RenderChildren) => head(
+      <Button key={key} plain onPress={toggle(key, fallback)}>
+        <Text color="subtle">{isExpanded(key, fallback) ? '▾ ' : '▸ '}</Text>
+        <Text bold>{clip(left, Math.max(8, room - 4))}</Text>
+      </Button>,
+      right,
+    )
+    const glyphOf = (shown: string) => {
+      if (shown === 'question') return <Text color="warning">?</Text>
+      if (shown === 'stalled') return <Text color="warning">!</Text>
+      if (shown === 'idle') return <Text dimColor>·</Text>
+      return <Text color="claude">{spin}</Text>
+    }
+    const rightColor = (shown: string) => (shown === 'question' || shown === 'stalled' ? 'warning' : shown === 'idle' ? undefined : 'claude')
+
+    // One agent: its line (glyph, task, state and age), the question, the warnings, the opener and the buttons, the task
+    // agents it drives (D2), then its children one level in.
+    const paRow = (r: AgentRow, depth: number, first: boolean): RenderChildren => {
+      const pad = 2 * depth
+      const detail = depth > 0 ? 4 : 2
+      const label = clip(r.label, Math.max(8, inner - pad - detail - r.right.length - 2))
+      const main = r.shown === 'question' ? 'answer in tab' : 'open'
+      const end = r.adopted ? 'release' : 'stop'
+      return (
+        <Box flexDirection="column" marginTop={first ? 0 : 1}>
+          <Box flexDirection="column" paddingLeft={pad}>
+            {head(
+              <Text>{depth > 0 ? <Text dimColor>└ </Text> : null}{glyphOf(r.shown)}{' '}<Text bold>{label}</Text></Text>,
+              <Text color={rightColor(r.shown)} dimColor={r.shown === 'idle' ? true : undefined}>{r.right}</Text>,
+            )}
+            <Box flexDirection="column" paddingLeft={detail}>
+              {r.questionText ? <Text>{clip(r.questionText, Math.max(10, inner - pad - detail))}</Text> : null}
+              {r.warnings.map(w => <Text color="warning">{w}</Text>)}
+              {head(
+                <Text dimColor>{clip(r.second, Math.max(10, inner - pad - detail - main.length - end.length - 4))}</Text>,
+                <Box flexDirection="row" columnGap={2}>
+                  {paButton(`pa:open:${r.id}`, main, { kind: 'focus', id: r.id })}
+                  {r.adopted
+                    ? paButton(`pa:release:${r.id}`, end, { kind: 'release', id: r.id }, true)
+                    : paButton(`pa:stop:${r.id}`, end, { kind: 'stop', id: r.id }, true)}
+                </Box>,
+              )}
+              {paLines(r.id)}
+              {r.taskAgents.length > 0 ? <Box flexDirection="column" paddingLeft={2}>{r.taskAgents.flatMap(agentBlocks)}</Box> : null}
+            </Box>
+          </Box>
+          {r.children.map(c => paRow(c, depth + 1, false))}
+        </Box>
+      )
+    }
+
+    // `null` where the card is not drawn: the gate unread or failed, or this session's id is not a UUID (D4).
+    const paCard = async (): Promise<RenderChildren | null> => {
+      const gate = await read($, paGate)
+      if (!gate) return null
+      const me = await paMe($)
+      if (me === null) return null
+      const kind = cardKind(gate)
+      const dimRight = (text: string) => <Text dimColor>{text}</Text>
+      if (kind === 'off') {
+        return cardFrame([
+          paTitle('pa:off', false, 'Project agents', dimRight('off in orch settings')),
+          ...(isExpanded('pa:off') ? [blank, <Text dimColor>{OFF_TEXT}</Text>] : []),
+        ])
+      }
+      if (kind === 'noterm') {
+        return cardFrame([
+          paTitle('pa:noterm', false, 'Project agents', dimRight('needs Luneterm')),
+          ...(isExpanded('pa:noterm')
+            ? [blank, <Text>{NOTERM_TEXT}</Text>, ...(gate.detail ? [<Text dimColor>{sanitize(gate.detail, 200)}</Text>] : [])]
+            : []),
+        ])
+      }
+
+      const data = await read($, paData)
+      const settings = (await read($, paSettings)) ?? NO_SETTINGS
+      const myRepo = await read($, paRepo)
+      const windows = (await $.env.get('OS')) === 'Windows_NT'
+      const banner = await read($, paBanner)
+      const model = cardModel({ list: data.list, poll: data.poll, checks: data.checks, tasks: everyTask, me, myRepo, windows, settings, now: now ?? Date.now(), pinnedCheck: paNow?.checkId ?? null })
+      const counts = model.header
+      if (!isExpanded('pa:card', true)) {
+        const f = foldedWords(counts, spin ?? '')
+        return cardFrame(paTitle('pa:card', true, 'Project agents',
+          <Text>
+            {f.working ? <Text color="claude">{f.working}</Text> : null}
+            {f.working && f.questions ? '  ' : ''}
+            {f.questions ? <Text color="warning">{f.questions}</Text> : null}
+          </Text>))
+      }
+
+      const hw = headerWords(counts)
+      const repo = repoTitle(myRepo)
+      const alerts = model.alerts.shown.map(a => (
+        <Text>
+          <Text color={a.icon === '✓' ? 'success' : 'warning'}>{a.icon}</Text>
+          {` ${clip(a.text, Math.max(10, inner - 4 - (a.age?.length ?? 0)))}${a.age ? ` · ${a.age}` : ''}`}
+        </Text>
+      ))
+      if (model.alerts.more > 0) alerts.push(<Text dimColor>{`· ${model.alerts.more} more`}</Text>)
+
+      const checks = model.checks.map((c, i) => (
+        <Box flexDirection="column" marginTop={i === 0 ? 0 : 1}>
+          <Text>
+            {c.state === 'open' ? <Text color="claude">{spin}</Text> : c.state === 'clash' ? <Text color="warning">!</Text> : <Text color="success">✓</Text>}
+            {' '}<Text color={c.state === 'clash' ? 'warning' : undefined}>{clip(c.headline, inner - 2)}</Text>
+          </Text>
+          <Box flexDirection="column" paddingLeft={2}>
+            {checkLines(c).map(line => <Text dimColor>{clip(line, inner - 2)}</Text>)}
+            {paNow && paNow.checkId === c.id && (paNow.phase === 'waiting' || paNow.phase === 'clash')
+              ? paGoCancel(c.id)
+              : null}
+          </Box>
+        </Box>
+      ))
+
+      const unmanaged: RenderChildren[] = model.unmanaged.rows.map((u, i) => {
+        const place = u.cwd.split(/[\\/]/).filter(Boolean).pop() ?? ''
+        return (
+          <Box flexDirection="column" marginTop={i === 0 ? 0 : 1}>
+            {head(<Text><Text dimColor>· </Text><Text bold>{clip(u.name, Math.max(8, inner - 4 - place.length))}</Text></Text>, <Text dimColor>{clip(place, 24)}</Text>)}
+            <Box flexDirection="column" paddingLeft={2}>
+              {head(
+                <Text dimColor>{u.reason ?? 'opened by you'}</Text>,
+                u.canAdopt ? paButton(`pa:adopt:${u.sessionId}`, 'adopt', { kind: 'adopt', sessionId: u.sessionId, cwd: u.cwd }) : null,
+              )}
+              {paLines(u.sessionId)}
+            </Box>
+          </Box>
+        )
+      })
+      if (model.unmanaged.note) unmanaged.push(<Text color="warning">{model.unmanaged.note}</Text>)
+      if (model.unmanaged.unreadable) unmanaged.push(<Text color="warning">{model.unmanaged.unreadable}</Text>)
+
+      const closed: RenderChildren[] = model.closed.rows.map((c, i) => (
+        <Box flexDirection="column" marginTop={i === 0 ? 0 : 1}>
+          {head(
+            <Text><Text dimColor>○ </Text><Text bold>{clip(c.label, Math.max(8, inner - 4 - (c.closedAgo?.length ?? 0) - 7))}</Text></Text>,
+            <Box flexDirection="row" columnGap={2}>
+              {c.closedAgo ? <Text dimColor>{c.closedAgo}</Text> : null}
+              {c.canStart ? paButton(`pa:start:${c.id}`, 'start', { kind: 'start', id: c.id }) : null}
+            </Box>,
+          )}
+          {c.reason ? <Box paddingLeft={2}><Text dimColor>{clip(c.reason, inner - 2)}</Text></Box> : null}
+          <Box flexDirection="column" paddingLeft={2}>{paLines(c.id)}</Box>
+        </Box>
+      ))
+      if (model.closed.more > 0) closed.push(<Text dimColor>{`· ${model.closed.more} more`}</Text>)
+
+      const addOpen = isExpanded('pa:add')
+      const add: RenderChildren[] = [
+        <Button key="pa:add" plain onPress={toggle('pa:add')}>
+          <Text color="subtle">{addOpen ? '▾ ' : '▸ '}</Text>Start another project
+        </Button>,
+        ...paLines('add'),
+      ]
+      if (addOpen) {
+        add.push(
+          <Box flexDirection="column" paddingLeft={4}>
+            {model.suggestions.map((sg, i) => head(<Text>{clip(sg.name, Math.max(8, inner - 14))}</Text>, paButton(`pa:add:${i}`, 'start', { kind: 'add', path: sg.path })))}
+            {Input ? <Input key="pa:path" placeholder="Or type a folder path…" submitLabel="start" onSubmit={value => paAct($, { kind: 'typed', text: value })} /> : null}
+            {!Input && model.suggestions.length === 0 ? <Text dimColor>Nothing to suggest here.</Text> : null}
+          </Box>,
+        )
+      }
+
+      // An action (or the line a finished one left) whose row is not drawn any more, and a pending clash check with no row of its own,
+      // still show their lines and buttons: right under the header, so nothing waits on a control that is not there.
+      const drawn = new Set<string>(['add'])
+      const walk = (rows: AgentRow[]) => rows.forEach(r => { drawn.add(r.id); walk(r.children) })
+      model.groups.forEach(g => walk(g.rows))
+      model.unmanaged.rows.forEach(u => drawn.add(u.sessionId))
+      model.closed.rows.forEach(c => drawn.add(c.id))
+      const orphanKeys = [...new Set([paNow?.rowKey, paRes?.key].filter((k): k is string => k !== undefined && !drawn.has(k)))]
+      const checkPending = paNow && paNow.checkId !== null && (paNow.phase === 'waiting' || paNow.phase === 'clash')
+      const checkShown = checkPending && model.checks.some(c => c.id === paNow.checkId)
+      const orphan: RenderChildren[] = [
+        ...orphanKeys.flatMap(k => paLines(k)),
+        ...(checkPending && !checkShown && paNow.checkId !== null
+          ? [paGoCancel(paNow.checkId)]
+          : []),
+      ]
+
+      const readError = data.errors.list ? [<Text color="warning">{clip(`could not read agents: ${sanitize(data.errors.list, 160)}`, room)}</Text>] : []
+      return cardFrame([
+        paTitle('pa:card', true, repo ? `Project agents · ${repo}` : 'Project agents',
+          data.list === null ? null : (
+            <Text>
+              {hw.questions ? <Text color="warning">{`${hw.questions}  `}</Text> : null}
+              <Text dimColor>{hw.open}</Text>
+            </Text>)),
+        ...(banner ? [blank, <Text color="warning">{sanitize(banner, 200)}</Text>] : []),
+        ...(readError.length > 0 ? [blank, ...readError] : []),
+        ...(orphan.length > 0 ? [blank, ...orphan] : []),
+        ...dividerSection('Alerts', undefined, alerts),
+        ...dividerSection('Clash checks', undefined, checks),
+        ...model.groups.flatMap(g => dividerSection(g.title, undefined, g.rows.map((r, i) => paRow(r, 0, i === 0)))),
+        ...dividerSection('Your sessions, not managed', undefined, unmanaged),
+        ...dividerSection('Closed', undefined, closed),
+        ...dividerSection('Add', undefined, add),
+      ])
+    }
+    const paBlock = await paCard()
+
+    // A section: its heading over its cards, two blank rows below what precedes it. An empty one is not drawn. `extra` is
+    // drawn after the cards (the Project agents card, in this session's section).
+    const section = (title: string, list: StatusTask[], extra: RenderChildren | null = null) =>
+      list.length === 0 && !extra ? null : (
         <Box flexDirection="column" marginTop={2}>
           {heading(title)}
           {list.map(taskBlock)}
+          {extra}
         </Box>
       )
     const restTitle = all
@@ -2233,7 +2970,7 @@ export const registerPane: Register = on => {
         {snap.error && <Text color="error">{snap.error}</Text>}
         {!snap.data && !snap.error && <Text dimColor>Loading…</Text>}
         {empty && <Text dimColor>{empty}</Text>}
-        {section('this session', sessionTasks)}
+        {section('this session', sessionTasks, paBlock)}
         {section(restTitle, repoTasks)}
         {cardFrame([tabBar, ...tabBody], 2)}
       </Box>

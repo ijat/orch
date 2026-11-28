@@ -102,6 +102,9 @@ If one task is clearly yours it resumes; if there are several, Claude asks which
 The pane sits beside the chat and shows each task:
 - its goal, state, and progress through its steps;
 - the agents running now;
+- **Project agents** (turned on in More › Project agents): the project agents of this session and its repo, with
+  buttons to open, stop, release, adopt or start them. A stop or adopt that needs a clash check waits for it, and only
+  your press on `Go ahead anyway` overrides a clash;
 - **Needs you**: the questions agents have parked, each option explained in plain words. Pick one and the
   session carries on.
 

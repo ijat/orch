@@ -3,6 +3,8 @@
 // Everything that arrives here from another session or from the model (a poll's text, a tool's input, orch's output) is
 // data: it is checked, cleaned and capped before it reaches the user's screen, the model or a command line.
 
+import type { Gate, Owner, Poll, PollHeld, PollMessage, PollNotice, Self } from '../../types'
+
 export const OPEN_TOOL = 'orch_open'
 export const SEND_TOOL = 'orch_send'
 export const OPEN_TOOL_FULL = `mcp__orch__${OPEN_TOOL}`
@@ -33,7 +35,8 @@ export const utf8Bytes = (text: string) => new TextEncoder().encode(text).length
 
 // -- the two JSON answers the mod reads -----------------------------------------------------------
 
-export type Gate = { on: boolean; value: 'auto' | 'offer' | 'off'; why: 'setting' | 'no-terminal' | null }
+// Their shapes are in the plugin's types contract (plugin/types), where the pane's card keeps them in its state.
+export type { Gate, Owner, Poll, PollHeld, PollMessage, PollNotice, Self } from '../../types'
 
 // The gate verb's answer: one JSON object with `v` 1 and a string `value`, or null (anything else is `off`).
 export function parseGate(stdout: string): Gate | null {
@@ -42,21 +45,10 @@ export function parseGate(stdout: string): Gate | null {
   const value = data.value
   if (value !== 'auto' && value !== 'offer' && value !== 'off') return null
   const why = data.why === 'no-terminal' ? 'no-terminal' : 'setting'
-  return { on: value !== 'off', value, why: value === 'off' ? why : null }
+  const setting = data.setting === 'auto' || data.setting === 'offer' || data.setting === 'off' ? data.setting : null
+  const detail = typeof data.detail === 'string' && data.detail !== '' ? data.detail : null
+  return { on: value !== 'off', value, why: value === 'off' ? why : null, detail, setting }
 }
-
-export type PollMessage = { seq: number; kind: string; text: string; fromSession: string; fromAgent: string | null; fromName: string }
-export type PollNotice = { seq: number; name: string; text: string }
-export type PollHeld = { seq: number; name: string; reason: string }
-// The polling session's own record (D6), registry facts only; null when no record names this session.
-export type Owner = { sessionId: string; agentId: string | null }
-export type Self = {
-  id: string; state: string; origin: 'opened' | 'adopted'; task: boolean; busy: boolean; served: boolean
-  class: 'prompting' | 'bypassing' | null // the session's own permission class (null: not known to orch yet)
-  owners: Owner[]
-}
-// `mode`: the session's mode as orch has it on file, read once with the judgement (null: unknown or absent).
-export type Poll = { message: PollMessage | null; notices: PollNotice[]; held: PollHeld[]; self: Self | null; mode: string | null }
 
 const isSeq = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 1
 
@@ -74,7 +66,7 @@ export function parsePoll(stdout: string): Poll | null {
   }
   const notices: PollNotice[] = []
   for (const n of data.notices) {
-    if (isRecord(n) && isSeq(n.seq) && typeof n.text === 'string') notices.push({ seq: n.seq, name: typeof n.name === 'string' ? n.name : '', text: n.text })
+    if (isRecord(n) && isSeq(n.seq) && typeof n.text === 'string') notices.push({ seq: n.seq, name: typeof n.name === 'string' ? n.name : '', text: n.text, kind: typeof n.kind === 'string' ? n.kind : '', at: typeof n.at === 'string' ? n.at : null })
   }
   const held: PollHeld[] = []
   for (const h of data.held) {
@@ -124,7 +116,7 @@ export function noticeLine(n: PollNotice): string {
 
 export const earlierNoticesLine = (count: number) => `orch: ${count} earlier project-agent notices`
 
-const HELD_WORDS: Record<string, string> = {
+export const HELD_WORDS: Record<string, string> = {
   class: 'the two sessions run in different permission modes',
   'class-unknown': "a session's permission mode is not known to orch yet",
   twin: 'two live processes use that session id',
