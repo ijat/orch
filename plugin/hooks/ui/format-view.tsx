@@ -12,6 +12,7 @@ import {
 } from './format'
 import type { Kind, Part, Route, Row, RowTag } from './format'
 import { textKey } from './lib'
+import { noteTurnStart } from '../pa/register'
 
 export const FORMAT_TOOL = 'set_message_format'
 export const FORMAT_TOOL_FULL = 'mcp__orch__set_message_format'
@@ -1197,6 +1198,7 @@ export function registerFormat(on: On) {
 
   // The main loop's turn runs from here to its turn.complete: a marked reply that streams in is drawn as the placeholder.
   on('turn.start', async ($, e, next) => {
+    if (e.agentId === undefined) noteTurnStart() // the project-agents mod's idle check (pa/register.tsx)
     const out = await next(e)
     if (e.agentId === undefined) await startTurn($).catch(() => undefined)
     return out

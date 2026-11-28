@@ -150,6 +150,10 @@ function world(on: On, result: Ran = { exitCode: 0, stdout: OUTPUT, stderr: '' }
       : [],
   }))
   on('process.run', (_, e) => {
+    // The project-agents mod's own tick (its `gate` read, every 8 s) is not the pane's poll: it fails here, and is not counted.
+    if (e.argv.includes('project-agents')) {
+      return { value: { exitCode: 1, stdout: '', stderr: 'no gate here', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
     if (e.argv[0] === 'uname') {
       return { value: { exitCode: w.uname === null ? 1 : 0, stdout: w.uname ?? '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
