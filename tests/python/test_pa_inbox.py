@@ -187,7 +187,7 @@ class TestPollSelf(Hand):
         self.assertEqual((got["mode"], got["self"]["class"]), ("bypassPermissions", "bypassing"))
         self.mode(A, "auto")
         self.assertEqual(self.poll_all(A)["mode"], "auto")
-        with open(store.mode_path(A), "w") as fh:
+        with open(store.mode_path(A), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("dontAsk\n")
         got = self.poll_all(A)
         self.assertEqual((got["mode"], got["self"]["class"]), (None, None))
