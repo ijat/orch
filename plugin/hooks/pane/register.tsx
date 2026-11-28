@@ -1306,7 +1306,7 @@ export const registerPane: Register = on => {
   })
 
   on('turn.complete', async ($, e, next) => {
-    if (e.agentId === undefined) noteTurnEnd() // the project-agents mod's idle check (pa/register.tsx)
+    if (e.agentId === undefined) noteTurnEnd($) // the project-agents mod's idle check (pa/register.tsx)
     const done = await next(e)
     void refreshIfOpen($)
     // A subagent's own turn.complete carries its agentId; only the main loop's end runs a requested compaction.

@@ -37,11 +37,16 @@ type Notice = { seq: number; name?: string; text?: string }
 const notice = (n: Notice) => ({ v: 1, seq: n.seq, at: '2026-11-28T10:00:00Z', kind: 'question', agent: AGENT, name: n.name ?? 'lib: general', text: n.text ?? 'asked' })
 type Held = { seq: number; name?: string; reason?: string }
 const held = (h: Held) => ({ seq: h.seq, from: { name: h.name ?? 'main session' }, reason: h.reason ?? 'class' })
-const pollOut = (o: { inbox?: Msg[]; notices?: Notice[]; held?: Held[] } = {}) =>
-  ok(JSON.stringify({ inbox: (o.inbox ?? []).map(message), notices: (o.notices ?? []).map(notice), held: (o.held ?? []).map(held), self: null }))
+type Me = { id?: string; state?: string; origin?: 'opened' | 'adopted'; task?: boolean; busy?: boolean; served?: boolean }
+const self = (m: Me) => ({
+  id: m.id ?? AGENT, state: m.state ?? 'idle', shown: m.state ?? 'idle', origin: m.origin ?? 'opened', task: m.task ?? false, class: 'prompting',
+  busy: m.busy ?? false, served: m.served ?? false, owners: [{ session_id: MAIN, agent_id: null }],
+})
+const pollOut = (o: { inbox?: Msg[]; notices?: Notice[]; held?: Held[]; me?: Me | null } = {}) =>
+  ok(JSON.stringify({ inbox: (o.inbox ?? []).map(message), notices: (o.notices ?? []).map(notice), held: (o.held ?? []).map(held), self: o.me ? self(o.me) : null }))
 
 type World = {
-  runs: string[][] // every `project-agents` argv, after the orch path
+  runs: string[][] // every `project-agents` and `setting` argv, after the orch path
   tools: { name: string; isDeferred: unknown }[]
   submits: string[]
   notes: string[]
@@ -50,6 +55,13 @@ type World = {
   poll: () => Ran
   ack: (seq: number) => Ran
   verb: (argv: string[]) => Ran | Promise<Ran>
+  setting: (name: string) => Ran
+  store: Map<string, unknown>
+  files: Map<string, string>
+  tokens: number | undefined
+  compacts: number
+  compact: () => object
+  answer: (tool: string) => unknown // what a built-in tool call (AskUserQuestion, Bash) resolves with, beneath the plugins
   submit: (text: string) => unknown
   sid: string
   preDeny: string | null // what the permission check (classic.PreToolUse, beneath the plugins) answers: a deny, or nothing
@@ -66,6 +78,8 @@ function world(on: On): World & { clock: MockClock } {
     clock, runs: [], tools: [], submits: [], notes: [], logs: [],
     gate: () => gateOn(), poll: () => pollOut(), ack: () => pollOut(), verb: () => ok('{}'),
     submit: text => ({ text }), sid: SID, preDeny: null,
+    setting: () => ok('30\n'), store: new Map(), files: new Map(), tokens: 50_000, compacts: 0, compact: () => ({ messages: [{ role: 'user' as const, text: 'summary', toolUses: [] }] }),
+    answer: () => ({ result: 'done' }),
   }
   mock.env(on, { HOME: '/home/u' })
   on('session.cwd', () => ({ value: '/proj' }))
@@ -95,6 +109,10 @@ function world(on: On): World & { clock: MockClock } {
   on('process.run', async (_, e) => {
     const [orch, ...rest] = e.argv
     const out = (r: Ran) => ({ value: { ...r, isStdoutTruncated: false, isStderrTruncated: false } })
+    if (orch === ORCH && rest[0] === 'setting' && rest[2] === 'project_agent_idle_min') {
+      w.runs.push(rest)
+      return out(w.setting(rest[2]!))
+    }
     if (orch !== ORCH || rest[0] !== 'project-agents') return out(fail(1, 'not under test'))
     w.runs.push(rest)
     if (rest[1] === 'gate') return out(await w.gate())
@@ -103,6 +121,23 @@ function world(on: On): World & { clock: MockClock } {
       return out(ack ? w.ack(Number(ack.slice('--ack='.length))) : w.poll())
     }
     return out(await w.verb(rest))
+  })
+  on('store.get', (_, e) => ({ value: w.store.get(e.key) }))
+  on('store.set', (_, e) => {
+    w.store.set(e.key, JSON.parse(JSON.stringify(e.value)))
+    return { value: undefined }
+  })
+  on('fs.read', (_, e) => {
+    const f = w.files.get(e.path)
+    return f === undefined ? { deny: 'ENOENT: no such file' } : { value: f }
+  })
+  on('classic.PermissionRequest', () => ({}))
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  for (const tool of ['AskUserQuestion', 'Bash']) on('tool.call', { tool }, async () => (await w.answer(tool)) as never)
+  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200_000, ...(w.tokens === undefined ? {} : { tokens: w.tokens }) }, rateLimits: [] } }))
+  on('session.compact', () => {
+    w.compacts++
+    return w.compact() as never
   })
   return w
 }
@@ -167,11 +202,11 @@ test('the gate and poll answers are read strictly', () => {
   expect(parseGate('{"v":1,"value":"auto","why":null}')).toEqual({ on: true, value: 'auto', why: null })
   expect(parseGate('{"v":1,"value":"off","why":"no-terminal"}')).toEqual({ on: false, value: 'off', why: 'no-terminal' })
   for (const bad of ['', 'x', '[]', '{}', '{"v":2,"value":"auto"}', '{"v":1,"value":"AUTO"}', '{"v":1,"value":1}', '{"value":"auto"}']) expect(parseGate(bad)).toBeNull()
-  expect(parsePoll('{"inbox":[],"notices":[],"held":[]}')).toEqual({ message: null, notices: [], held: [] })
+  expect(parsePoll('{"inbox":[],"notices":[],"held":[]}')).toEqual({ message: null, notices: [], held: [], self: null })
   for (const bad of ['', '[]', '{}', '{"inbox":{},"notices":[],"held":[]}', '{"inbox":[],"notices":[]}']) expect(parsePoll(bad)).toBeNull()
   // an inbox entry without its shape is no message; a notice or held entry without its shape is left out
   const odd = parsePoll(JSON.stringify({ inbox: [{ seq: 'x' }], notices: [{ seq: 1 }, null, { seq: 2, text: 't' }], held: [{ seq: 1 }, { seq: 2, reason: 'class' }] }))
-  expect(odd).toEqual({ message: null, notices: [{ seq: 2, name: '', text: 't' }], held: [{ seq: 2, name: '', reason: 'class' }] })
+  expect(odd).toEqual({ message: null, notices: [{ seq: 2, name: '', text: 't' }], held: [{ seq: 2, name: '', reason: 'class' }], self: null })
   expect(toolResult(5, '', 'not a pair\n')).toBe("exit 5\nnot a pair\nThis session and that one are not a pair of orch's, so orch will not carry the message. Use no other route (no SendMessage, no Bash, no file).")
   expect(toolResult(0, '{"use":"agent"}\n', '')).toBe('exit 0\n{"use":"agent"}')
 })
@@ -566,4 +601,406 @@ test('a /clear changes the session id: the next poll starts afresh (a count, not
   await tick(w)
   expect(w.notes).toHaveLength(2)
   expect(w.runs.at(-1)).toEqual(['project-agents', 'poll', `--session=${w.sid}`, '--json'])
+})
+
+// -- the managed session (step 4) -----------------------------------------------------------------
+
+// The reports this session sent, each as its options after `--session=`.
+const reported = (w: World) => w.runs.filter(r => r[1] === 'report').map(r => {
+  expect(r[2]).toBe(`--session=${SID}`)
+  return r.slice(3).join(' ')
+})
+
+function agent(on: On, me: Me = {}) {
+  const w = world(on)
+  w.poll = () => pollOut({ me })
+  return w
+}
+
+const ROLE_FILE = `${PLUGIN_ROOT}/skills/project-agents/agent.md`
+const ROLE_LEAD = `[orch] This session is now a project agent that orch manages (${AGENT}). The text below is orch's own role text for project agents; it comes from no other session.`
+
+const composer = (text = 'typed') => ({ text, origin: { kind: 'composer' } }) as never
+const ask = (...questions: string[]) => ({ tool: 'AskUserQuestion', questions: questions.map(question => ({ question, header: 'h', options: [] })) }) as never
+const permission = (tool: string, input: object = {}, extra: object = {}) => ({ tool_name: tool, tool_input: input, agent_id: undefined, ...extra }) as never
+const end = (reason = 'other') => ({ reason, sessionId: SID, resume: {} }) as never
+
+// A main-thread turn that started and ended: its idle period begins now.
+async function turn($: Engine, w: { clock: MockClock }, id = 't1') {
+  await $.turn.start(turnStart(id))
+  await $.turn.complete(turnDone(id))
+  await w.clock.settle()
+}
+
+// Ticks until `ms` of mock time has passed.
+async function idleFor(w: { clock: MockClock }, ms: number) {
+  for (let t = 0; t < ms; t += 8000) await tick(w)
+}
+
+const closes = (w: World) => w.runs.filter(r => r[1] === 'close')
+const idleReads = (w: World) => w.runs.filter(r => r[0] === 'setting').length
+
+test('a main session (self null) reports nothing', async ($, on) => {
+  const w = world(on)
+  await start($, w)
+  await tick(w)
+  await $.prompt.submit(composer())
+  await turn($, w)
+  await $.tool.call(ask('Which?'))
+  await $.session.end(end())
+  await w.clock.settle()
+  expect(reported(w)).toEqual([])
+})
+
+test('an agent reports working at turn.start and idle at turn.complete; subagent turns are ignored', async ($, on) => {
+  const w = agent(on)
+  await start($, w)
+  await tick(w)
+  await $.turn.start(turnStart('t1'))
+  await w.clock.settle()
+  expect(reported(w)).toEqual(['--state=working'])
+  await $.turn.start(turnStart('a1', { agentId: 'sub' }))
+  await $.turn.complete(turnDone('a1', { agentId: 'sub' }))
+  await w.clock.settle()
+  expect(reported(w)).toEqual(['--state=working'])
+  await $.turn.complete(turnDone('t1'))
+  await w.clock.settle()
+  expect(reported(w)).toEqual(['--state=working', '--state=idle'])
+})
+
+test('reports run one at a time, in event order, under a slow stub; a failed one is not retried', async ($, on) => {
+  const w = agent(on)
+  const pending: ((r: Ran) => void)[] = []
+  w.verb = argv => (argv[1] === 'report' ? new Promise<Ran>(resolve => pending.push(resolve)) : ok('{}'))
+  await start($, w)
+  await tick(w)
+  await $.turn.start(turnStart('t1'))
+  await $.turn.complete(turnDone('t1'))
+  await $.turn.start(turnStart('t2'))
+  await w.clock.settle()
+  expect(reported(w)).toEqual(['--state=working']) // the next waits for this one
+  pending.shift()!(fail(2, 'boom'))
+  await w.clock.settle()
+  expect(reported(w)).toEqual(['--state=working', '--state=idle'])
+  pending.shift()!(ok(''))
+  await w.clock.settle()
+  pending.shift()!(ok(''))
+  await w.clock.settle()
+  expect(reported(w)).toEqual(['--state=working', '--state=idle', '--state=working'])
+})
+
+test('events before the first good poll are reported once the record is known', async ($, on) => {
+  const w = agent(on)
+  await start($, w)
+  await $.prompt.submit(composer())
+  await $.turn.start(turnStart('t1'))
+  await w.clock.settle()
+  expect(reported(w)).toEqual([])
+  await tick(w)
+  expect(reported(w)).toEqual(['--user-input', '--state=working'])
+})
+
+test('a composer prompt reports --user-input; a plugin, peer or notification prompt does not', async ($, on) => {
+  const w = agent(on)
+  await start($, w)
+  await tick(w)
+  await $.prompt.submit({ text: 'x', origin: { kind: 'peer' } } as never)
+  await $.prompt.submit({ text: 'x', origin: { kind: 'task-notification' } } as never)
+  await $.prompt.submit({ text: 'x', origin: { kind: 'plugin', plugin: 'other' } } as never)
+  await w.clock.settle()
+  expect(reported(w)).toEqual([])
+  await $.prompt.submit(composer())
+  await w.clock.settle()
+  expect(reported(w)).toEqual(['--user-input'])
+})
+
+test('AskUserQuestion: a question with its questions joined, then working when the call resolves', async ($, on) => {
+  const w = agent(on)
+  let during: string[] = []
+  w.answer = () => {
+    during = w.runs.filter(r => r[1] === 'report').map(r => r.slice(3).join(' ')) // while the dialog is up
+    return { result: 'main' }
+  }
+  await start($, w)
+  await tick(w)
+  await $.tool.call(ask('Which branch?', '--force or not?'))
+  await w.clock.settle()
+  expect(during.includes('--state=working')).toBe(false)
+  expect(reported(w)).toEqual(['--state=question --question=ask --text=Which branch? / --force or not?', '--state=working'])
+  // a task agent's question is not the session's
+  await $.tool.call({ ...(ask('sub?') as object), agentId: 'sub' } as never)
+  await w.clock.settle()
+  expect(reported(w)).toHaveLength(2)
+})
+
+test('a permission dialog: question permission with the tool (Bash: its command), then working at that call\'s end', async ($, on) => {
+  const w = agent(on)
+  await start($, w)
+  await tick(w)
+  await $.classic.PermissionRequest(permission('Bash', { command: `git push ${'x'.repeat(200)}` }))
+  await w.clock.settle()
+  expect(reported(w)).toEqual([`--state=question --question=permission --text=Bash: git push ${'x'.repeat(111)}`])
+  await $.tool.call({ tool: 'Bash', command: 'git push' } as never)
+  await w.clock.settle()
+  expect(reported(w).at(-1)).toBe('--state=working')
+  await $.classic.PermissionRequest(permission('mcp__orch__orch_open'))
+  await $.classic.PermissionRequest(permission('Edit', {}, { agent_id: 'sub' })) // a task agent's dialog: not reported
+  await w.clock.settle()
+  expect(reported(w).at(-1)).toBe('--state=question --question=permission --text=mcp__orch__orch_open')
+  await $.turn.start(turnStart('t1'))
+  await $.turn.complete(turnDone('t1')) // the turn's end closes it too
+  await w.clock.settle()
+  expect(reported(w).slice(-2)).toEqual(['--state=working', '--state=idle'])
+})
+
+test('the session end reports closed --reason=user', async ($, on) => {
+  const w = agent(on)
+  await start($, w)
+  await tick(w)
+  await $.session.end(end('prompt_input_exit'))
+  expect(reported(w)).toEqual(['--state=closed --reason=user'])
+})
+
+test('nothing is reported, compacted or closed while the gate reads off', async ($, on) => {
+  const w = agent(on, { origin: 'opened' })
+  w.setting = () => ok('5\n')
+  await start($, w)
+  await tick(w)
+  w.gate = () => gateOff('setting')
+  await tick(w)
+  await turn($, w)
+  await $.prompt.submit(composer())
+  await idleFor(w, 6 * 60_000)
+  await $.session.end(end())
+  expect(reported(w)).toEqual([])
+  expect(w.compacts).toBe(0)
+  expect(closes(w)).toEqual([])
+})
+
+// -- adoption and role text
+
+test('adopting: adopt --confirm once; on failure at most 3 tries in the mod\'s life', async ($, on) => {
+  const w = agent(on, { state: 'adopting', origin: 'adopted' })
+  await start($, w)
+  await tick(w)
+  expect(w.runs.filter(r => r[1] === 'adopt')).toEqual([['project-agents', 'adopt', '--confirm', `--session=${SID}`]])
+  w.verb = argv => (argv[1] === 'adopt' ? fail(2, 'no') : ok('{}'))
+  for (let i = 0; i < 5; i++) await tick(w)
+  expect(w.runs.filter(r => r[1] === 'adopt')).toHaveLength(3)
+  expect(w.logs.some(l => l.includes('not confirmed after 3 tries'))).toBe(true)
+  expect(w.runs.filter(r => r[1] === 'adopt' && r.some(a => a !== '--confirm' && a.startsWith('--') && !a.startsWith('--session=')))).toEqual([])
+})
+
+test('an adopted agent gets the role text once, before a queued inbox message; a new mod start with the key set submits none', async ($, on) => {
+  const w = world(on)
+  w.files.set(ROLE_FILE, 'ROLE TEXT')
+  w.poll = () => pollOut({ me: { origin: 'adopted' }, inbox: [{ seq: 1, kind: 'adopted', text: 'you are adopted' }] })
+  await start($, w)
+  await tick(w)
+  expect(w.submits).toEqual([`${ROLE_LEAD}\n\nROLE TEXT`])
+  expect(acks(w)).toEqual([])
+  expect(w.store.get(`pa-role:${SID}`)).toBe(true)
+  await tick(w)
+  expect(w.submits).toHaveLength(2)
+  expect(w.submits[1]).toMatch(/^\[orch\] Message 1 \(adopted\)/)
+  expect(acks(w)).toEqual(['--ack=1'])
+  // the mod starts again (a reload) in the same session: the store remembers the role text
+  await start($, w)
+  await tick(w)
+  expect(w.submits.filter(t => t.startsWith(ROLE_LEAD))).toHaveLength(1)
+})
+
+test('an opened agent never gets the role text from the mod', async ($, on) => {
+  const w = world(on)
+  w.files.set(ROLE_FILE, 'ROLE TEXT')
+  w.poll = () => pollOut({ me: { origin: 'opened' }, inbox: [{ seq: 1 }] })
+  await start($, w)
+  await tick(w)
+  expect(w.submits).toHaveLength(1)
+  expect(w.submits[0]).toMatch(/^\[orch\] Message 1/)
+})
+
+test('an adopted agent whose role file is unreadable gets no role text; the inbox goes on', async ($, on) => {
+  const v = world(on)
+  v.poll = () => pollOut({ me: { origin: 'adopted' }, inbox: [{ seq: 2 }] }) // no role file
+  await start($, v)
+  await tick(v)
+  expect(v.submits).toHaveLength(1)
+  expect(v.submits[0]).toMatch(/^\[orch\] Message 2/)
+  expect(v.logs.some(l => l.includes('role text unreadable'))).toBe(true)
+  expect(v.store.has(`pa-role:${SID}`)).toBe(false)
+})
+
+test('a rejected role-text submit is tried again; nothing from the inbox goes first', async ($, on) => {
+  const w = world(on)
+  w.files.set(ROLE_FILE, 'ROLE TEXT')
+  w.poll = () => pollOut({ me: { origin: 'adopted' }, inbox: [{ seq: 1 }] })
+  let refuse = true
+  w.submit = text => (refuse ? { drop: 'no' } : { text })
+  await start($, w)
+  await tick(w)
+  expect(acks(w)).toEqual([])
+  refuse = false
+  await tick(w)
+  expect(w.submits.map(t => t.slice(0, 20))).toEqual([ROLE_LEAD.slice(0, 20), ROLE_LEAD.slice(0, 20)])
+  await tick(w)
+  expect(acks(w)).toEqual(['--ack=1'])
+})
+
+// -- compaction
+
+test('compaction at 120 s idle with at least 30,000 tokens, once per period, then --compacted', async ($, on) => {
+  const w = agent(on)
+  w.setting = () => fail(1) // no close in this test
+  await start($, w)
+  await tick(w)
+  await turn($, w)
+  await idleFor(w, 112_000)
+  expect(w.compacts).toBe(0)
+  await idleFor(w, 16_000)
+  expect(w.compacts).toBe(1)
+  expect(reported(w).at(-1)).toBe('--compacted')
+  await idleFor(w, 300_000)
+  expect(w.compacts).toBe(1) // not twice in a period
+  await turn($, w, 't2')
+  await idleFor(w, 128_000)
+  expect(w.compacts).toBe(2) // a new period
+})
+
+for (const c of ['under 30,000 tokens', 'a busy descendant', 'a question open', 'a skipped compaction (not retried)'] as const) {
+  test(`no compaction with ${c}`, async ($, on) => {
+    const w = agent(on, { busy: c === 'a busy descendant' })
+    w.setting = () => fail(1)
+    w.tokens = c === 'under 30,000 tokens' ? 29_999 : 50_000
+    if (c === 'a skipped compaction (not retried)') w.compact = () => ({ skip: 'a hook said no' })
+    await start($, w)
+    await tick(w)
+    await turn($, w)
+    if (c === 'a question open') await $.classic.PermissionRequest(permission('Edit'))
+    await idleFor(w, 200_000)
+    expect(w.compacts).toBe(c === 'a skipped compaction (not retried)' ? 1 : 0)
+    expect(reported(w).includes('--compacted')).toBe(false)
+  })
+}
+
+// -- self-close
+
+async function closeCase($: Engine, on: On, me: Me, setup: (w: ReturnType<typeof world>) => void = () => {}) {
+  const w = agent(on, me)
+  w.setting = () => ok('5\n')
+  w.tokens = 0
+  setup(w)
+  await start($, w)
+  await tick(w)
+  await turn($, w)
+  return w
+}
+
+test('self-close when every condition holds: close <id> --self once', async ($, on) => {
+  const w = await closeCase($, on, { origin: 'opened' })
+  await idleFor(w, 4 * 60_000 + 50_000)
+  expect(idleReads(w)).toBe(0)
+  expect(closes(w)).toEqual([])
+  await idleFor(w, 16_000)
+  expect(closes(w)).toEqual([['project-agents', 'close', AGENT, '--self']])
+  await idleFor(w, 60_000)
+  expect(closes(w)).toHaveLength(1) // the session is ending: nothing more
+})
+
+test('no self-close for an adopted record that has served nothing', async ($, on) => {
+  const w = await closeCase($, on, { origin: 'adopted', served: false }, v => v.files.set(ROLE_FILE, 'R'))
+  await idleFor(w, 6 * 60_000)
+  expect(closes(w)).toEqual([])
+})
+
+test('self-close: an adopted record that has served closes', async ($, on) => {
+  const v = await closeCase($, on, { origin: 'adopted', served: true }, x => x.files.set(ROLE_FILE, 'R'))
+  await idleFor(v, 6 * 60_000)
+  expect(closes(v)).toHaveLength(1)
+})
+
+const CLOSE_CASES: [string, Me, (w: ReturnType<typeof world>) => void][] = [
+  ['the record working', { state: 'working' }, () => {}],
+  ['the record asking', { state: 'question' }, () => {}],
+  ['a busy descendant', { busy: true }, () => {}],
+  ['a message in the poll', {}, w => { w.poll = () => pollOut({ me: {}, inbox: [{ seq: 1 }] }); w.submit = () => ({ drop: 'busy' }) }],
+  ['the idle setting unreadable', {}, w => { w.setting = () => fail(1, 'broken') }],
+  ['the idle setting not a number', {}, w => { w.setting = () => ok('soon\n') }],
+  ['less idle than the setting', {}, w => { w.setting = () => ok('30\n') }],
+  ['a permission dialog open', {}, () => {}],
+]
+for (const [name, me, setup] of CLOSE_CASES) {
+  test(`no self-close with ${name}`, async ($, on) => {
+    const w = await closeCase($, on, me, setup)
+    if (name === 'a permission dialog open') await $.classic.PermissionRequest(permission('Edit'))
+    await idleFor(w, 6 * 60_000)
+    expect(closes(w)).toEqual([])
+  })
+}
+
+test('no self-close while a turn runs', async ($, on) => {
+  const w = await closeCase($, on, {})
+  await $.turn.start(turnStart('t2'))
+  await idleFor(w, 6 * 60_000)
+  expect(closes(w)).toEqual([])
+})
+
+test('the gate turning off on the acting tick stops the close', async ($, on) => {
+  const w = await closeCase($, on, {})
+  await idleFor(w, 4 * 60_000 + 50_000)
+  w.gate = () => gateOff('no-terminal')
+  await idleFor(w, 60_000)
+  expect(closes(w)).toEqual([])
+  expect(idleReads(w)).toBe(0)
+})
+
+test('the idle minutes are read on the acting tick', async ($, on) => {
+  const w = await closeCase($, on, {}, x => { x.setting = () => ok('10\n') })
+  await idleFor(w, 6 * 60_000)
+  expect(closes(w)).toEqual([])
+  const reads = idleReads(w)
+  expect(reads).toBeGreaterThan(0)
+  w.setting = () => ok('5\n')
+  await tick(w)
+  expect(idleReads(w)).toBe(reads + 1)
+  expect(closes(w)).toHaveLength(1)
+})
+
+test('a close that exits 2 is not tried again until a new idle period', async ($, on) => {
+  const w = await closeCase($, on, {}, x => { x.verb = argv => (argv[1] === 'close' ? fail(2, 'tab-mismatch') : ok('{}')) })
+  await idleFor(w, 6 * 60_000)
+  expect(closes(w)).toHaveLength(1)
+  await idleFor(w, 10 * 60_000)
+  expect(closes(w)).toHaveLength(1)
+  await turn($, w, 't2')
+  await idleFor(w, 6 * 60_000)
+  expect(closes(w)).toHaveLength(2)
+})
+
+test('session.end while close --self is pending still sends closed --reason=user once; then the close resolves', async ($, on) => {
+  let finish: (r: Ran) => void = () => {}
+  const order: string[] = []
+  const w = await closeCase($, on, {}, x => {
+    x.verb = argv => {
+      if (argv[1] === 'close') return new Promise<Ran>(resolve => { finish = r => (order.push('close done'), resolve(r)) })
+      if (argv[1] === 'report' && argv.includes('--state=closed')) order.push('end report')
+      return ok('')
+    }
+  })
+  await idleFor(w, 6 * 60_000)
+  expect(closes(w)).toHaveLength(1)
+  await $.session.end(end())
+  finish(ok(''))
+  await w.clock.settle()
+  expect(reported(w).filter(r => r.startsWith('--state=closed'))).toEqual(['--state=closed --reason=user'])
+  expect(order).toEqual(['end report', 'close done'])
+})
+
+test('the mod runs close only as close <own id> --self, and never release, forget or adopt but --confirm', async ($, on) => {
+  const w = await closeCase($, on, {})
+  await idleFor(w, 6 * 60_000)
+  await $.session.end(end())
+  const verbs = new Set(w.runs.map(r => r[0] === 'setting' ? 'setting' : r[1]))
+  expect([...verbs].sort()).toEqual(['close', 'gate', 'poll', 'report', 'setting'])
+  expect(closes(w)).toEqual([['project-agents', 'close', AGENT, '--self']])
 })

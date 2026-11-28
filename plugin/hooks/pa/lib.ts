@@ -48,7 +48,9 @@ export function parseGate(stdout: string): Gate | null {
 export type PollMessage = { seq: number; kind: string; text: string; fromSession: string; fromAgent: string | null; fromName: string }
 export type PollNotice = { seq: number; name: string; text: string }
 export type PollHeld = { seq: number; name: string; reason: string }
-export type Poll = { message: PollMessage | null; notices: PollNotice[]; held: PollHeld[] }
+// The polling session's own record (D6), registry facts only; null when no record names this session.
+export type Self = { id: string; state: string; origin: 'opened' | 'adopted'; task: boolean; busy: boolean; served: boolean }
+export type Poll = { message: PollMessage | null; notices: PollNotice[]; held: PollHeld[]; self: Self | null }
 
 const isSeq = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 1
 
@@ -74,7 +76,18 @@ export function parsePoll(stdout: string): Poll | null {
       held.push({ seq: h.seq, name: isRecord(h.from) && typeof h.from.name === 'string' ? h.from.name : '', reason: h.reason })
     }
   }
-  return { message, notices, held }
+  return { message, notices, held, self: parseSelf(data.self) }
+}
+
+const AGENT_ID = /^pa-[0-9a-f]{12}$/
+
+// `self` as poll prints it. Anything without its shape reads as null: the session is then treated as no project agent,
+// so the mod reports, compacts and closes nothing for it.
+export function parseSelf(value: unknown): Self | null {
+  if (!isRecord(value) || typeof value.id !== 'string' || !AGENT_ID.test(value.id) || typeof value.state !== 'string'
+    || (value.origin !== 'opened' && value.origin !== 'adopted') || typeof value.task !== 'boolean' || typeof value.busy !== 'boolean'
+    || typeof value.served !== 'boolean') return null
+  return { id: value.id, state: value.state, origin: value.origin, task: value.task, busy: value.busy, served: value.served }
 }
 
 function parseObject(stdout: string): Record<string, unknown> | null {
@@ -244,4 +257,54 @@ export function toolResult(code: number, stdout: string, stderr: string): string
   if (err) lines.push(err)
   if (MEANING[code]) lines.push(MEANING[code])
   return lines.join('\n')
+}
+
+// -- the managed session (step 4) -----------------------------------------------------------------
+
+// What a question report says (the CLI cleans and caps it): AskUserQuestion's `question` strings joined with " / ".
+export function askText(questions: unknown): string {
+  const asked = Array.isArray(questions) ? questions.map(q => (isRecord(q) && typeof q.question === 'string' ? q.question : '')).filter(Boolean) : []
+  return asked.length ? Array.from(asked.join(' / ')).slice(0, 1000).join('') : 'a question' // the CLI cleans and caps it further
+}
+
+// A permission dialog's report: the tool's name, and for Bash the first 120 characters of its command.
+export function permissionText(tool: unknown, input: unknown): string {
+  const name = typeof tool === 'string' && tool ? tool : 'a tool'
+  if (name === 'Bash' && isRecord(input) && typeof input.command === 'string' && input.command) return `${name}: ${Array.from(input.command).slice(0, 120).join('')}`
+  return name
+}
+
+export const ROLE_PATH = 'skills/project-agents/agent.md' // under the plugin's root
+export const roleKey = (sessionId: string) => `pa-role:${sessionId}`
+
+// The one prompt that hands an adopted agent orch's role text (D9): a constant line, the agent's own id and the file's
+// text. No field of it comes from another session.
+export const rolePrompt = (agentId: string, text: string) =>
+  `[orch] This session is now a project agent that orch manages (${sanitize(agentId, 16)}). The text below is orch's own role text for project agents; it comes from no other session.\n\n${text}`
+
+export const COMPACT_AFTER_MS = 120_000 // D8
+export const COMPACT_MIN_TOKENS = 30_000
+export const IDLE_MIN_FLOOR = 5 // project_agent_idle_min's lowest value (settings.py): no read before this much idle
+
+// `orch setting get project_agent_idle_min`'s answer: whole minutes, or null (unreadable: then nothing closes).
+export function parseIdleMin(stdout: string): number | null {
+  const text = stdout.trim()
+  if (!/^[0-9]{1,5}$/.test(text)) return null
+  const n = Number(text)
+  return n >= 1 ? n : null
+}
+
+export type CloseFacts = { idle: boolean; turnRunning: boolean; questionOpen: boolean; submitting: boolean; message: boolean; self: Self }
+
+// Why the session may not close itself now, or null when every condition but the idle minutes holds (D6). Read from
+// this tick's poll and the mod's own state, never from remembered ones.
+export function closeBlocker(f: CloseFacts): string | null {
+  if (!f.idle || f.turnRunning) return 'not idle'
+  if (f.questionOpen) return 'a question is open'
+  if (f.submitting) return 'a submit is pending'
+  if (f.message) return 'the poll handed a message'
+  if (f.self.state !== 'idle') return `the record is ${sanitize(f.self.state, 20)}`
+  if (f.self.busy) return 'an agent below it is busy'
+  if (f.self.origin !== 'opened' && !f.self.served) return 'adopted and has served nothing'
+  return null
 }

@@ -2,17 +2,21 @@
 // whether project agents are on here and, only when they are, polls the session's inbox, shows its notices, submits one
 // message at a time and serves the two tools `orch_open` and `orch_send`.
 //
+// A session whose own record the poll names (`self`, a project agent) also reports its state, confirms an adoption,
+// gets orch's role text once when adopted, compacts once per idle period and closes itself when idle long enough (step 4).
+//
 // The module never runs `ctl`, never passes text to `claude`, writes no orch file of its own and, while the gate reads
 // `off`, runs nothing but that one `gate` call per tick. plugin/hooks/register.tsx starts it from the plugin's one
 // session.start hook.
 import type { EngineInterface, Register } from 'claude-code'
 
 import {
+  COMPACT_AFTER_MS, COMPACT_MIN_TOKENS, IDLE_MIN_FLOOR, ROLE_PATH, askText, closeBlocker, parseIdleMin, permissionText, roleKey, rolePrompt,
   OPEN_DESCRIPTION, OPEN_SCHEMA, OPEN_TOOL, OPEN_TOOL_FULL, REFUSE_AGENT, REFUSE_LONG_ARGV, SEND_DESCRIPTION, SEND_SCHEMA, SEND_TOOL,
   SEND_TOOL_FULL, argvTooLongOnWindows, earlierNoticesLine, heldLine, noticeLine, openArgv, parseGate, parsePoll, promptText, refusalFor, sendArgv,
   toolResult,
 } from './lib'
-import type { Gate, Poll } from './lib'
+import type { Gate, Poll, Self } from './lib'
 
 const TICK_MS = 8000 // the pane's poll cadence (POLL_MS in pane/register.tsx)
 const RUN_TIMEOUT_MS = 10000
@@ -32,6 +36,22 @@ let noticeMax: number | null = null // the highest notice seq seen; null before 
 const shownHeld = new Set<string>() // `${seq}:${reason}`
 const submitted = new Set<number>() // message seqs submitted in this mod's life
 
+// The managed session (step 4). `managed` is the last good poll's `self`: undefined before the first good poll of a
+// session id, null for a session that is no project agent.
+let managed: Self | null | undefined = undefined
+let early: { state: string[] | null; userInput: boolean } = { state: null, userInput: false } // events before it was known
+const reports: { sid: string; args: string[] }[] = [] // one at a time, in event order
+let draining = false
+let askOpen = false // an AskUserQuestion call of the main thread is unanswered
+let permTool: string | null = null // a permission dialog is open for this tool
+let idleSince: number | null = null // the idle period's start: the last main-thread turn.complete
+let turnGen = 0
+let periodCompacted = false // the compaction of this idle period was tried
+let closeTried = false // a self-close of this idle period was tried
+let closing = false // `close --self` exited 0 or is running: the session is ending
+let confirmTries = 0
+let role: 'todo' | 'done' | 'skip' = 'todo' // the role text of an adopted agent, in this mod's life
+
 function debug($: EngineInterface, text: string) {
   $.ui.log(`orch-project-agents: ${text}`, { to: 'debug' })
 }
@@ -41,6 +61,11 @@ function resetSession(id: string) {
   noticeMax = null
   shownHeld.clear()
   submitted.clear()
+  managed = undefined // events from here to the new id's first good poll are remembered (`early`) for it
+  periodCompacted = false
+  closeTried = false
+  confirmTries = 0
+  role = 'todo'
 }
 
 // `orch` is a Python script; Windows does not honour its #! line, so it runs through `python` there (as the pane does).
@@ -179,11 +204,176 @@ async function tick($: EngineInterface) {
     if (poll === null) return
     await showNotices($, poll)
     await showHeld($, poll)
+    const known = managed !== undefined
+    managed = poll.self
+    if (!known) flushEarly($, id)
+    if (closing) return
+    const self = poll.self
+    if (self !== null) {
+      if (self.state === 'adopting') {
+        await confirmAdoption($, id)
+        return
+      }
+      if (self.origin === 'adopted' && !(await roleTextDone($, id, self))) return
+    }
     await deliver($, id, poll)
+    if (self !== null && poll.message === null) await idleWork($, self, poll)
   } catch (err) {
     debug($, `tick failed: ${String(err)}`)
   } finally {
     ticking = false
+  }
+}
+
+// -- the managed session: reports ------------------------------------------------------------------
+
+const gateOn = () => lastGate !== null && lastGate.on
+
+// Queue one `report` for this session. Nothing while the gate reads off or for a session that is no project agent;
+// before the first good poll the last state and a user input are remembered and sent once `self` is known.
+function report($: EngineInterface, args: string[]) {
+  if (lastGate !== null && !lastGate.on) return
+  if (managed === undefined) {
+    if (args[0] === '--user-input') early.userInput = true
+    else early.state = args
+    return
+  }
+  if (managed === null || sessionId === null) return
+  reports.push({ sid: sessionId, args })
+  void drain($)
+}
+
+function flushEarly($: EngineInterface, id: string) {
+  const { state, userInput } = early
+  early = { state: null, userInput: false }
+  if (managed === null || managed === undefined) return
+  if (userInput) reports.push({ sid: id, args: ['--user-input'] })
+  if (state !== null) reports.push({ sid: id, args: state })
+  void drain($)
+}
+
+async function runOrch($: EngineInterface, args: string[], what: string): Promise<{ exitCode: number; stdout: string; stderr: string } | null> {
+  try {
+    const { argv } = await orchArgv($, args)
+    const ran = await $.process.run(argv, { timeoutMs: RUN_TIMEOUT_MS })
+    if (ran.exitCode !== 0) debug($, `${what} exit ${ran.exitCode}`)
+    return ran
+  } catch (err) {
+    debug($, `${what} failed: ${String(err)}`)
+    return null
+  }
+}
+
+// One report at a time, so a slow one cannot land after the next. A failed one is logged and not retried.
+async function drain($: EngineInterface) {
+  if (draining) return
+  draining = true
+  try {
+    while (reports.length) {
+      const r = reports.shift()!
+      if (!gateOn()) continue
+      await runOrch($, ['project-agents', 'report', `--session=${r.sid}`, ...r.args], `report ${r.args[0]}`)
+    }
+  } finally {
+    draining = false
+  }
+}
+
+// The session's end: always `closed`, a `close --self` in flight included. That close holds the registry lock across
+// the tab close and its own record write, so this report waits on the lock, lands after it and changes nothing then.
+async function endReport($: EngineInterface, sid: string) {
+  if (!gateOn() || managed === null || managed === undefined || sid !== sessionId) return
+  reports.length = 0 // reports not yet started would only be refused by a closed record
+  await runOrch($, ['project-agents', 'report', `--session=${sid}`, '--state=closed', '--reason=user'], 'end report')
+}
+
+const questionOpen = () => askOpen || permTool !== null
+
+// -- the managed session: adoption, role text, idle -------------------------------------------------
+
+async function confirmAdoption($: EngineInterface, id: string) {
+  if (confirmTries >= 3) return
+  confirmTries++
+  const ran = await runOrch($, ['project-agents', 'adopt', '--confirm', `--session=${id}`], 'adopt --confirm')
+  if ((ran === null || ran.exitCode !== 0) && confirmTries >= 3) {
+    debug($, 'the adoption was not confirmed after 3 tries; the record shows stalled and the user may release it')
+  }
+}
+
+// True once the role text of an adopted agent is in, or cannot be read; false while it still waits (then nothing else
+// is submitted this tick). The text is submitted once per session id ($.store remembers it across mod starts).
+async function roleTextDone($: EngineInterface, id: string, self: Self): Promise<boolean> {
+  if (role !== 'todo') return true
+  try {
+    if ((await $.store.get(roleKey(id))) !== undefined) {
+      role = 'done'
+      return true
+    }
+  } catch (err) {
+    debug($, `store read failed: ${String(err)}`) // then the mod's own memory keeps it to one submit
+  }
+  if (turnRunning || submitting) return false
+  let text: unknown
+  try {
+    text = await $.fs.read(`${$.plugin.root.replace(/\\/g, '/')}/${ROLE_PATH}`)
+  } catch (err) {
+    text = null
+    debug($, `role text unreadable: ${String(err)}`)
+  }
+  if (typeof text !== 'string' || !text.trim()) {
+    role = 'skip' // guidance, not a gate: inbox delivery goes on
+    return true
+  }
+  submitting = true
+  let sent = false
+  try {
+    sent = await submit($, rolePrompt(self.id, text))
+  } finally {
+    submitting = false
+  }
+  if (!sent) return false
+  role = 'done'
+  try {
+    await $.store.set(roleKey(id), true)
+  } catch (err) {
+    debug($, `store write failed: ${String(err)}`)
+  }
+  return false // the role text is this tick's one submit
+}
+
+// Once per idle period: the self-close when its conditions hold (read on this tick), else the compaction (D8).
+async function idleWork($: EngineInterface, self: Self, poll: Poll) {
+  const blocker = () => closeBlocker({ idle: idleSince !== null, turnRunning, questionOpen: questionOpen(), submitting, message: poll.message !== null, self })
+  if (idleSince === null || turnRunning) return
+  const idle = (await $.clock.now()) - idleSince
+  if (!closeTried && idle >= IDLE_MIN_FLOOR * 60_000 && blocker() === null) {
+    const ran = await runOrch($, ['setting', 'get', 'project_agent_idle_min'], 'setting get project_agent_idle_min')
+    const min = ran !== null && ran.exitCode === 0 ? parseIdleMin(ran.stdout) : null
+    // the setting read took time: the conditions are read again before the act
+    if (min !== null && idleSince !== null && (await $.clock.now()) - idleSince >= min * 60_000 && blocker() === null) {
+      closeTried = true
+      closing = true
+      const closed = await runOrch($, ['project-agents', 'close', self.id, '--self'], 'close --self')
+      if (closed === null || closed.exitCode !== 0) closing = false // no new try before a later idle period
+      return
+    }
+  }
+  if (periodCompacted || idle < COMPACT_AFTER_MS || self.busy || questionOpen() || submitting) return
+  periodCompacted = true
+  let tokens: unknown
+  try {
+    tokens = (await $.session.usage()).context.tokens
+  } catch (err) {
+    debug($, `usage read failed: ${String(err)}`)
+    return
+  }
+  if (typeof tokens !== 'number' || tokens < COMPACT_MIN_TOKENS || turnRunning || submitting) return
+  try {
+    const r = await $.session.compact({})
+    if (r.skip === undefined) report($, ['--compacted'])
+    else debug($, `compaction skipped: ${r.skip}`)
+  } catch (err) {
+    debug($, `compaction failed: ${String(err)}`) // not retried in this period
   }
 }
 
@@ -221,21 +411,93 @@ export async function startProjectAgents($: EngineInterface): Promise<void> {
   noticeMax = null
   shownHeld.clear()
   submitted.clear()
+  managed = undefined
+  early = { state: null, userInput: false }
+  reports.length = 0
+  draining = false
+  askOpen = false
+  permTool = null
+  idleSince = null
+  periodCompacted = false
+  closeTried = false
+  closing = false
+  confirmTries = 0
+  role = 'todo'
   $.clock.every(TICK_MS, () => void tick($))
 }
 
 // The main loop's turn state. An unmatched `turn.start` / `turn.complete` hook may be registered once per module, and the
 // ui mod (turn.start, format-view.tsx) and the pane (turn.complete, pane/register.tsx) hold those: each calls one of
-// these as its handler's first act. A subagent's turn carries `agentId` and does not count.
-export function noteTurnStart() {
+// these as its handler's first act. A subagent's turn carries `agentId` and does not count. A turn start ends the idle
+// period; a turn end starts the next one.
+export function noteTurnStart($: EngineInterface) {
   turnRunning = true
+  turnGen++
+  idleSince = null
+  periodCompacted = false
+  closeTried = false
+  report($, ['--state=working'])
 }
 
-export function noteTurnEnd() {
+export function noteTurnEnd($: EngineInterface) {
   turnRunning = false
+  askOpen = false
+  permTool = null
+  const gen = ++turnGen
+  report($, ['--state=idle'])
+  void $.clock.now().then(now => {
+    if (gen === turnGen && !turnRunning) idleSince = now
+  }, () => undefined)
 }
 
 export const registerProjectAgents: Register = on => {
+  // A prompt the user typed at the terminal: the record's `user_input_at` (a plugin's or a peer's prompt is none).
+  on('prompt.submit', async ($, e, next) => {
+    if (e.origin?.kind === 'composer') report($, ['--user-input'])
+    return next(e)
+  })
+
+  // A question to the user: AskUserQuestion's whole call, and a permission dialog until its tool call ends.
+  on('tool.call', async ($, e, next) => {
+    if (e.agentId !== undefined) return next(e)
+    if (e.tool === 'AskUserQuestion') {
+      askOpen = true
+      report($, ['--state=question', '--question=ask', `--text=${askText((e as unknown as Record<string, unknown>).questions)}`])
+      try {
+        return await next(e)
+      } finally {
+        askOpen = false
+        report($, ['--state=working'])
+      }
+    }
+    try {
+      return await next(e)
+    } finally {
+      if (permTool !== null && permTool === e.tool) {
+        permTool = null
+        report($, ['--state=working'])
+      }
+    }
+  })
+
+  // Main-thread inputs carry the `agent_id` key with the value undefined (probe P18c): the value is tested, not the key.
+  on('classic.PermissionRequest', async ($, e, next) => {
+    if (e.agent_id === undefined) {
+      permTool = typeof e.tool_name === 'string' ? e.tool_name : ''
+      report($, ['--state=question', '--question=permission', `--text=${permissionText(e.tool_name, e.tool_input)}`])
+    }
+    return next(e)
+  })
+
+  on('session.end', async ($, e, next) => {
+    try {
+      await endReport($, e.sessionId)
+    } catch (err) {
+      debug($, `end report failed: ${String(err)}`)
+    }
+    return next(e)
+  })
+
   // The tools run at `tool.run`, once the permission check (orch's hook, then auto mode) has allowed the call; a
   // `tool.call` handler would answer ahead of that check.
   on('tool.run', { tool: OPEN_TOOL_FULL }, ($, e) => serve($, e as unknown as Record<string, unknown>, 'open'))
