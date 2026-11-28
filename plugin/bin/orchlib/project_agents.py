@@ -15,6 +15,7 @@
     orch project-agents take-task --session SID [--json]
     orch project-agents send TO (--text TEXT | --file PATH) [--caller SID]
     orch project-agents poll --session SID [--ack SEQ] --json
+    orch project-agents clash REPO --for ACTION (--branch B | --agent ID | --session SID) [--caller SID] --json
     orch project-agents gate --json
 
 `list` adds what Claude Code's session files say (sessionfacts.py): "sessions" is `ok` or `unknown`, each agent is
@@ -46,7 +47,7 @@ import signal
 import sys
 import uuid
 
-from . import current, merge, pa_gate, pa_store, pa_worktree, paths, sessionfacts, settings, terminal
+from . import clash, current, merge, pa_gate, pa_store, pa_worktree, paths, sessionfacts, settings, terminal
 from .paths import OrchError
 
 DEFAULT_KEY = "general"
@@ -1134,6 +1135,20 @@ def cmd_gate(ns):
     return 0
 
 
+# -- clash ---------------------------------------------------------------------------------------------------------
+
+def cmd_clash(ns):
+    """The clash facts for one action (clash.py); reads only, works whatever the gate."""
+    repo = _main_checkout(ns.repo)
+    target = clash.parse_target(ns.action, ns.branch, ns.agent, ns.session)
+    asker = ns.caller if ns.caller is not None else os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if ns.caller is not None and not pa_store.is_uuid(ns.caller):
+        raise OrchError("not a session id (a UUID): %.80r" % (ns.caller,), 2)
+    print(json.dumps(clash.facts(repo, ns.action, target, asker if pa_store.is_uuid(asker) else None),
+                     separators=(",", ":")))
+    return 0
+
+
 # -- registration ------------------------------------------------------------------------------------------------
 
 def cmd_project_agents(ns, extra):
@@ -1143,7 +1158,7 @@ def cmd_project_agents(ns, extra):
 def register(add):
     sp = add("project-agents", cmd_project_agents,
              "sessions orch runs in other repos: status | list | open | adopt | release | close | focus | forget | "
-             "report | take-task | send | poll")
+             "report | take-task | send | clash | poll")
     verbs = sp.add_subparsers(dest="verb", metavar="VERB", parser_class=type(sp))
     verbs.required = True
 
@@ -1209,6 +1224,15 @@ def register(add):
     p.add_argument("--caller", default=None, metavar="SESSION_ID")
 
     p = verb("gate", cmd_gate, "whether project agents are on here, and why not, as JSON")
+    p.add_argument("--json", action="store_true", required=True)
+
+    p = verb("clash", cmd_clash, "who an action (merge, push, forget, stop, adopt) could hurt, as JSON; reads only")
+    p.add_argument("repo", metavar="REPO")
+    p.add_argument("--for", dest="action", required=True, choices=clash.ACTIONS)
+    p.add_argument("--branch", default=None, metavar="BRANCH")
+    p.add_argument("--agent", default=None, metavar="AGENT_ID")
+    p.add_argument("--session", default=None, metavar="SESSION_ID")
+    p.add_argument("--caller", default=None, metavar="SESSION_ID")
     p.add_argument("--json", action="store_true", required=True)
 
     p = verb("poll", cmd_poll, "a session's next message and its notices, as JSON")
