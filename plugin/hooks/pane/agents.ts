@@ -7,7 +7,7 @@
 
 import type { StatusTask } from '../../types'
 import { HELD_WORDS, sanitize } from '../pa/lib'
-import type { Poll } from '../pa/lib'
+import type { Gate, Poll } from '../pa/lib'
 import { elapsed } from './lib'
 
 // -- ids and paths ----------------------------------------------------------------------------------
@@ -343,7 +343,7 @@ export type AgentRow = {
   children: AgentRow[]
 }
 export type RepoGroup = { repo: string; title: string; rows: AgentRow[] }
-export type ClosedRow = { id: string; task: string; repoRoot: string; label: string; closedAgo: string | null; reason: string | null }
+export type ClosedRow = { id: string; task: string; repoRoot: string; label: string; closedAgo: string | null; reason: string | null; canStart: boolean }
 export type UnmanagedRow = { sessionId: string; name: string; cwd: string; canAdopt: boolean; reason: string | null }
 export type AlertLine = { kind: string; icon: string; text: string; age: string | null }
 export type CheckRow = {
@@ -481,6 +481,7 @@ export function cardModel(input: ModelInput): Model {
     return {
       id: a.id, task: sanitize(a.task, 48), repoRoot: a.repoRoot, label: `${sanitize(baseName(a.repoRoot), 48)} · ${sanitize(a.task, 48)}`,
       closedAgo: when === null ? null : `closed ${when} ago`, reason: closedReasonWords(a.closedReason),
+      canStart: isPath(a.repoRoot, windows) && isTaskKey(a.task), // `start` is `open <repo_root> --task <task>`: both must be fit for an argv
     }
   })
 
@@ -579,3 +580,57 @@ function checkWords(c: PaCheck, byId: Map<string, PaAgent>): string {
   }
   return `adopt ${target.slice(0, 8)}`
 }
+
+// -- what the card draws (step 3) -------------------------------------------------------------------------
+// Words and small decisions the drawing needs; register.tsx draws them, the tests assert them here.
+
+export type CardKind = 'off' | 'noterm' | 'on'
+// The card's state from `gate --json`: on (auto or offer), off in the settings, or off because the session is not in Luneterm.
+export const cardKind = (gate: Gate): CardKind => (gate.on ? 'on' : gate.why === 'no-terminal' ? 'noterm' : 'off')
+
+export const OFF_TEXT = 'Project agents are off. Turn them on in More › Project agents, or run orch setting set project_agents auto.'
+export const NOTERM_TEXT = 'Needs Luneterm. This session runs in another terminal.'
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
+
+// The folder name of this session's repo, as the open header shows it; null when the repo is unknown.
+export const repoTitle = (repo: string | null): string | null => (repo === null ? null : sanitize(baseName(repo), 60) || null)
+
+// Open header, right side: `? 1 question` (only when something asks) and `<k> of <max> open` (`?` when the max is unread).
+export function headerWords(h: Model['header']): { questions: string | null; open: string } {
+  return { questions: h.questions > 0 ? `? ${plural(h.questions, 'question')}` : null, open: `${h.open} of ${h.max ?? '?'} open` }
+}
+
+// Folded header, right side: `<spin> <n> working` and `? <n> question(s)`, each only when non-zero.
+export function foldedWords(h: Model['header'], spin: string): { working: string | null; questions: string | null } {
+  return { working: h.working > 0 ? `${spin} ${h.working} working` : null, questions: h.questions > 0 ? `? ${plural(h.questions, 'question')}` : null }
+}
+
+// The lines under a check's headline: what it waits for or decided, then the facts (D10).
+export function checkLines(c: CheckRow): string[] {
+  const when = c.age ? ` · ${c.age}` : ''
+  const out: string[] = []
+  if (c.state === 'open') {
+    const names = c.asked.map(a => a.name).join(', ')
+    const about = c.action === 'merge' || c.action === 'push' ? ' if it is changing those files' : ''
+    out.push(c.asked.length > 0 ? `asked ${names}${about}${when}` : `waiting${when}`)
+  } else {
+    out.push(c.state === 'overridden' ? c.status : `${c.status}${when}`)
+  }
+  for (const p of c.affected) out.push(`affected: ${p.name}${p.why ? ` — ${p.why}` : ''}`)
+  for (const p of c.blockers) out.push(`blocked by ${p.name}${p.why ? ` — ${p.why}` : ''}`)
+  for (const u of c.unknown) out.push(`not known: ${u.name}${u.why ? ` — ${u.why}` : ''}`)
+  // An open check shows only the replies that came; a settled one shows everyone it asked.
+  for (const a of c.asked) {
+    if (c.state === 'open' && a.reply === 'no answer') continue
+    out.push(a.reply === 'no answer' ? `${a.name}: no answer` : `${a.name} said ${a.reply}`)
+  }
+  return out
+}
+
+// What a button press asks of the pane (step 4 runs it). Every id in it has passed its pattern.
+export type PaPress =
+  | { kind: 'focus' | 'stop' | 'release' | 'start'; id: string }
+  | { kind: 'adopt'; sessionId: string; cwd: string }
+  | { kind: 'add'; path: string }
+  | { kind: 'typed'; text: string }

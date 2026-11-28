@@ -3,7 +3,8 @@ import { test } from './fixtures/budget'
 
 import { parseGate, parsePoll } from '../hooks/pa/lib'
 import {
-  ADD_REFUSED, BUSY_BELOW, CHECK_LIST_ARGV, DRIVER_PREFIXES, GATE_ARGV, LIST_ARGV, NEEDS_CHECK, adoptArgv, addPath, busyBelow, cardModel, checkAskArgv, closeArgv, closedReasonWords,
+  ADD_REFUSED, BUSY_BELOW, CHECK_LIST_ARGV, DRIVER_PREFIXES, GATE_ARGV, LIST_ARGV, NEEDS_CHECK, NOTERM_TEXT, OFF_TEXT, adoptArgv, addPath, busyBelow, cardModel, checkAskArgv, closeArgv, closedReasonWords,
+  cardKind, checkLines, foldedWords, headerWords, repoTitle,
   driverBanner, driverProblem, focusArgv, needsCheck, nextValue, normPath, openArgv, overrideArgv, parseChecks, parseList, parseSetting, pollArgv, refusalLine, releaseArgv,
   repoOf, sameRepo,
 } from '../hooks/pane/agents'
@@ -501,4 +502,53 @@ test('argv builders: exact argv, and null for any value that failed its pattern'
   // no builder prints --ack, reply, forget or send
   const all = [pollArgv(ME), focusArgv(id), closeArgv(id, { force: true, check: ck(1) }), releaseArgv(id), adoptArgv(OTHER, ME), openArgv('/r', ME, false), overrideArgv(ck(1), ME), GATE_ARGV, LIST_ARGV, CHECK_LIST_ARGV].flat()
   for (const word of ['--ack', 'reply', 'forget', 'send']) expect(all).not.toContain(word)
+})
+
+// -- what the card draws (M5 step 3) ----------------------------------------------------------------------
+
+test('card kind follows the gate: on (auto or offer), off in the settings, off for want of Luneterm', () => {
+  const gate = (json: string) => parseGate(json)!
+  expect(cardKind(gate('{"v":1,"value":"auto"}'))).toBe('on')
+  expect(cardKind(gate('{"v":1,"value":"offer"}'))).toBe('on')
+  expect(cardKind(gate('{"v":1,"value":"off"}'))).toBe('off')
+  expect(cardKind(gate('{"v":1,"value":"off","why":"setting"}'))).toBe('off')
+  expect(cardKind(gate('{"v":1,"value":"off","why":"no-terminal"}'))).toBe('noterm')
+  expect(OFF_TEXT).toBe('Project agents are off. Turn them on in More › Project agents, or run orch setting set project_agents auto.')
+  expect(NOTERM_TEXT).toBe('Needs Luneterm. This session runs in another terminal.')
+})
+
+test('header and folded words: the question part only when something asks; `?` for an unread max', () => {
+  expect(headerWords({ questions: 1, working: 0, open: 3, max: 6 })).toEqual({ questions: '? 1 question', open: '3 of 6 open' })
+  expect(headerWords({ questions: 2, working: 0, open: 0, max: null })).toEqual({ questions: '? 2 questions', open: '0 of ? open' })
+  expect(headerWords({ questions: 0, working: 0, open: 1, max: 2 }).questions).toBeNull()
+  expect(foldedWords({ questions: 1, working: 2, open: 3, max: 6 }, '⠹')).toEqual({ working: '⠹ 2 working', questions: '? 1 question' })
+  expect(foldedWords({ questions: 0, working: 0, open: 3, max: 6 }, '⠹')).toEqual({ working: null, questions: null })
+  expect(repoTitle('/work/luneterm')).toBe('luneterm')
+  expect(repoTitle('C:\\work\\lune\x1b[1mterm\\')).toBe('lune[1mterm')
+  expect(repoTitle(null)).toBeNull()
+})
+
+test('check lines: what an open check waits for, and the facts of a settled one', () => {
+  const party = { kind: 'session', id: OTHER, name: 'lunestats', why: 'changes the same files', ask: OTHER }
+  const make = (fields: Raw, state: 'open' | 'clash' | 'clear' = 'open', extra: Partial<ModelInput> = {}) => {
+    const checks = parseChecks(checksOf([check(ck(1), { action: 'merge', target: { branch: 'main' }, affected: [party], asked: [{ session_id: OTHER, reply: null }], state, ...fields })]))!
+    return model([agent(1)], { checks, ...extra }).checks[0]!
+  }
+  expect(checkLines(make({}))).toEqual(['asked lunestats if it is changing those files · 1m', 'affected: lunestats — changes the same files'])
+  // a stop check does not claim to ask about files
+  expect(checkLines(make({ action: 'stop', target: { agent: aid(1) } }))[0]).toBe('asked lunestats · 1m')
+  // an open check shows a reply that came; a settled one shows everyone it asked
+  expect(checkLines(make({ asked: [{ session_id: OTHER, reply: 'wait' }] }))).toContain('lunestats said wait')
+  expect(checkLines(make({}))).not.toContain('lunestats: no answer')
+  const clash = checkLines(make({ decided_at: ago(1), blockers: [party], unknown: [{ kind: 'branch', id: 'dev', why: 'not found' }] }, 'clash'))
+  expect(clash).toEqual(['clash · 1m', 'affected: lunestats — changes the same files', 'blocked by lunestats — changes the same files', 'not known: dev — not found', 'lunestats: no answer'])
+  expect(checkLines(make({ decided_at: ago(1), overridden_at: ago(1), overridden_by: ME }, 'clash'))[0]).toBe('overridden · 1m')
+  expect(checkLines(make({ asked: [] }))[0]).toBe('waiting · 1m')
+})
+
+test('a closed row can be started only when its repo and task are fit for an argv', () => {
+  const closed = (fields: Raw) => model([agent(1, { state: 'closed', closed_reason: 'user', state_at: ago(5), ...fields })]).closed.rows[0]!
+  expect(closed({ repo_root: '/work/repo1' }).canStart).toBe(true)
+  expect(closed({ repo_root: 'relative/repo' }).canStart).toBe(false)
+  expect(closed({ repo_root: '-x' }).canStart).toBe(false)
 })

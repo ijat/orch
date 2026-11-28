@@ -651,6 +651,335 @@ test('card reads on Windows run orch through python', async ($, on) => {
   expect(w.paFull.every(a => a[0] === 'python' && a[1] === ORCH)).toBe(true)
 })
 
+// -- the Project agents card, drawn (M5 step 3) ----------------------------------------------------------
+
+const paUid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
+const paAid = (n: number) => `pa-${String(n).padStart(12, '0')}`
+const paAgo = (min: number) => new Date(NOW - min * 60000).toISOString().replace(/\.\d+Z$/, 'Z')
+const PA_REPO = '/home/u/luneterm'
+const PA_OTHER = '22222222-2222-4222-8222-222222222222'
+type PaRaw = Record<string, unknown>
+function paRec(n: number, fields: PaRaw = {}): PaRaw {
+  return {
+    v: 1, id: paAid(n), repo_root: `/home/u/repo${n}`, task: 'general', session_id: paUid(1000 + n), name: `repo${n}: general`, origin: 'opened', cwd: `/home/u/repo${n}`,
+    worktree: null, root: { session_id: PA_ME, repo_root: PA_REPO }, terminal: { kind: 'luneterm', instance: 'i', tab_id: n + 1, group: 'g', by_orch: true },
+    owners: [{ session_id: PA_ME, repo_root: PA_REPO, agent_id: null, since: paAgo(60) }], state: 'idle', state_at: paAgo(12), question: null, user_input_at: null,
+    served_at: null, compacted_at: null, closed_reason: null, close_blocked: null,
+    derived: { shown: fields.state ?? 'idle', twin: false, live: true, close_blocked: null }, ...fields,
+  }
+}
+const paList = (agents: PaRaw[], extra: PaRaw = {}) => paOk({ v: 1, sessions: 'ok', agents, unmanaged: [], unreadable: [], ...extra })
+
+// The approved mockup's sample: two repos below this session's, a child with a question, an idle agent that closes in 18m,
+// an adopted served agent, unmanaged sessions (one is this session's own, one is part of a chain), a closed agent that did
+// not open, an open check by this session, two notices, and a repo the card does not show (a suggestion for Add).
+function cardWorld(on: On) {
+  const { w, clock } = paWorld(on)
+  w.gitOut = `${PA_REPO}/.git\n`
+  const tab = paRec(1, { task: 'tab-labels', repo_root: '/home/u/luneui-rs', state: 'working', state_at: paAgo(4) })
+  const fix = paRec(2, {
+    task: 'publish-fix', repo_root: '/home/u/lunepack-rs', state: 'question', state_at: paAgo(2), question: { kind: 'push', text: 'Push 2 commits to origin/main?' },
+    owners: [{ session_id: tab.session_id, repo_root: '/home/u/luneui-rs', agent_id: tab.id, since: paAgo(30) }],
+  })
+  const dark = paRec(3, { task: 'dark-glass', repo_root: '/home/u/luneui-rs', state: 'idle', state_at: paAgo(12) })
+  const weekly = paRec(4, {
+    task: 'weekly-report', repo_root: '/home/u/lunestats', origin: 'adopted', state: 'idle', state_at: paAgo(5), served_at: paAgo(5),
+    terminal: { kind: 'luneterm', instance: 'i', tab_id: 9, group: 'g', by_orch: false },
+  })
+  const cache = paRec(5, { task: 'glyph-cache', repo_root: '/home/u/lune-rs', state: 'closed', state_at: paAgo(60), closed_reason: 'open-failed: no tab' })
+  const away = paRec(6, { task: 'general', repo_root: '/home/u/browser-app', root: { session_id: PA_OTHER, repo_root: '/elsewhere' }, owners: [{ session_id: PA_OTHER, repo_root: '/elsewhere', agent_id: null, since: paAgo(60) }] })
+  w.pa!.list = paList([tab, fix, dark, weekly, cache, away], {
+    unmanaged: [
+      { session_id: PA_ME, name: 'this session', cwd: PA_REPO },
+      { session_id: paUid(77), name: 'lunecrypto', cwd: '/home/u/lunecrypto' },
+      { session_id: paUid(78), name: 'chain', cwd: '/home/u/chain', adoptable: false },
+    ],
+  })
+  w.pa!.poll = paOk({
+    inbox: [], held: [],
+    notices: [
+      { seq: 1, name: 'lunepack-rs', text: 'lunepack-rs has a question', kind: 'question', at: paAgo(2) },
+      { seq: 2, name: 'lune-rs', text: 'lune-rs closed itself', kind: 'closed-idle', at: paAgo(60) },
+    ],
+  })
+  w.pa!.checks = paOk({
+    v: 1, unreadable: [],
+    checks: [{
+      v: 1, id: 'ck-000000000001', by: PA_ME, repo: PA_REPO, action: 'merge', target: { branch: 'main' }, asked: [{ session_id: paUid(55), reply: null }],
+      affected: [{ kind: 'session', id: paUid(55), name: 'lunestats', why: 'changes the same files', ask: paUid(55) }], unknown: [], blockers: [],
+      state: 'open', created: paAgo(1), decided_at: null, overridden_at: null, overridden_by: null,
+    }],
+  })
+  return { w, clock }
+}
+const ROOM = 60 - 4
+const textsOf = async (ui: { findAll: (q: { type: string; text: RegExp }) => Promise<{ text?: string }[]> }) =>
+  (await ui.findAll({ type: 'Text', text: /./ })).map(t => t.text ?? '')
+
+const paTexts = async (ui: Parameters<typeof textsOf>[0]) => (await textsOf(ui)).join('\n')
+const paButtonText = async (ui: { find: (q: { type: string; key: string }) => Promise<{ text?: string } | undefined> }, key: string) =>
+  (await ui.find({ type: 'Button', key }))?.text
+
+test('the card: header, every divider and every row of the mockup sample', async ($, on) => {
+  const { w, clock } = cardWorld(on)
+  await start($, clock)
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    const lines = await textsOf(ui)
+    const has = (line: string) => expect(lines).toContain(line)
+    // `this session` holds the card alone: the task of the sample folder is the repo's, not this session's
+    has(headingLine('this session', 58))
+    expect(await paButtonText(ui, 'pa:card')).toBe('▾ Project agents · luneterm')
+    // `? 1 question`, then `<k> of <max> open`: the cap counts every record on the machine that orch opened and has not closed
+    has('? 1 question  4 of 6 open')
+    // alerts, newest first
+    has(dividerLine('Alerts', undefined, ROOM))
+    has('? lunepack-rs asked a question · 2m')
+    has('✓ lune-rs closed after being idle · 1h 0m')
+    // the open check of this session
+    has(dividerLine('Clash checks', undefined, ROOM))
+    expect(lines.some(l => /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Waiting: merge main in luneterm$/.test(l))).toBe(true)
+    has('asked lunestats if it is changing those files · 1m')
+    // one section per repo, by repo dir; a child nests under its owner
+    for (const title of ['lunestats', 'luneui-rs']) has(dividerLine(title, undefined, ROOM))
+    has('dark-glass')
+    has('idle 12m')
+    has('opened by this session · closes in 18m')
+    has('tab-labels')
+    has('working 4m')
+    has('opened by this session · waiting on pub…') // clipped at 60 columns: the buttons keep their room
+    has('└ ')
+    has('lunepack-rs · publish-fix')
+    has('question 2m')
+    has('Push 2 commits to origin/main?')
+    has('opened by tab-labels')
+    has('weekly-report')
+    has('idle 5m')
+    has('yours, adopted · closes in 25m')
+    // buttons, with their keys
+    expect(await paButtonText(ui, `pa:open:${paAid(3)}`)).toBe('open')
+    expect(await paButtonText(ui, `pa:stop:${paAid(3)}`)).toBe('stop')
+    expect(await paButtonText(ui, `pa:open:${paAid(2)}`)).toBe('answer in tab')
+    expect(await paButtonText(ui, `pa:stop:${paAid(2)}`)).toBe('stop')
+    expect(await paButtonText(ui, `pa:open:${paAid(4)}`)).toBe('open')
+    expect(await paButtonText(ui, `pa:release:${paAid(4)}`)).toBe('release')
+    expect(await ui.find({ type: 'Button', key: `pa:stop:${paAid(4)}` })).toBeUndefined()
+    // the user's own sessions: this session's own entry is left out; a chain's session has a reason and no adopt
+    has(dividerLine('Your sessions, not managed', undefined, ROOM))
+    has('lunecrypto')
+    has('opened by you')
+    expect(await paButtonText(ui, `pa:adopt:${paUid(77)}`)).toBe('adopt')
+    has("part of an agent's chain")
+    expect(await ui.find({ type: 'Button', key: `pa:adopt:${paUid(78)}` })).toBeUndefined()
+    expect(await ui.find({ type: 'Button', key: `pa:adopt:${PA_ME}` })).toBeUndefined()
+    expect(lines).not.toContain('this session')
+    // closed, with its reason and a start button
+    has(dividerLine('Closed', undefined, ROOM))
+    has('lune-rs · glyph-cache')
+    has('closed 1h 0m ago')
+    has('did not open: no tab; a tab may still be open')
+    expect(await paButtonText(ui, `pa:start:${paAid(5)}`)).toBe('start')
+    // add: folded
+    has(dividerLine('Add', undefined, ROOM))
+    expect(await paButtonText(ui, 'pa:add')).toBe('▸ Start another project')
+    expect(await ui.find({ type: 'Input', key: 'pa:path' })).toBeUndefined()
+    // dividers come in the mockup's order
+    const order = ['Alerts', 'Clash checks', 'lunestats', 'luneui-rs', 'Your sessions, not managed', 'Closed', 'Add'].map(t => lines.indexOf(dividerLine(t, undefined, ROOM)))
+    expect(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1]!))).toBe(true)
+    await ui.unmount()
+  }
+  // nothing but reads ran for the drawing
+  const verbs = new Set(paneRuns(w).map(a => a[1]))
+  expect([...verbs].sort()).toEqual(['check', 'gate', 'get', 'list', 'poll'].sort())
+})
+
+test('the card: the title folds it to one line, and unfolds it', async ($, on) => {
+  const { clock } = cardWorld(on)
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'pa:card' })
+  expect(await paButtonText(ui, 'pa:card')).toBe('▸ Project agents')
+  const lines = await textsOf(ui)
+  // one working agent, one question; the spinner glyph leads
+  expect(lines.some(l => /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] 1 working$/.test(l))).toBe(true)
+  expect(lines).toContain('? 1 question')
+  expect(lines).not.toContain(dividerLine('Alerts', undefined, ROOM))
+  expect(await ui.find({ type: 'Button', key: `pa:stop:${paAid(3)}` })).toBeUndefined()
+  await ui.press({ key: 'pa:card' })
+  expect(await paButtonText(ui, 'pa:card')).toBe('▾ Project agents · luneterm')
+  expect(await ui.find({ type: 'Button', key: `pa:stop:${paAid(3)}` })).toBeDefined()
+  await ui.unmount()
+})
+
+test('the card: Add opens to the suggestions and a typed path (no input on mobile)', async ($, on) => {
+  const { clock } = cardWorld(on)
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'pa:add' })
+  expect(await paButtonText(ui, 'pa:add')).toBe('▾ Start another project')
+  expect(await paTexts(ui)).toContain('browser-app')
+  expect(await paButtonText(ui, 'pa:add:0')).toBe('start')
+  expect((await ui.find({ type: 'Input', key: 'pa:path' }))?.props.placeholder).toBe('Or type a folder path…')
+  await ui.unmount()
+  // the open state is kept in the pane's atom: the mobile pane draws it open too, without the input it has no table for
+  const mobile = await $.ui.mount({ ...PANE, surface: 'mobile' })
+  expect(await paTexts(mobile)).toContain('browser-app')
+  expect(await mobile.find({ type: 'Input', key: 'pa:path' })).toBeUndefined()
+  await mobile.unmount()
+})
+
+test('the card: with a task of this session, the card follows its cards under the same heading', async ($, on) => {
+  const { w, clock } = cardWorld(on)
+  w.result = { exitCode: 0, stdout: JSON.stringify({ schema: 1, generated: '2026-10-29T10:30Z', cwd: '/proj', tasks: [{ ...PROGRAM, this_session: true }, OTHER] }), stderr: '' }
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key)
+  expect(keys.indexOf('task:app/build')).toBeGreaterThanOrEqual(0)
+  expect(keys.indexOf('pa:card')).toBeGreaterThan(keys.indexOf('task:app/build'))
+  const lines = await textsOf(ui)
+  expect(lines.filter(l => l === headingLine('this session', 58))).toHaveLength(1)
+  // the card does not depend on the scope button
+  await ui.press({ key: 'scope' })
+  expect(await paButtonText(ui, 'pa:card')).toBe('▾ Project agents · luneterm')
+  await ui.unmount()
+})
+
+const cardTexts = async ($: Engine, surface: 'terminal' | 'desktop' = 'terminal') => {
+  const ui = await $.ui.mount({ ...PANE, surface })
+  const out = await paTexts(ui)
+  await ui.unmount()
+  return out
+}
+
+test('the card, gate off by setting: folded line, one line when opened, and only the gate runs', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.pa!.gate = paGate('off', 'setting')
+  await start($, clock)
+  await clock.advance(8000)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await paButtonText(ui, 'pa:off')).toBe('▸ Project agents')
+  expect(await paTexts(ui)).toContain('off in orch settings')
+  expect(await paTexts(ui)).not.toContain('Project agents are off')
+  await ui.press({ key: 'pa:off' })
+  expect(await paButtonText(ui, 'pa:off')).toBe('▾ Project agents')
+  expect((await textsOf(ui)).filter(l => l.startsWith('Project agents are off')))
+    .toEqual(['Project agents are off. Turn them on in More › Project agents, or run orch setting set project_agents auto.'])
+  expect(await ui.find({ type: 'Button', key: 'pa:card' })).toBeUndefined()
+  expect(w.paRuns.every(a => startsWith(a, 'project-agents', 'gate'))).toBe(true)
+  // the setting turns on in the world: the next tick draws the open card
+  w.pa!.gate = paGate('auto')
+  await clock.advance(8000)
+  expect(await paButtonText(ui, 'pa:card')).toBe('▾ Project agents · proj')
+  expect(await ui.find({ type: 'Button', key: 'pa:off' })).toBeUndefined()
+  expect(readsOf(w)).toMatchObject({ list: 1, poll: 1, checks: 1 })
+  await ui.unmount()
+})
+
+test('the card, no terminal: folded `needs Luneterm`, opened it says why with the gate\'s detail', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.pa!.gate = paGate('off', 'no-terminal')
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await paButtonText(ui, 'pa:noterm')).toBe('▸ Project agents')
+  expect(await paTexts(ui)).toContain('needs Luneterm')
+  expect(await paTexts(ui)).not.toContain('This session runs in another terminal')
+  await ui.press({ key: 'pa:noterm' })
+  const lines = await textsOf(ui)
+  expect(lines).toContain('Needs Luneterm. This session runs in another terminal.')
+  expect(lines).toContain('LUNETERM_BIN is not set')
+  await ui.unmount()
+})
+
+const NO_CARD: [string, (w: World) => void][] = [
+  ['fails', w => { w.pa!.gate = { exitCode: 1, stdout: '', stderr: 'orch: broken' } }],
+  ['is not JSON', w => { w.pa!.gate = paOk('not json') }],
+  ['has a bad value', w => { w.pa!.gate = paOk({ v: 1, value: 'sometimes' }) }],
+]
+for (const [what, make] of NO_CARD) {
+  test(`the card is not drawn when the gate ${what}`, async ($, on) => {
+    const { w, clock } = paWorld(on)
+    make(w)
+    await start($, clock)
+    await clock.advance(8000)
+    expect(await cardTexts($)).not.toContain('Project agents')
+  })
+}
+
+test('the card is not drawn without a session id', async ($, on) => {
+  const { clock } = paWorld(on, null)
+  await start($, clock)
+  expect(await cardTexts($)).not.toContain('Project agents')
+})
+
+test('the card: sessions unknown, unreadable records, and a list that cannot be read', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.pa!.list = paList([paRec(1, { task: 'tab-labels', state: 'working' })], { unmanaged: null, unreadable: ['a.json', 'b.json'] })
+  await start($, clock)
+  let lines = await cardTexts($)
+  expect(lines).toContain("Claude Code's session files cannot be read")
+  expect(lines).toContain('2 agent records cannot be read')
+  w.pa!.list = { exitCode: 1, stdout: '', stderr: 'orch: store unreadable' }
+  await clock.advance(8000)
+  lines = await cardTexts($)
+  expect(lines).toContain('could not read agents: orch: store unreadable')
+  expect(lines).toContain('tab-labels') // the last good list stays
+})
+
+test('the card: text from other sessions is drawn without control characters', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.pa!.list = paList(
+    [paRec(1, { task: 'asks', repo_root: '/home/u/re\x1b[31mpo', state: 'question', question: { kind: 'x', text: 'run \x1b[2Jrm‮ now?' } })],
+    { unmanaged: [{ session_id: paUid(88), name: 'ev\x07il⁦ name', cwd: '/home/u/x' }] },
+  )
+  w.pa!.poll = paOk({ inbox: [], held: [], notices: [{ seq: 1, name: 'ba\x1bd', text: 'x', kind: 'question', at: paAgo(1) }] })
+  await start($, clock)
+  const out = await cardTexts($)
+  expect(out).toContain('run [2Jrm now?')
+  expect(out).toContain('evil name')
+  expect(out).toContain('bad asked a question · 1m')
+  expect(out).toContain(dividerLine('re[31mpo', undefined, ROOM)) // the repo's divider keeps its text without the escape byte
+  // eslint-disable-next-line no-control-regex
+  expect(/[\x00-\x08\x0b-\x1f\x7f‪-‮⁦-⁩]/.test(out.replace(/\n/g, ''))).toBe(false)
+})
+
+test('the card: a project agent shows the task agents of the task it drives', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  const agent = paRec(1, { task: 'tab-labels', repo_root: '/home/u/luneui-rs', state: 'working' })
+  w.pa!.list = paList([agent])
+  // a task of another folder, driven by that agent's session: it is not in the pane's scope, only under the agent
+  const driven = { ...PROGRAM, id: 'luneui/labels', slug: 'labels', in_cwd: false, this_session: false, driver: agent.session_id }
+  w.result = { exitCode: 0, stdout: JSON.stringify({ schema: 1, generated: '2026-10-29T10:30Z', cwd: '/proj', tasks: [driven] }), stderr: '' }
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const lines = await textsOf(ui)
+  expect(lines.some(l => /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] implementer$/.test(l))).toBe(true)
+  expect(lines).toContain('sonnet/high')
+  expect(lines).toContain('  steps 2 · running 12m')
+  // a task driven by nobody the card shows leaves it out
+  await ui.unmount()
+  w.result = { exitCode: 0, stdout: JSON.stringify({ schema: 1, generated: '2026-10-29T10:30Z', cwd: '/proj', tasks: [{ ...driven, driver: paUid(99) }] }), stderr: '' }
+  await clock.advance(8000)
+  expect(await cardTexts($)).not.toContain('sonnet/high')
+})
+
+test('the card: its spinner turns while an agent works, and stops when none does', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.pa!.list = paList([paRec(1, { task: 'tab-labels', state: 'working' })])
+  w.result = { exitCode: 0, stdout: JSON.stringify({ schema: 1, generated: '2026-10-29T10:30Z', cwd: '/proj', tasks: [] }), stderr: '' } // no task runs: only the card can turn the frame
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const glyph = async () => (await textsOf(ui)).find(l => /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]$/.test(l))
+  const first = await glyph()
+  await clock.advance(120)
+  expect(await glyph()).not.toBe(first)
+  w.pa!.list = paList([paRec(1, { task: 'tab-labels', state: 'idle' })])
+  await clock.advance(8000)
+  const still = await glyph()
+  await clock.advance(360)
+  expect(await glyph()).toBe(still)
+  await ui.unmount()
+})
+
 test('a snapshot an earlier version stored is declined', async ($, on) => {
   on('state.get', () => ({ value: { value: { tasks: [] }, version: 1 } }))
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })

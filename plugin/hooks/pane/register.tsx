@@ -16,12 +16,13 @@ import {
 } from './lib'
 import type { ItemState, MdLine, MemoryState } from './lib'
 import { noteTurnEnd } from '../pa/register'
-import { parseGate, parsePoll } from '../pa/lib'
+import { parseGate, parsePoll, sanitize } from '../pa/lib'
 import type { Gate, Poll } from '../pa/lib'
 import {
-  CHECK_LIST_ARGV, GATE_ARGV, LIST_ARGV, NO_SETTINGS, SETTING_NAMES, isUuid, parseChecks, parseList, parseSetting, pollArgv, repoOf, settingGetArgv,
+  CHECK_LIST_ARGV, GATE_ARGV, LIST_ARGV, NOTERM_TEXT, NO_SETTINGS, OFF_TEXT, SETTING_NAMES, cardKind, cardModel, checkLines, foldedWords, headerWords, isUuid,
+  parseChecks, parseList, parseSetting, pollArgv, repoOf, repoTitle, settingGetArgv,
 } from './agents'
-import type { PaCheck, PaList, PaSettings, SettingName } from './agents'
+import type { AgentRow, PaCheck, PaList, PaPress, PaSettings, SettingName } from './agents'
 import { ensureLoaded, formatRow, pillsRow, pressFormat, pressPills, pressSetting, settingRows } from '../ui/format-view'
 
 const PANE = 'orch-pane'
@@ -95,6 +96,8 @@ const paData = atom({ plugin: 'orch', key: 'paData' } as const, PA_EMPTY, { shap
 const paSettings = atom({ plugin: 'orch', key: 'paSettings' } as const, NO_SETTINGS, { shape: 'pa-settings-1' })
 // This session's repo root (D1), read at pane start and on /orch:pane; null when unknown.
 const paRepo = atom({ plugin: 'orch', key: 'paRepo' } as const, null as string | null, { shape: 'pa-repo-1' })
+// The card's one banner line (D4): a driver-family refusal sets it (step 4), the next action that succeeds through `ctl` clears it.
+const paBanner = atom({ plugin: 'orch', key: 'paBanner' } as const, null as string | null, { shape: 'pa-banner-1' })
 let paReading = false
 
 const AGENTS_SHOWN = 3
@@ -765,10 +768,19 @@ async function expireLost($: EngineInterface) {
   }
 }
 
+// An agent that is working, starting or being adopted, or a clash check that waits: the card's spinners turn (gate on only).
+async function paBusy($: EngineInterface): Promise<boolean> {
+  const gate = await read($, paGate)
+  if (!gate?.on) return false
+  const data = await read($, paData)
+  return (data.list?.agents ?? []).some(a => a.state !== 'closed' && ['working', 'starting', 'adopting'].includes(a.shown))
+    || (data.checks ?? []).some(c => c.state === 'open' && c.overriddenAt === null)
+}
+
 async function spinIfRunning($: EngineInterface) {
   await expireLost($)
   const [snap, all] = [await read($, snapshot), await read($, showAll)]
-  const running = (snap.data?.tasks ?? []).some(t => (all || isMine(t)) && isRunning(t))
+  const running = (snap.data?.tasks ?? []).some(t => (all || isMine(t)) && isRunning(t)) || (await paBusy($))
   const loading = (await read($, ask)).state === 'busy' || Object.values(await read($, plain)).some(p => p.state === 'pending')
   if ((running || loading) && (await isOpen($))) await update($, frame, n => ((n ?? 0) + 1) % FRAME_WRAP)
 }
@@ -948,6 +960,9 @@ async function loadPaRepo($: EngineInterface) {
   }
   await update($, paRepo, () => root)
 }
+
+// What a press on one of the card's buttons does. Drawn in step 3; step 4 runs the verbs and the route from here.
+async function paAct(_$: EngineInterface, _press: PaPress): Promise<void> {}
 
 // `settings`: read the three settings now too (the gate first reading on does it anyway).
 async function readAgents($: EngineInterface, settings: boolean = false) {
@@ -2335,12 +2350,199 @@ export const registerPane: Register = on => {
     )
     const tabBody = openTab === null ? [] : [blank, ...{ history: historyTab, ask: askTab, more: moreTab }[openTab]()]
 
-    // A section: its heading over its cards, two blank rows below what precedes it. An empty one is not drawn.
-    const section = (title: string, list: StatusTask[]) =>
-      list.length === 0 ? null : (
+    // -- the Project agents card (M5): drawn from agents.ts's model; its buttons all go to paAct (step 4 runs them) ----------
+    const paButton = (key: string, label: string, press: PaPress, dim: boolean = false) => (
+      <Button key={key} plain onPress={() => paAct($, press)}>
+        <Text color={dim ? undefined : 'suggestion'} dimColor={dim ? true : undefined}>{label}</Text>
+      </Button>
+    )
+    const paTitle = (key: string, fallback: boolean, left: string, right: RenderChildren) => head(
+      <Button key={key} plain onPress={toggle(key, fallback)}>
+        <Text color="subtle">{isExpanded(key, fallback) ? '▾ ' : '▸ '}</Text>
+        <Text bold>{clip(left, Math.max(8, room - 4))}</Text>
+      </Button>,
+      right,
+    )
+    const glyphOf = (shown: string) => {
+      if (shown === 'question') return <Text color="warning">?</Text>
+      if (shown === 'stalled') return <Text color="warning">!</Text>
+      if (shown === 'idle') return <Text dimColor>·</Text>
+      return <Text color="claude">{spin}</Text>
+    }
+    const rightColor = (shown: string) => (shown === 'question' || shown === 'stalled' ? 'warning' : shown === 'idle' ? undefined : 'claude')
+
+    // One agent: its line (glyph, task, state and age), the question, the warnings, the opener and the buttons, the task
+    // agents it drives (D2), then its children one level in.
+    const paRow = (r: AgentRow, depth: number, first: boolean): RenderChildren => {
+      const pad = 2 * depth
+      const detail = depth > 0 ? 4 : 2
+      const label = clip(r.label, Math.max(8, inner - pad - detail - r.right.length - 2))
+      const main = r.shown === 'question' ? 'answer in tab' : 'open'
+      const end = r.adopted ? 'release' : 'stop'
+      return (
+        <Box flexDirection="column" marginTop={first ? 0 : 1}>
+          <Box flexDirection="column" paddingLeft={pad}>
+            {head(
+              <Text>{depth > 0 ? <Text dimColor>└ </Text> : null}{glyphOf(r.shown)}{' '}<Text bold>{label}</Text></Text>,
+              <Text color={rightColor(r.shown)} dimColor={r.shown === 'idle' ? true : undefined}>{r.right}</Text>,
+            )}
+            <Box flexDirection="column" paddingLeft={detail}>
+              {r.questionText ? <Text>{clip(r.questionText, Math.max(10, inner - pad - detail))}</Text> : null}
+              {r.warnings.map(w => <Text color="warning">{w}</Text>)}
+              {head(
+                <Text dimColor>{clip(r.second, Math.max(10, inner - pad - detail - main.length - end.length - 4))}</Text>,
+                <Box flexDirection="row" columnGap={2}>
+                  {paButton(`pa:open:${r.id}`, main, { kind: 'focus', id: r.id })}
+                  {r.adopted
+                    ? paButton(`pa:release:${r.id}`, end, { kind: 'release', id: r.id }, true)
+                    : paButton(`pa:stop:${r.id}`, end, { kind: 'stop', id: r.id }, true)}
+                </Box>,
+              )}
+              {r.taskAgents.length > 0 ? <Box flexDirection="column" paddingLeft={2}>{r.taskAgents.flatMap(agentBlocks)}</Box> : null}
+            </Box>
+          </Box>
+          {r.children.map(c => paRow(c, depth + 1, false))}
+        </Box>
+      )
+    }
+
+    // `null` where the card is not drawn: the gate unread or failed, or this session's id is not a UUID (D4).
+    const paCard = async (): Promise<RenderChildren | null> => {
+      const gate = await read($, paGate)
+      if (!gate) return null
+      const me = await paMe($)
+      if (me === null) return null
+      const kind = cardKind(gate)
+      const dimRight = (text: string) => <Text dimColor>{text}</Text>
+      if (kind === 'off') {
+        return cardFrame([
+          paTitle('pa:off', false, 'Project agents', dimRight('off in orch settings')),
+          ...(isExpanded('pa:off') ? [blank, <Text dimColor>{OFF_TEXT}</Text>] : []),
+        ])
+      }
+      if (kind === 'noterm') {
+        return cardFrame([
+          paTitle('pa:noterm', false, 'Project agents', dimRight('needs Luneterm')),
+          ...(isExpanded('pa:noterm')
+            ? [blank, <Text>{NOTERM_TEXT}</Text>, ...(gate.detail ? [<Text dimColor>{sanitize(gate.detail, 200)}</Text>] : [])]
+            : []),
+        ])
+      }
+
+      const data = await read($, paData)
+      const settings = (await read($, paSettings)) ?? NO_SETTINGS
+      const myRepo = await read($, paRepo)
+      const windows = (await $.env.get('OS')) === 'Windows_NT'
+      const banner = await read($, paBanner)
+      const model = cardModel({ list: data.list, poll: data.poll, checks: data.checks, tasks: everyTask, me, myRepo, windows, settings, now: now ?? Date.now() })
+      const counts = model.header
+      if (!isExpanded('pa:card', true)) {
+        const f = foldedWords(counts, spin ?? '')
+        return cardFrame(paTitle('pa:card', true, 'Project agents',
+          <Text>
+            {f.working ? <Text color="claude">{f.working}</Text> : null}
+            {f.working && f.questions ? '  ' : ''}
+            {f.questions ? <Text color="warning">{f.questions}</Text> : null}
+          </Text>))
+      }
+
+      const hw = headerWords(counts)
+      const repo = repoTitle(myRepo)
+      const alerts = model.alerts.shown.map(a => (
+        <Text>
+          <Text color={a.icon === '✓' ? 'success' : 'warning'}>{a.icon}</Text>
+          {` ${clip(a.text, Math.max(10, inner - 4 - (a.age?.length ?? 0)))}${a.age ? ` · ${a.age}` : ''}`}
+        </Text>
+      ))
+      if (model.alerts.more > 0) alerts.push(<Text dimColor>{`· ${model.alerts.more} more`}</Text>)
+
+      const checks = model.checks.map((c, i) => (
+        <Box flexDirection="column" marginTop={i === 0 ? 0 : 1}>
+          <Text>
+            {c.state === 'open' ? <Text color="claude">{spin}</Text> : c.state === 'clash' ? <Text color="warning">!</Text> : <Text color="success">✓</Text>}
+            {' '}<Text color={c.state === 'clash' ? 'warning' : undefined}>{clip(c.headline, inner - 2)}</Text>
+          </Text>
+          <Box flexDirection="column" paddingLeft={2}>
+            {checkLines(c).map(line => <Text dimColor>{clip(line, inner - 2)}</Text>)}
+          </Box>
+        </Box>
+      ))
+
+      const unmanaged: RenderChildren[] = model.unmanaged.rows.map((u, i) => {
+        const place = u.cwd.split(/[\\/]/).filter(Boolean).pop() ?? ''
+        return (
+          <Box flexDirection="column" marginTop={i === 0 ? 0 : 1}>
+            {head(<Text><Text dimColor>· </Text><Text bold>{clip(u.name, Math.max(8, inner - 4 - place.length))}</Text></Text>, <Text dimColor>{clip(place, 24)}</Text>)}
+            <Box flexDirection="column" paddingLeft={2}>
+              {head(
+                <Text dimColor>{u.reason ?? 'opened by you'}</Text>,
+                u.canAdopt ? paButton(`pa:adopt:${u.sessionId}`, 'adopt', { kind: 'adopt', sessionId: u.sessionId, cwd: u.cwd }) : null,
+              )}
+            </Box>
+          </Box>
+        )
+      })
+      if (model.unmanaged.note) unmanaged.push(<Text color="warning">{model.unmanaged.note}</Text>)
+      if (model.unmanaged.unreadable) unmanaged.push(<Text color="warning">{model.unmanaged.unreadable}</Text>)
+
+      const closed: RenderChildren[] = model.closed.rows.map((c, i) => (
+        <Box flexDirection="column" marginTop={i === 0 ? 0 : 1}>
+          {head(
+            <Text><Text dimColor>○ </Text><Text bold>{clip(c.label, Math.max(8, inner - 4 - (c.closedAgo?.length ?? 0) - 7))}</Text></Text>,
+            <Box flexDirection="row" columnGap={2}>
+              {c.closedAgo ? <Text dimColor>{c.closedAgo}</Text> : null}
+              {c.canStart ? paButton(`pa:start:${c.id}`, 'start', { kind: 'start', id: c.id }) : null}
+            </Box>,
+          )}
+          {c.reason ? <Box paddingLeft={2}><Text dimColor>{clip(c.reason, inner - 2)}</Text></Box> : null}
+        </Box>
+      ))
+      if (model.closed.more > 0) closed.push(<Text dimColor>{`· ${model.closed.more} more`}</Text>)
+
+      const addOpen = isExpanded('pa:add')
+      const add: RenderChildren[] = [
+        <Button key="pa:add" plain onPress={toggle('pa:add')}>
+          <Text color="subtle">{addOpen ? '▾ ' : '▸ '}</Text>Start another project
+        </Button>,
+      ]
+      if (addOpen) {
+        add.push(
+          <Box flexDirection="column" paddingLeft={4}>
+            {model.suggestions.map((sg, i) => head(<Text>{clip(sg.name, Math.max(8, inner - 14))}</Text>, paButton(`pa:add:${i}`, 'start', { kind: 'add', path: sg.path })))}
+            {Input ? <Input key="pa:path" placeholder="Or type a folder path…" submitLabel="start" onSubmit={value => paAct($, { kind: 'typed', text: value })} /> : null}
+            {!Input && model.suggestions.length === 0 ? <Text dimColor>Nothing to suggest here.</Text> : null}
+          </Box>,
+        )
+      }
+
+      const readError = data.errors.list ? [<Text color="warning">{clip(`could not read agents: ${sanitize(data.errors.list, 160)}`, room)}</Text>] : []
+      return cardFrame([
+        paTitle('pa:card', true, repo ? `Project agents · ${repo}` : 'Project agents',
+          data.list === null ? null : (
+            <Text>
+              {hw.questions ? <Text color="warning">{`${hw.questions}  `}</Text> : null}
+              <Text dimColor>{hw.open}</Text>
+            </Text>)),
+        ...(banner ? [blank, <Text color="warning">{clip(sanitize(banner, 200), room)}</Text>] : []),
+        ...(readError.length > 0 ? [blank, ...readError] : []),
+        ...dividerSection('Alerts', undefined, alerts),
+        ...dividerSection('Clash checks', undefined, checks),
+        ...model.groups.flatMap(g => dividerSection(g.title, undefined, g.rows.map((r, i) => paRow(r, 0, i === 0)))),
+        ...dividerSection('Your sessions, not managed', undefined, unmanaged),
+        ...dividerSection('Closed', undefined, closed),
+        ...dividerSection('Add', undefined, add),
+      ])
+    }
+    const paBlock = await paCard()
+
+    // A section: its heading over its cards, two blank rows below what precedes it. An empty one is not drawn. `extra` is
+    // drawn after the cards (the Project agents card, in this session's section).
+    const section = (title: string, list: StatusTask[], extra: RenderChildren | null = null) =>
+      list.length === 0 && !extra ? null : (
         <Box flexDirection="column" marginTop={2}>
           {heading(title)}
           {list.map(taskBlock)}
+          {extra}
         </Box>
       )
     const restTitle = all
@@ -2356,7 +2558,7 @@ export const registerPane: Register = on => {
         {snap.error && <Text color="error">{snap.error}</Text>}
         {!snap.data && !snap.error && <Text dimColor>Loading…</Text>}
         {empty && <Text dimColor>{empty}</Text>}
-        {section('this session', sessionTasks)}
+        {section('this session', sessionTasks, paBlock)}
         {section(restTitle, repoTasks)}
         {cardFrame([tabBar, ...tabBody], 2)}
       </Box>
