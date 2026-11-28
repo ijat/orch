@@ -91,6 +91,8 @@ export type StatusTask = {
   in_cwd: boolean | null
   // Absent on an orch older than `--session`; null when the pane passed no session id.
   this_session?: boolean | null
+  // Absent on an orch older than project agents; the driving session's UUID (lowercase) when the task has one, else null.
+  driver?: string | null
   state: string
   state_words: string | null
   mode: string | null

@@ -1003,10 +1003,10 @@ export const plainInput = (kind: 'goal' | 'milestone' | 'step', title: string | 
 
 const ITEM_CLIP = 160
 
-type Lean = Omit<StatusTask, 'task_dir' | 'repo_path' | 'worktree'>
+type Lean = Omit<StatusTask, 'task_dir' | 'repo_path' | 'worktree' | 'driver'>
 
 function lean(t: StatusTask, items: 'full' | 'clip' | 'none'): Lean {
-  const { task_dir: _d, repo_path: _r, worktree: _w, ...rest } = t as StatusTask & Record<string, unknown>
+  const { task_dir: _d, repo_path: _r, worktree: _w, driver: _s, ...rest } = t as StatusTask & Record<string, unknown>
   const cut = (s: string | null) => (items === 'full' || s === null ? s : items === 'clip' ? clip(s, ITEM_CLIP) : null)
   return {
     ...rest,

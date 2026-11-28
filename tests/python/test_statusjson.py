@@ -927,6 +927,42 @@ class TestThisSession(Base):
         self.assertEqual(self.data()["schema"], 1)
 
 
+class TestDriver(Base):                                          # M5 step 1: the task's driving session
+    SID = "9f2c1a6e-3b7d-4c58-8a10-5d2e7b4f6a01"
+
+    def with_driver_line(self, slug, value):
+        d = self.task(slug)
+        path = os.path.join(d, "status.md")
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        text = text.replace("- repo:", "- driver_session: %s\n- repo:" % value, 1)
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+
+    def driver(self, slug):
+        rc, out, err = run_cli(self.root, "status", "--json")
+        self.assertEqual((rc, err), (0, ""))
+        return {t["slug"]: t["driver"] for t in json.loads(out)["tasks"]}[slug]
+
+    def test_a_uuid_is_the_driver(self):
+        self.with_driver_line("mine", self.SID)
+        self.assertEqual(self.driver("mine"), self.SID)
+
+    def test_the_value_is_stripped_first(self):
+        self.with_driver_line("padded", "  %s  " % self.SID)
+        self.assertEqual(self.driver("padded"), self.SID)
+
+    def test_other_forms_are_null(self):
+        self.with_driver_line("words", "not-a-uuid")
+        self.with_driver_line("upper", self.SID.upper())
+        self.with_driver_line("empty", "")
+        self.assertEqual([self.driver(s) for s in ("words", "upper", "empty")], [None, None, None])
+
+    def test_absent_is_null(self):
+        self.task("none")   # an old status.md without the field
+        self.assertIsNone(self.driver("none"))
+
+
 class TestCommand(Base):
     def test_dashboard_fixtures_same_set_and_order(self):        # (h)
         root = os.path.join(self.tmp, "dash")

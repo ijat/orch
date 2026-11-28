@@ -1492,6 +1492,13 @@ test('askContext sends only the question counts, not the questions', () => {
   expect(JSON.parse(askContext([task({})]))[0].questions).toBeUndefined()
 })
 
+test('askContext never sends the driving session id (driver)', () => {
+  const SID = '9f2c1a6e-3b7d-4c58-8a10-5d2e7b4f6a01'
+  const sent = askContext([task({ driver: SID })])
+  expect(sent).not.toContain(SID)
+  expect(JSON.parse(sent)[0]).not.toHaveProperty('driver')
+})
+
 // -- answering: Needs you, groups, Next/Send, drafts, auto-answer, notify, History ------------------------
 
 const UNG = '(ungrouped)'
