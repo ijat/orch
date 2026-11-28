@@ -3,13 +3,13 @@
     orch project-agents status [ID]                 one line per record, then the terminal
     orch project-agents list --json                 every record, with what is derived from it
     orch project-agents open REPO [--task KEY] [--for TEXT | --for-file PATH] [--new] [--caller SID]
-    orch project-agents adopt SID [--task KEY] [--caller SID]
+    orch project-agents adopt SID [--task KEY] [--caller SID] [--check CK]
     orch project-agents adopt --confirm --session SID
     orch project-agents adopt --self [--task KEY]
     orch project-agents release ID (--owner SID | --all)
-    orch project-agents close ID [--self | --force]
+    orch project-agents close ID [--self | --force [--check CK]]
     orch project-agents focus ID
-    orch project-agents forget ID
+    orch project-agents forget ID [--check CK]
     orch project-agents report --session SID [--state S] [--question ask|permission --text T] [--reason R]
                                [--user-input] [--compacted]
     orch project-agents take-task --session SID [--json]
@@ -31,6 +31,10 @@ never hand it out. `poll --json` also prints "self": the polling session's own r
 A held message waits aside: the next one that may be handed out is, in seq order (the user's ruling Q26). `take-task`
 keeps the same rule for an agent's first task: it is stamped with its opener's class when written, and handed out only
 to a session of that class; otherwise it stays and is held.
+
+While project agents are on, `forget`, `close --force` and `adopt SID` need `--check CK`: a clear (or overridden) clash
+check, at most 10 minutes old, for that repo, action (forget, stop, adopt) and target (pa_check.consume, D10). Off, they
+run as before and a given `--check` is ignored. A clear check lifts no other refusal.
 
 `adopt SID` asks for a session the user opened: it stays `adopting` until that session runs `adopt --confirm` in its
 own tab (`adopt --self` does both). `release --all` gives it back: nothing of it is closed.
@@ -141,6 +145,26 @@ def _require_on():
     value, why, detail = pa_gate.effective(settings.load(), os.environ)
     if value == "off":
         raise OrchError(OFF_MESSAGE if why == "setting" else NO_TERMINAL_MESSAGE % detail, 2)
+
+
+def _gate_on():
+    """True while project agents are on (read once per call, as _require_on reads it)."""
+    return pa_gate.effective(settings.load(), os.environ)[0] != "off"
+
+
+def _need_check(on, check_id, repo, action, flag, value):
+    """D10: while the gate is `on`, the verb needs a clear (or overridden) clash check for (repo, action, target);
+    exit 2 with the reason and the command that asks one. Call it under pa_store.lock(), after the record is loaded and
+    before the first write; off, it does nothing and a given check is ignored."""
+    if not on:
+        return
+    ask = "orch project-agents check ask %s --for %s %s %s" % (repo, action, flag, value)
+    if check_id is None:
+        raise OrchError("this needs a clear clash check: run `%s`, then pass --check <id>" % ask, 2)
+    try:
+        pa_check.consume(check_id, repo, action, {flag[2:]: value})
+    except OrchError as exc:
+        raise OrchError("%s; to get one run `%s`" % (exc, ask), 2)
 
 
 def _main_checkout(path):
@@ -613,7 +637,7 @@ def _adopted_record(repo, key, session_id, cwd):
             "close_blocked": None}
 
 
-def _adopt_other(caller, session_id, key):
+def _adopt_other(caller, session_id, key, check_id):
     if not pa_store.is_uuid(session_id):
         raise OrchError("not a session id (a UUID): %.80r" % (session_id,), 2)
     if session_id == caller:
@@ -634,6 +658,7 @@ def _adopt_other(caller, session_id, key):
         root = roots[0]
         if not isinstance(root.get("repo_root"), str):
             raise OrchError("the caller's chain has no root repo; nothing adopted", 2)
+        _need_check(True, check_id, repo, "adopt", "--session", session_id)    # D10; plain adopt runs only while on
         pa_store.require_known_class(caller)    # D24: before the record is written
         rec = _adopted_record(repo, key, session_id, cwd)
         rec["root"] = {"session_id": root["session_id"], "repo_root": root["repo_root"]}
@@ -701,7 +726,7 @@ def cmd_adopt(ns):
     key = DEFAULT_KEY if ns.task is None else ns.task
     if not pa_store.is_key(key):
         raise OrchError("not a task key ([a-z0-9][a-z0-9-]{0,47}): %.80r" % (key,), 2)
-    return _adopt_self(caller, key) if ns.self else _adopt_other(caller, ns.session_id, key)
+    return _adopt_self(caller, key) if ns.self else _adopt_other(caller, ns.session_id, key, ns.check)
 
 
 def _restore_group(drv, rec):
@@ -782,6 +807,7 @@ def cmd_close(ns):
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
     facts = sessionfacts.read()    # outside the lock: it runs `ps`
     drv = terminal.driver(os.environ)
+    on = ns.force and _gate_on()    # D10: only --force needs a check
     with pa_store.lock():
         records = pa_store.load_records()[0]
         rec = records.get(ns.id) if pa_store.is_agent_id(ns.id) else None
@@ -792,6 +818,7 @@ def cmd_close(ns):
         busy = [d["id"] for d in pa_store.descendants(records, rec) if pa_store.busy(d)]
         if busy and not ns.force:
             raise OrchError("%s has busy agents below it: %s" % (rec["id"], ", ".join(busy)), 2)
+        _need_check(on, ns.check, rec["repo_root"], "stop", "--agent", rec["id"])
         term = rec["terminal"]
         if ns.self:
             if rec["origin"] == "adopted" and rec["served_at"] is None:
@@ -843,10 +870,12 @@ def cmd_focus(ns):
 # -- forget ------------------------------------------------------------------------------------------------------
 
 def cmd_forget(ns):
+    on = _gate_on()
     with pa_store.lock():
         rec = _load(ns.id)
         if rec["state"] != "closed":
             raise OrchError("%s is not closed; close it first" % rec["id"], 2)
+        _need_check(on, ns.check, rec["repo_root"], "forget", "--agent", rec["id"])
         reason = pa_worktree.check_forget(rec) or pa_worktree.remove(rec)
         if reason is not None:
             raise OrchError("%s not forgotten: %s" % (rec["id"], reason), 2)
@@ -1187,6 +1216,9 @@ def register(add):
     how = p.add_mutually_exclusive_group()
     how.add_argument("--self", action="store_true")
     how.add_argument("--force", action="store_true")
+    p.add_argument("--check", default=None, metavar="CHECK_ID",
+                   help="a clear clash check (check ask --for stop --agent ID); needed for --force while project "
+                        "agents are on, ignored while off")
 
     p = verb("adopt", cmd_adopt, "manage a session the user opened")
     p.add_argument("session_id", nargs="?", default=None, metavar="SESSION_ID")
@@ -1196,6 +1228,9 @@ def register(add):
     p.add_argument("--session", default=None, metavar="SESSION_ID")
     p.add_argument("--task", default=None, metavar="KEY")
     p.add_argument("--caller", default=None, metavar="SESSION_ID")
+    p.add_argument("--check", default=None, metavar="CHECK_ID",
+                   help="a clear clash check (check ask --for adopt --session SID); needed for adopt SESSION_ID "
+                        "while project agents are on, ignored while off")
 
     p = verb("release", cmd_release, "drop one owner of an agent, or give an adopted session back")
     p.add_argument("id", metavar="ID")
@@ -1204,7 +1239,11 @@ def register(add):
     what.add_argument("--all", action="store_true")
 
     verb("focus", cmd_focus, "bring an agent's tab to the front").add_argument("id", metavar="ID")
-    verb("forget", cmd_forget, "remove a closed agent's record, worktree and branch").add_argument("id", metavar="ID")
+    p = verb("forget", cmd_forget, "remove a closed agent's record, worktree and branch")
+    p.add_argument("id", metavar="ID")
+    p.add_argument("--check", default=None, metavar="CHECK_ID",
+                   help="a clear clash check (check ask --for forget --agent ID); needed while project agents are "
+                        "on, ignored while off")
 
     p = verb("report", cmd_report, "an agent's own session reports its state")
     p.add_argument("--session", required=True, metavar="SESSION_ID")

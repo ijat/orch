@@ -10,10 +10,10 @@ import sys
 import unittest
 from unittest import mock
 
-from pa_testbase import aid, record, uid
+from pa_testbase import INSTANCE, aid, record, uid
 from test_pa_clash import Facts
 
-from orchlib import pa_check, pa_gate
+from orchlib import pa_check, pa_gate, pa_worktree, paths
 from orchlib import pa_store as store
 from orchlib.paths import OrchError
 
@@ -310,23 +310,341 @@ class Override(CheckBase):
             self.consume(got["id"])
 
 
-class PaneRoute(CheckBase):
-    def test_close_force_route_ask_wait_override(self):
-        """The pane's route (P2) for `close --force` (`stop --agent X`): ask -> clash on a `wait` -> the verb refuses the
-        clash -> the user's press runs override -> the verb takes it. consume() stands in for the verb's `--check`,
-        which step 3 wires into `close --force`."""
+class VerbBase(CheckBase):
+    """The verbs that need a check while the gate is on (D10): forget, close --force, plain adopt."""
+
+    def setUp(self):
+        super().setUp()
+        self.need_fake()
+        state = os.path.join(self.tmp, "lt-state.json")
+        with open(state, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump({"instance": INSTANCE, "next_id": 2, "tabs": [
+                {"id": 1, "origin": "user", "group": None, "title": "main", "cwd": self.tmp, "active": True,
+                 "pid": 1, "input_idle_ms": None}]}, fh)
+        os.environ["FAKE_LUNETERM_STATE"] = state    # the test's os.environ is scratch (PABase patches it)
+        self.session(PANE, self.tmp, "pane")    # the asker; the session files must exist to be read
+        self.mode(PANE)
+
+    def verb(self, argv, code=0, **kw):
+        rc, out, err = self.run_orch("project-agents", *argv, **kw)
+        self.assertEqual(rc, code, "%r: %s%s" % (argv, out, err))
+        return out + err
+
+    def ask_for(self, action, flag, value, caller=PANE, repo=None):
+        rc, out, err = self.run_orch("project-agents", "check", "ask", repo or self.repo, "--for", action, flag, value,
+                                     "--caller", caller, "--json")
+        self.assertEqual(rc, 0, out + err)
+        return json.loads(out)
+
+    def refusals(self, argv, action, flag, value, other, same=None):
+        """`argv` (the verb with no --check) is refused with no check, an unknown id, a check for another target, a
+        check for another action, an expired one; each time `same()` shows nothing changed."""
+        before = same()
+        wrong = [self.ask_for(*other)["id"]]
+        keep = self.ask_for(action, flag, value)
+        wrong.append(keep["id"])
+        cases = [(None, "needs a clear clash check"), ("ck-000000000000", "not a readable check")]
+        for other_check, why in ((wrong[0], "is for"),):
+            cases.append((other_check, why))
+        for check_id, why in cases:
+            with self.subTest(check=check_id):
+                extra = [] if check_id is None else ["--check", check_id]
+                out = self.verb(argv + extra, code=2)
+                self.assertIn(why, out)
+                self.assertIn("check ask", out)
+                self.assertEqual(same(), before)
+        self.t = T0 + 601
+        out = self.verb(argv + ["--check", keep["id"]], code=2)
+        self.assertIn("older than 10 minutes", out)
+        self.assertEqual(same(), before)
+        self.t = T0
+
+
+class ForgetChecks(VerbBase):
+    def setUp(self):
+        super().setUp()
+        self.made = pa_worktree.create(self.repo, "x")
+        self.rec = record(1, repo_root=self.repo, task="x", worktree=self.made, cwd=self.made["path"], state="closed")
+        self.put_record(self.rec)
+        self.put_record(record(2, repo_root=self.repo, state="closed"))    # another agent, no worktree
+
+    def same(self):
+        return (os.path.lexists(store.record_path(aid(1))), os.path.lexists(self.made["path"]),
+                self.git(self.repo, "branch", "--list"))
+
+    def gone(self):
+        self.assertFalse(os.path.lexists(store.record_path(aid(1))))
+        self.assertFalse(os.path.lexists(self.made["path"]))
+        self.assertEqual(self.git(self.repo, "branch", "--list", "pa/*"), "")
+
+    def test_refused_without_a_usable_check_and_nothing_changes(self):
+        self.refusals(["forget", aid(1)], "forget", "--agent", aid(1), ("forget", "--agent", aid(2)), self.same)
+        self.assertTrue(self.same()[0])
+
+    def test_a_check_for_another_action_is_refused(self):
+        got = self.ask_for("stop", "--agent", aid(1))
+        self.assertEqual(got["state"], "clear")
+        self.assertIn("is for stop, not forget", self.verb(["forget", aid(1), "--check", got["id"]], code=2))
+        self.assertTrue(self.same()[0])
+
+    def test_an_open_check_is_refused(self):
+        self.session(uid(1001), self.made["path"], "in the worktree")
+        self.mode(uid(1001))
+        got = self.ask_for("forget", "--agent", aid(1))
+        self.assertEqual(got["state"], "open")
+        self.assertIn("is open, not clear", self.verb(["forget", aid(1), "--check", got["id"]], code=2))
+        self.assertTrue(all(self.same()[:2]))
+
+    def test_a_clear_check_lets_it_go(self):
+        got = self.ask_for("forget", "--agent", aid(1))
+        self.assertEqual(got["state"], "clear")
+        self.verb(["forget", aid(1), "--check", got["id"]])
+        self.gone()
+
+    def test_an_overridden_check_lets_it_go(self):
+        self.session(uid(1001), self.made["path"], "in the worktree")
+        self.mode(uid(1001))
+        got = self.ask_for("forget", "--agent", aid(1))
+        self.reply(got["id"], "wait", uid(1001))
+        self.assertIn("is clash, not clear", self.verb(["forget", aid(1), "--check", got["id"]], code=2))
+        self.assertTrue(self.same()[0])
+        self.override(got["id"], caller=PANE)
+        self.verb(["forget", aid(1), "--check", got["id"]])
+        self.gone()
+
+    def test_off_it_runs_as_built_and_ignores_a_check(self):
+        self.ok("setting", "set", "project_agents", "off")
+        self.verb(["forget", aid(1), "--check", "ck-000000000000"])
+        self.gone()
+
+    def test_no_terminal_it_runs_as_built(self):
+        self.verb(["forget", aid(1)], code=2)
+        self.verb(["forget", aid(1)], env={"LUNETERM_INSTANCE": "bad"})
+        self.gone()
+
+    # A clear check lifts no other refusal: each case asks while forget would go, then the world changes.
+
+    def clear_check(self):
+        got = self.ask_for("forget", "--agent", aid(1))
+        self.assertEqual(got["state"], "clear")
+        return ["--check", got["id"]]
+
+    def refused_with_check(self, extra, why):
+        out = self.verb(["forget", aid(1)] + extra, code=2)
+        self.assertIn(why, out)
+        self.assertTrue(self.same()[0] and self.same()[1])
+        self.assertIn("pa/x", self.git(self.repo, "branch", "--list", "pa/x"))
+
+    def test_f16_a_detached_commit_on_no_ref_is_refused(self):
+        self.git(self.made["path"], "checkout", "-q", "--detach")
+        with open(os.path.join(self.made["path"], "d.txt"), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("d\n")
+        self.git(self.made["path"], "add", "d.txt")
+        self.git(self.made["path"], "commit", "-q", "-m", "detached")
+        check = self.clear_check()
+        self.refused_with_check(check, "no branch, tag or other ref holds that commit")
+
+    def test_f16_merged_only_into_a_detached_main_head_is_refused(self):
+        with open(os.path.join(self.made["path"], "b.txt"), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("b\n")
+        self.git(self.made["path"], "add", "b.txt")
+        self.git(self.made["path"], "commit", "-q", "-m", "on pa/x")
+        self.git(self.repo, "checkout", "-q", "--detach")
+        self.git(self.repo, "merge", "-q", "--no-ff", "--no-edit", "pa/x")
+        check = self.clear_check()
+        self.refused_with_check(check, "merged only into the main checkout's detached HEAD")
+
+    def test_an_unmerged_branch_is_refused(self):
+        with open(os.path.join(self.made["path"], "u.txt"), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("u\n")
+        self.git(self.made["path"], "add", "u.txt")
+        self.git(self.made["path"], "commit", "-q", "-m", "unmerged")
+        check = self.clear_check()
+        self.refused_with_check(check, "not fully merged")
+
+    def test_a_dirty_worktree_is_refused(self):
+        check = self.clear_check()
+        with open(os.path.join(self.made["path"], "new.txt"), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("x")
+        self.refused_with_check(check, "not forgotten")
+
+    def test_s1_a_link_on_the_way_is_refused(self):
+        check = self.clear_check()
+        claude = os.path.join(self.repo, ".claude")
+        moved = os.path.join(self.tmp, "claude-moved")
+        os.rename(claude, moved)
+        paths.link_dir(moved, claude)
+        out = self.verb(["forget", aid(1)] + check, code=2)
+        self.assertIn("is a link or junction", out)
+        self.assertTrue(os.path.isdir(os.path.join(moved, "worktrees", "pa-x")))
+        self.assertTrue(os.path.lexists(store.record_path(aid(1))))
+
+    def test_a_record_that_is_not_closed_is_refused_with_a_clear_check(self):
+        self.put_record(dict(self.rec, state="idle"))
+        check = self.clear_check()
+        self.assertIn("is not closed", self.verb(["forget", aid(1)] + check, code=2))
+        self.assertTrue(all(self.same()[:2]))
+
+
+class CloseChecks(VerbBase):
+    def setUp(self):
+        super().setUp()
+        self.put_record(record(1, repo_root=self.repo, state="starting", state_at=stamp(T0)))    # pending: closes
+        self.put_record(record(2, repo_root=self.repo, state="starting", state_at=stamp(T0)))    # with no tab
+
+    def same(self):
+        rec = store.load_record(aid(1))
+        return (rec["state"], rec["closed_reason"])
+
+    def test_refused_without_a_usable_check_and_nothing_changes(self):
+        self.refusals(["close", aid(1), "--force"], "stop", "--agent", aid(1), ("stop", "--agent", aid(2)), self.same)
+        self.assertEqual(self.same(), ("starting", None))
+
+    def test_a_check_for_another_action_is_refused(self):
+        got = self.ask_for("forget", "--agent", aid(1))
+        self.assertIn("is for forget, not stop", self.verb(["close", aid(1), "--force", "--check", got["id"]], code=2))
+        self.assertEqual(self.same(), ("starting", None))
+
+    def test_an_open_check_is_refused(self):
+        self.session(uid(1001), self.repo, "agent 1")
+        self.mode(uid(1001))
+        got = self.ask_for("stop", "--agent", aid(1))
+        self.assertEqual(got["state"], "open")
+        self.assertIn("is open, not clear", self.verb(["close", aid(1), "--force", "--check", got["id"]], code=2))
+        self.assertEqual(self.same(), ("starting", None))
+
+    def test_a_clear_and_an_overridden_check_let_it_go(self):
+        got = self.ask_for("stop", "--agent", aid(1))
+        self.assertEqual(got["state"], "clear")
+        self.verb(["close", aid(1), "--force", "--check", got["id"]])
+        self.assertEqual(self.same(), ("closed", "force"))
+        self.session(uid(1002), self.repo, "agent 2")    # a session of agent 2 is live and would be stopped
+        self.put_record(record(2, repo_root=self.repo, state="starting", state_at=stamp(T0), session_id=uid(1002)))
+        self.mode(uid(1002))
+        two = self.ask_for("stop", "--agent", aid(2))
+        self.assertEqual(two["state"], "open")
+        self.override(two["id"], caller=PANE)
+        self.verb(["close", aid(2), "--force", "--check", two["id"]])
+        self.assertEqual(store.load_record(aid(2))["closed_reason"], "force")
+
+    def test_off_it_runs_as_built_and_ignores_a_check(self):
+        self.ok("setting", "set", "project_agents", "off")
+        self.verb(["close", aid(1), "--force", "--check", "ck-000000000000"])
+        self.assertEqual(self.same(), ("closed", "force"))
+
+    def test_no_terminal_it_runs_as_built(self):
+        self.verb(["close", aid(1), "--force"], env={"LUNETERM_INSTANCE": "bad"})
+        self.assertEqual(self.same(), ("closed", "force"))
+
+    def test_plain_close_and_self_close_need_no_check(self):
+        self.verb(["close", aid(1)])
+        self.assertEqual(self.same(), ("closed", "user"))
+
+    def test_a_clear_check_lifts_neither_the_tab_missing_nor_the_last_tab_refusal(self):
+        # tab-missing: the session may be live, its tab is not in the terminal
         self.put_record(record(1, repo_root=self.repo, state="working"))
         self.session(uid(1001), self.repo, "agent 1")
         self.mode(uid(1001))
-        self.mode(PANE)
+        got = self.ask_for("stop", "--agent", aid(1))
+        self.reply(got["id"], "ok", uid(1001))
+        self.assertEqual(self.stored(got["id"])["state"], "clear")
+        self.assertIn("its tab is not in this terminal", self.verb(["close", aid(1), "--force", "--check", got["id"]],
+                                                                    code=2))
+        self.assertEqual(self.same()[0], "working")
+        # last-tab: its tab is the terminal's only one
+        rec = record(1, repo_root=self.repo, state="working")
+        rec["terminal"]["tab_id"] = 1
+        rec["session_id"] = uid(1009)    # no live session: nobody to ask
+        self.put_record(rec)
+        got = self.ask_for("stop", "--agent", aid(1))
+        self.assertEqual(got["state"], "clear")
+        self.assertIn("last one", self.verb(["close", aid(1), "--force", "--check", got["id"]], code=2))
+        self.assertNotEqual(self.same()[0], "closed")
+
+
+class AdoptChecks(VerbBase):
+    def setUp(self):
+        super().setUp()
+        self.session(S1, self.repo, "theirs")
+        self.session(S2, self.repo, "theirs 2")
+        self.mode(S1)
+        self.mode(S2)
+
+    def adopt(self, check_id=None, session=S1, code=0, caller=PANE, task="general"):
+        extra = [] if check_id is None else ["--check", check_id]
+        return self.verb(["adopt", session, "--caller", caller, "--task", task] + extra, code=code)
+
+    def records(self):
+        return sorted(store.load_records()[0])
+
+    def asked_ok(self, session=S1):
+        got = self.ask_for("adopt", "--session", session)
+        self.assertEqual(got["state"], "open")
+        self.reply(got["id"], "ok", session)
+        self.assertEqual(self.stored(got["id"])["state"], "clear")
+        return got["id"]
+
+    def test_refused_without_a_usable_check_and_nothing_is_written(self):
+        keep = self.asked_ok()
+        other = self.asked_ok(S2)
+        for check_id, why in ((None, "needs a clear clash check"), ("ck-000000000000", "not a readable check"),
+                              (other, "is for")):
+            with self.subTest(check=check_id):
+                self.assertIn(why, self.adopt(check_id, code=2))
+                self.assertEqual(self.records(), [])
+        self.assertEqual(store.pending_messages(S1), [m for m in store.pending_messages(S1) if m["kind"] == "check"])
+        self.t = T0 + 601
+        self.assertIn("older than 10 minutes", self.adopt(keep, code=2))
+        self.assertEqual(self.records(), [])
+
+    def test_an_open_check_is_refused(self):
+        got = self.ask_for("adopt", "--session", S1)
+        self.assertEqual(got["state"], "open")
+        self.assertIn("is open, not clear", self.adopt(got["id"], code=2))
+        self.assertEqual(self.records(), [])
+
+    def test_a_clear_check_lets_it_go_and_an_overridden_one_too(self):
+        self.adopt(self.asked_ok())
+        (rec,) = store.load_records()[0].values()
+        self.assertEqual((rec["session_id"], rec["state"]), (S1, "adopting"))
+        got = self.ask_for("adopt", "--session", S2)
+        self.reply(got["id"], "stop", S2)
+        self.assertIn("is clash, not clear", self.adopt(got["id"], session=S2, code=2, task="two"))
+        self.override(got["id"], caller=PANE)
+        self.adopt(got["id"], session=S2, task="two")
+        self.assertEqual(len(self.records()), 2)
+
+    def test_off_it_runs_as_built_and_ignores_a_check(self):
+        self.ok("setting", "set", "project_agents", "off")
+        self.adopt("ck-000000000000", code=2)    # off: refused by the gate itself, as before
+        self.assertEqual(self.records(), [])
+
+    def test_a_clear_check_lifts_no_other_refusal(self):
+        check = self.asked_ok()
+        self.put_record(record(1, repo_root=self.repo, session_id=S1))    # the session is already named
+        self.assertIn("already named", self.adopt(check, code=2))
+        self.assertEqual(self.records(), [aid(1)])
+        self.assertIn("caller's own session", self.adopt(check, caller=S1, code=2))
+        self.assertEqual(self.records(), [aid(1)])
+
+
+class PaneRoute(VerbBase):
+    def test_close_force_route_ask_wait_override(self):
+        """The pane's route (P2) for `close --force` (`stop --agent X`): ask -> clash on a `wait` -> the verb refuses
+        the clash -> the user's press runs override -> the verb takes it."""
+        self.put_record(record(1, repo_root=self.repo, state="starting", state_at=stamp(T0)))
+        self.session(uid(1001), self.repo, "agent 1")
+        self.mode(uid(1001))
         got = self.ask("stop", "--agent", aid(1), caller=PANE)
         self.assertEqual([a["session_id"] for a in got["asked"]], [uid(1001)])
         self.assertEqual(self.reply(got["id"], "wait", uid(1001))["state"], "clash")
-        target = {"agent": aid(1)}
-        with self.assertRaises(OrchError):
-            self.consume(got["id"], "stop", target)    # a reply is no consent; the clash refuses
+        out = self.verb(["close", aid(1), "--force", "--check", got["id"]], code=2)    # no consent
+        self.assertIn("is clash, not clear", out)
+        self.assertEqual(store.load_record(aid(1))["state"], "starting")
         self.override(got["id"], caller=PANE)
-        self.assertEqual(self.consume(got["id"], "stop", target)["state"], "clash")
+        self.verb(["close", aid(1), "--force", "--check", got["id"]])
+        rec = store.load_record(aid(1))
+        self.assertEqual((rec["state"], rec["closed_reason"]), ("closed", "force"))
 
 
 class Reader(CheckBase):

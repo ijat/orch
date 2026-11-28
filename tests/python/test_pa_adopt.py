@@ -43,10 +43,15 @@ class AdoptEnv(Env):
     def group_of(self, tab_id):
         return [t["group"] for t in self.tabs() if t["id"] == tab_id][0]
 
-    def adopt(self, session_id=THEIRS, *args, caller=MAIN):
+    def adopt(self, session_id=THEIRS, *args, caller=MAIN, repo=None):
         self.known(caller)
-        out, _ = self.ok("project-agents", "adopt", session_id, "--caller", caller, *args)
+        out, _ = self.ok("project-agents", "adopt", session_id, "--caller", caller, *self.adopt_check(session_id, repo), *args)
         return json.loads(out)["id"]
+
+    def adopt_check(self, session_id=THEIRS, repo=None):
+        """The --check arguments of a plain adopt (D10). The adopted session is itself asked, and no mode is known for
+        the asker here, so the check is a clash that the user's override takes past."""
+        return self.check_args("adopt", "--session", session_id, repo or self.proj, override=True)
 
     def confirm(self, session_id=THEIRS, tab_id=THEIR_TAB, code=0):
         return self.pa_code(code, "adopt", "--confirm", "--session", session_id,
@@ -74,7 +79,7 @@ class AdoptEnv(Env):
 class TestAdopt(AdoptEnv):
     def test_plain_adopt_by_an_unknown_caller_makes_no_record_and_no_message(self):
         """D24: the `adopted` message would never be handed out, so nothing is written."""
-        rc, out, err = self.pa("adopt", THEIRS, "--caller", MAIN)
+        rc, out, err = self.pa("adopt", THEIRS, "--caller", MAIN, *self.adopt_check())
         self.assertEqual(rc, 2, err)
         self.assertIn("permission mode is not known to orch yet", err)
         self.assertEqual(self.records(), {})
@@ -193,7 +198,7 @@ class TestAdopt(AdoptEnv):
         self.assertIn("own repo", self.refuse(2, "project-agents", "adopt", uid(64), "--caller", sb, "--task", "x"))
         err = self.refuse(2, "project-agents", "adopt", THEIRS, "--caller", OTHER_MAIN)    # (proj, general) is A's
         self.assertIn(a, err)
-        got = self.adopt(uid(63), caller=sb)    # an agent adopts: its chain's root and group
+        got = self.adopt(uid(63), caller=sb, repo=third)    # an agent adopts: its chain's root and group
         rec = self.rec(got)
         self.assertEqual((rec["root"]["session_id"], rec["terminal"]["group"], rec["owners"][0]["agent_id"]),
                          (MAIN, "orch: main", b))

@@ -79,6 +79,13 @@ class Env(PABase):
     def rec(self, agent_id):
         return store.load_record(agent_id)
 
+    def stop_check(self, agent_id):
+        """The --check arguments of `close --force` (D10): a clear check, nobody being affected in these scenes."""
+        return self.check_args("stop", "--agent", agent_id, self.rec(agent_id)["repo_root"])
+
+    def forget_check(self, agent_id):
+        return self.check_args("forget", "--agent", agent_id, self.rec(agent_id)["repo_root"])
+
     def branches(self, repo):
         return self.git(repo, "branch", "--list", "pa/*", "--format=%(refname:short)").split()
 
@@ -160,7 +167,7 @@ class TestOpen(Env):
     def test_force_closes_over_busy_descendant(self):
         a, b = self.chain()
         self.report(b, "--state", "working")
-        self.ok("project-agents", "close", a, "--force")
+        self.ok("project-agents", "close", a, "--force", *self.stop_check(a))
         self.assertEqual(self.rec(a)["closed_reason"], "force")
         self.assertEqual(self.rec(b)["state"], "working")
 
@@ -363,8 +370,8 @@ class TestOpen(Env):
                 self.assertEqual(rec["state"], state)
                 self.assertEqual(rec["terminal"]["tab_id"], max(t["id"] for t in self.tabs()))
                 self.assertEqual(len(self.calls("ctl", "tab", "close")), closes)    # its tab was not closed
-                self.ok("project-agents", "close", rec["id"], "--force")
-                self.ok("project-agents", "forget", rec["id"])
+                self.ok("project-agents", "close", rec["id"], "--force", *self.stop_check(rec["id"]))
+                self.ok("project-agents", "forget", rec["id"], *self.forget_check(rec["id"]))
 
     def close_by_hand(self, agent_id):
         with store.lock():
@@ -641,7 +648,7 @@ class TestUnknownClassAndClosedReport(Env):
                 if how == "--self":
                     self.report(a, "--state", "idle")
                     self.env["LUNETERM_TAB_ID"] = str(self.rec(a)["terminal"]["tab_id"])
-                self.ok("project-agents", "close", a, how)
+                self.ok("project-agents", "close", a, how, *(self.stop_check(a) if how == "--force" else []))
                 self.assertEqual(self.rec(a)["closed_reason"], reason)
                 at = self.rec(a)["state_at"]
                 self.report(a, "--state", "closed", "--reason", "user")
@@ -681,7 +688,7 @@ class TestForgetReportTask(Env):
         with store.lock():
             store.queue_message(ra["session_id"], {"session_id": MAIN, "agent_id": None, "name": "m"}, "message", "hi")
         self.ok("project-agents", "close", a)
-        self.ok("project-agents", "forget", a)
+        self.ok("project-agents", "forget", a, *self.forget_check(a))
         self.assertIsNone(self.rec(a))
         self.assertFalse(os.path.lexists(store.record_path(a)))
         self.assertFalse(os.path.lexists(store.inbox_dir(ra["session_id"])))
@@ -691,17 +698,18 @@ class TestForgetReportTask(Env):
     def test_forget_refuses_a_dirty_worktree_and_keeps_everything(self):
         a = self.open(self.proj)["id"]
         self.ok("project-agents", "close", a)
+        check = self.forget_check(a)    # asked while the worktree is clean; a dirty one makes the check a clash
         with open(os.path.join(self.rec(a)["cwd"], "new.txt"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("x")
-        err = self.refuse(2, "project-agents", "forget", a)
+        err = self.refuse(2, "project-agents", "forget", a, *check)
         self.assertIn("not forgotten", err)
         self.assertIsNotNone(self.rec(a))
         self.assertEqual(self.branches(self.proj), ["pa/general"])
 
     def test_forget_of_an_adopted_record_loses_only_files(self):
         with store.lock():
-            store.write_record(record(1, origin="adopted", state="closed"))
-        self.ok("project-agents", "forget", aid(1))
+            store.write_record(record(1, origin="adopted", state="closed", repo_root=self.proj))
+        self.ok("project-agents", "forget", aid(1), *self.forget_check(aid(1)))
         self.assertIsNone(self.rec(aid(1)))
 
     def test_report_rules(self):
