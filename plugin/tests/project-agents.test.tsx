@@ -4,10 +4,10 @@ import type { Engine, MockClock } from 'claude-code/testing'
 import { test } from './fixtures/budget'
 
 import {
-  PRIMER, OPEN_DESCRIPTION, OPEN_SCHEMA, OPEN_TOOL_FULL, REFUSE_AGENT, REFUSE_NO_TERMINAL, REFUSE_OFF, SEND_DESCRIPTION, SEND_SCHEMA, SEND_TOOL_FULL,
+  PRIMER, closeBlocker, OPEN_DESCRIPTION, OPEN_SCHEMA, OPEN_TOOL_FULL, REFUSE_AGENT, REFUSE_NO_TERMINAL, REFUSE_OFF, SEND_DESCRIPTION, SEND_SCHEMA, SEND_TOOL_FULL,
   header, parseGate, parsePoll, sanitize, taskPrompt, toolResult,
 } from '../hooks/pa/lib'
-import type { PollMessage } from '../hooks/pa/lib'
+import type { CloseFacts, PollMessage } from '../hooks/pa/lib'
 
 // The project-agents mod's every-session half: the 8 s tick behind the gate verb, the poll, notices, held, the inbox
 // submit with its header and ack, and the two tools. `orch` is a stub: every `project-agents` argv it is run with is
@@ -979,6 +979,38 @@ for (const [name, me, setup] of CLOSE_CASES) {
     expect(closes(w)).toEqual([])
   })
 }
+
+test('no self-close with an AskUserQuestion open (its own flag, apart from the permission dialog)', async ($, on) => {
+  let release: (r: unknown) => void = () => {}
+  const w = await closeCase($, on, {}, x => { x.answer = () => new Promise(resolve => { release = resolve }) })
+  await idleFor(w, 4 * 60_000 + 40_000) // almost idle long enough; the kit drops a hook held for over 10 s of real time,
+  const asking = $.tool.call(ask('Which branch?')) // so the question opens only now: unanswered, the user is still on it
+  await w.clock.settle()
+  await idleFor(w, 80_000)
+  expect(closes(w)).toEqual([])
+  expect(idleReads(w)).toBe(0) // it stopped before the setting read: a question is open
+  release({ result: 'main' })
+  await asking
+  await w.clock.settle()
+  await idleFor(w, 60_000)
+  expect(closes(w)).toHaveLength(1) // answered: the close goes through
+})
+
+// A submit pending cannot be shown through a tick (a tick waits on its own submit, so no later tick acts meanwhile); the
+// pure check carries each condition, one test per condition false.
+test('closeBlocker: every condition false stops the close, and only then', () => {
+  const me = { id: AGENT, state: 'idle', origin: 'opened', task: false, busy: false, served: false, class: 'prompting', owners: [] } as const
+  const ok: CloseFacts = { idle: true, turnRunning: false, questionOpen: false, submitting: false, message: false, taskWaiting: false, self: { ...me } }
+  expect(closeBlocker(ok)).toBeNull()
+  const cases: [string, Partial<CloseFacts>][] = [
+    ['not idle', { idle: false }], ['a turn runs', { turnRunning: true }], ['a question open', { questionOpen: true }],
+    ['a submit pending', { submitting: true }], ['a message handed', { message: true }], ['a first task waits', { taskWaiting: true }],
+    ['the record working', { self: { ...me, state: 'working' } }], ['a busy descendant', { self: { ...me, busy: true } }],
+    ['adopted and unserved', { self: { ...me, origin: 'adopted', served: false } }],
+  ]
+  for (const [name, change] of cases) expect([name, closeBlocker({ ...ok, ...change })]).not.toEqual([name, null])
+  expect(closeBlocker({ ...ok, self: { ...me, origin: 'adopted', served: true } })).toBeNull()
+})
 
 test('no self-close while a turn runs', async ($, on) => {
   const w = await closeCase($, on, {})
