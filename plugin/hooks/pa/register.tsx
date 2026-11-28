@@ -7,6 +7,10 @@
 // A fresh agent with a first task is handed it after a start-up check that makes its permission mode known: the mod's
 // own listener of the engine's UserPromptSubmit event passes that mode to `orch hook mode`, then `take-task` runs (step 5).
 //
+// Another session's text (an inbox message, a first task) reaches the model only after the engine's own UserPromptSubmit event
+// for that very prompt has been checked against orch's class rule on the mode it reports (S1); the start-up check and the role
+// text carry no other session's text and are not checked.
+//
 // The module never runs `ctl`, never passes text to `claude`, writes no orch file of its own and, while the gate reads
 // `off`, runs nothing but that one `gate` call per tick. plugin/hooks/register.tsx starts it from the plugin's one
 // session.start hook.
@@ -15,7 +19,7 @@ import type { EngineInterface, Register } from 'claude-code'
 import {
   COMPACT_AFTER_MS, COMPACT_MIN_TOKENS, IDLE_MIN_FLOOR, PRIMER, ROLE_PATH, askText, taskPrompt, closeBlocker, parseIdleMin, permissionText, roleKey, rolePrompt,
   OPEN_DESCRIPTION, OPEN_SCHEMA, OPEN_TOOL, OPEN_TOOL_FULL, REFUSE_AGENT, REFUSE_LONG_ARGV, SEND_DESCRIPTION, SEND_SCHEMA, SEND_TOOL,
-  SEND_TOOL_FULL, argvTooLongOnWindows, earlierNoticesLine, heldLine, noticeLine, openArgv, parseGate, parsePoll, promptText, refusalFor, sendArgv,
+  SEND_TOOL_FULL, argvTooLongOnWindows, earlierNoticesLine, heldLine, noticeLine, openArgv, parseGate, parsePoll, parseTask, promptText, refusalFor, sendArgv,
   toolResult,
 } from './lib'
 import type { Gate, Owner, Poll, Self } from './lib'
@@ -55,7 +59,7 @@ let confirmTries = 0
 let role: 'todo' | 'done' | 'skip' = 'todo' // the role text of an adopted agent, in this mod's life
 
 // The first-task handshake (step 5).
-type ModeRun = { sid: string; mode: string }
+type ModeRun = { sid: string; mode: string; done?: (written: boolean) => void } // `done`: a delivery check waits on its own run
 const modeQueue: ModeRun[] = [] // `orch hook mode` runs, one at a time, in event order
 let modeRunning: ModeRun | null = null
 let modeDraining = false
@@ -65,7 +69,10 @@ let primerWait = false // the primer's turn has not ended
 let primerTurnSeen = false
 let primerTicks = 0 // ticks spent waiting for a primer whose turn never started
 let nullTaken = false // take-task ran once with the class still unknown (so the roots get the held notice)
-let pendingTask: { text: string; owner: Owner | null } | null = null // a printed task whose submit has not resolved
+let pendingTask: { text: string; owner: Owner | null; cls: 'prompting' | 'bypassing' } | null = null // a printed task whose submit has not resolved
+// The prompt of another session's text that the mod is submitting now (S1): the engine's own UserPromptSubmit event for exactly
+// this text is the check, made on the mode the engine reports for it. `seq` for an inbox message, `cls` for a first task.
+let delivering: { text: string; seq: number | null; cls: 'prompting' | 'bypassing' | null } | null = null
 
 function debug($: EngineInterface, text: string) {
   $.ui.log(`orch-project-agents: ${text}`, { to: 'debug' })
@@ -83,6 +90,7 @@ function resetSession(id: string) {
   role = 'todo'
   nullTaken = false
   pendingTask = null
+  delivering = null
   primerWait = false
 }
 
@@ -199,10 +207,13 @@ async function deliver($: EngineInterface, id: string, poll: Poll) {
   }
   if (turnRunning || submitting) return // it comes again on a later tick
   submitting = true
+  const text = promptText(m)
+  delivering = { text, seq: m.seq, cls: null }
   try {
-    if (!(await submit($, promptText(m)))) return
+    if (!(await submit($, text))) return
     submitted.add(m.seq)
   } finally {
+    delivering = null
     submitting = false
   }
   await ack($, id, m.seq)
@@ -320,17 +331,24 @@ async function drainModes($: EngineInterface) {
   try {
     while (modeQueue.length) {
       const m = modeQueue.shift()!
-      if (!gateOn()) continue
+      if (!gateOn()) {
+        m.done?.(false)
+        continue
+      }
       modeRunning = m
+      let written = false
       try {
         const { argv } = await orchArgv($, ['hook', 'mode'])
         const ran = await $.process.run(argv, { stdin: JSON.stringify({ session_id: m.sid, permission_mode: m.mode }), timeoutMs: RUN_TIMEOUT_MS })
-        if (ran.exitCode === 0) modeWritten = m
-        else debug($, `hook mode exit ${ran.exitCode}`)
+        if (ran.exitCode === 0) {
+          modeWritten = { sid: m.sid, mode: m.mode }
+          written = true
+        } else debug($, `hook mode exit ${ran.exitCode}`)
       } catch (err) {
         debug($, `hook mode failed: ${String(err)}`)
       } finally {
         modeRunning = null
+        m.done?.(written)
       }
     }
   } finally {
@@ -352,25 +370,60 @@ async function noteMode($: EngineInterface, e: Record<string, unknown>) {
   void drainModes($)
 }
 
-// Hand a printed task to the model, with its header. A rejected submit keeps it in memory for the next idle tick.
-async function submitTask($: EngineInterface): Promise<boolean> {
+// The mode this prompt's own UserPromptSubmit event reports is what counts (S1): a Shift-Tab fires no event, so the class
+// orch has on file can be stale. For a prompt the mod submits with another session's text, the listener below writes that mode
+// through `orch hook mode` (waiting for it), asks `poll` again and lets the prompt in only if orch still hands out this message
+// (or, for a first task, the session's class now equals the opener's stamp). Anything else, and any doubt, blocks the prompt:
+// the engine then answers the submit with a drop, the message stays queued and a task stays in memory.
+const NOT_DELIVERED = "orch: a message from another session was not delivered: orch could not show that it fits this session's permission mode now; it stays queued"
+
+async function deliveryVerdict($: EngineInterface, e: Record<string, unknown>, d: NonNullable<typeof delivering>): Promise<string | null> {
+  if (e.agent_id !== undefined || typeof e.session_id !== 'string' || typeof e.permission_mode !== 'string' || !gateOn()) return NOT_DELIVERED
+  const id = await $.session.id()
+  if (id !== e.session_id) return NOT_DELIVERED
+  const written = await new Promise<boolean>(resolve => {
+    modeQueue.push({ sid: id, mode: e.permission_mode as string, done: resolve })
+    void drainModes($)
+  })
+  if (!written) return NOT_DELIVERED
+  const poll = await readPoll($, id)
+  if (poll === null) return NOT_DELIVERED
+  if (d.seq !== null) return poll.message !== null && poll.message.seq === d.seq ? null : NOT_DELIVERED
+  return poll.self !== null && poll.self.class !== null && poll.self.class === d.cls ? null : NOT_DELIVERED
+}
+
+// Hand a printed task to the model, with its header. A rejected submit keeps it in memory for the next idle tick. A tick
+// whose poll shows a class other than the opener's stamp leaves it there without a submit (the event check is the guard).
+async function submitTask($: EngineInterface, self: Self): Promise<boolean> {
   const t = pendingTask
   if (t === null || turnRunning || submitting) return false
+  if (self.class !== t.cls) {
+    debug($, 'a first task waits: this session is not of its opener\'s permission class now')
+    return false
+  }
   submitting = true
+  const text = taskPrompt(t.owner, t.text)
+  delivering = { text, seq: null, cls: t.cls }
   try {
-    if (!(await submit($, taskPrompt(t.owner, t.text)))) return false
+    if (!(await submit($, text))) return false
     pendingTask = null
     return true
   } finally {
+    delivering = null
     submitting = false
   }
 }
 
 async function takeTask($: EngineInterface, id: string, self: Self): Promise<boolean> {
-  const ran = await runOrch($, ['project-agents', 'take-task', `--session=${id}`], 'take-task')
+  const ran = await runOrch($, ['project-agents', 'take-task', `--session=${id}`, '--json'], 'take-task')
   if (ran === null || ran.exitCode !== 0 || !ran.stdout.trim()) return false // nothing printed: held, or none
-  pendingTask = { text: ran.stdout, owner: self.owners[0] ?? null }
-  await submitTask($)
+  const task = parseTask(ran.stdout)
+  if (task === null) {
+    debug($, 'take-task printed something that is not a task')
+    return false
+  }
+  pendingTask = { text: task.text, owner: self.owners[0] ?? null, cls: task.cls }
+  await submitTask($, self)
   return true
 }
 
@@ -393,7 +446,7 @@ async function sendPrimer($: EngineInterface) {
 // known), then `take-task` on each tick while the class is known; nothing from the inbox before the task.
 async function handshake($: EngineInterface, id: string, self: Self): Promise<boolean> {
   if (pendingTask !== null) {
-    await submitTask($)
+    await submitTask($, self)
     return false
   }
   if (primerWait) {
@@ -561,6 +614,7 @@ export async function startProjectAgents($: EngineInterface): Promise<void> {
   primerTicks = 0
   nullTaken = false
   pendingTask = null
+  delivering = null
   $.clock.every(TICK_MS, () => void tick($))
 }
 
@@ -645,9 +699,22 @@ export const registerProjectAgents: Register = on => {
 
   // The mode the engine reports for this session's own main thread, the handshake's one source (step 5). It queues the run
   // and lets the prompt through at once; nothing of the prompt is read.
+  // For a prompt carrying another session's text that the mod itself is submitting, this is also the class check (S1).
   on('classic.UserPromptSubmit', async ($, e, next) => {
+    const event = e as unknown as Record<string, unknown>
+    const d = delivering
+    if (d !== null && event.prompt === d.text) {
+      let reason: string | null
+      try {
+        reason = await deliveryVerdict($, event, d)
+      } catch (err) {
+        debug($, `delivery check failed: ${String(err)}`)
+        reason = NOT_DELIVERED // a hook that fails is skipped by the engine: this one answers for itself
+      }
+      return reason === null ? next(e) : { block: reason }
+    }
     try {
-      await noteMode($, e as unknown as Record<string, unknown>)
+      await noteMode($, event)
     } catch (err) {
       debug($, `mode note failed: ${String(err)}`)
     }

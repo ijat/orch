@@ -12,7 +12,7 @@
     orch project-agents forget ID
     orch project-agents report --session SID [--state S] [--question ask|permission --text T] [--reason R]
                                [--user-input] [--compacted]
-    orch project-agents take-task --session SID
+    orch project-agents take-task --session SID [--json]
     orch project-agents send TO (--text TEXT | --file PATH) [--caller SID]
     orch project-agents poll --session SID [--ack SEQ] --json
     orch project-agents gate --json
@@ -953,7 +953,10 @@ def cmd_take_task(ns):
         sys.stderr.write("orch: %s's first task is held (%s); it stays for a later take-task\n"
                          % (rec["id"], TASK_HELD[reason]))
         return 0
-    sys.stdout.write(task["text"])
+    if ns.json:    # the mod re-checks the stamped class against the session's mode when the prompt is submitted (S1)
+        print(json.dumps({"text": task["text"], "class": task["class"]}, separators=(",", ":")))
+    else:
+        sys.stdout.write(task["text"])
     return 0
 
 
@@ -1188,6 +1191,7 @@ def register(add):
 
     p = verb("take-task", cmd_take_task, "print an agent's first task once, to a session of its opener's class")
     p.add_argument("--session", required=True, metavar="SESSION_ID")
+    p.add_argument("--json", action="store_true", help='print {"text", "class"}: the opener\'s class stamp with the text')
 
     p = verb("send", cmd_send, "queue a message for an agent or its main session")
     p.add_argument("to", metavar="TO")

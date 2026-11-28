@@ -345,3 +345,10 @@ export function taskPrompt(owner: Owner | null, text: string): string {
     text,
   ].join('\n')
 }
+
+// `take-task --json`'s answer: the task's text and the opener's class stamp, or null.
+export function parseTask(stdout: string): { text: string; cls: 'prompting' | 'bypassing' } | null {
+  const data = parseObject(stdout)
+  if (!data || typeof data.text !== 'string' || !data.text.trim() || (data.class !== 'prompting' && data.class !== 'bypassing')) return null
+  return { text: data.text, cls: data.class }
+}

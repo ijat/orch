@@ -774,6 +774,20 @@ class TestFirstTask(Env):
         self.assertFalse(os.path.lexists(store.task_path(a)))
         self.assertEqual(self.take(sid), ("", ""))
 
+    def test_json_prints_the_text_with_the_openers_class_stamp(self):
+        self.mode(MAIN, "bypassPermissions")
+        a = self.open(self.proj, "--for", "do it\nthen --this")["id"]
+        sid = self.rec(a)["session_id"]
+        self.mode(sid, "auto")    # prompting: the stamp is bypassing, so it is held, with --json as without
+        rc, out, err = self.pa("take-task", "--session", sid, "--json")
+        self.assertEqual((rc, out), (0, ""))
+        self.assertIn("is held", err)
+        self.mode(sid, "bypassPermissions")
+        rc, out, err = self.pa("take-task", "--session", sid, "--json")
+        self.assertEqual((rc, json.loads(out), err), (0, {"text": "do it\nthen --this", "class": "bypassing"}, ""))
+        self.assertFalse(os.path.lexists(store.task_path(a)))    # taken as ever
+        self.assertEqual(self.pa("take-task", "--session", sid, "--json")[:2], (0, ""))
+
     def test_an_opener_whose_class_is_unknown_makes_nothing(self):
         """D24: `open --for` by a caller with no mode file exits 2 before anything is written or run."""
         self.open(self.proj, "--for", "t", code=2, known=False)    # MAIN has run no hooked tool: no mode file

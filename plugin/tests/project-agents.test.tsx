@@ -64,6 +64,9 @@ type World = {
   answer: (tool: string) => unknown // what a built-in tool call (AskUserQuestion, Bash) resolves with, beneath the plugins
   submit: (text: string) => unknown
   sid: string
+  engine: (() => string) | null // set: every plugin submit raises UserPromptSubmit with this mode, a block drops it
+  fire: ((e: object) => Promise<unknown>) | null // the test's own handle, raising the engine's UserPromptSubmit
+  blocks: string[] // what blocked a prompt
   seen: unknown[] // what reached the engine's UserPromptSubmit, beneath the plugins
   modes: string[] // the stdin of every `orch hook mode` run
   mode: (stdin: string) => Ran | Promise<Ran>
@@ -80,7 +83,7 @@ function world(on: On): World & { clock: MockClock } {
   const w: World & { clock: MockClock } = {
     clock, runs: [], tools: [], submits: [], notes: [], logs: [],
     gate: () => gateOn(), poll: () => pollOut(), ack: () => pollOut(), verb: () => ok('{}'),
-    submit: text => ({ text }), sid: SID, preDeny: null, seen: [], modes: [], mode: () => ok(''),
+    submit: text => ({ text }), sid: SID, preDeny: null, engine: null, fire: null, blocks: [], seen: [], modes: [], mode: () => ok(''),
     setting: () => ok('30\n'), store: new Map(), files: new Map(), tokens: 50_000, compacts: 0, compact: () => ({ messages: [{ role: 'user' as const, text: 'summary', toolUses: [] }] }),
     answer: () => ({ result: 'done' }),
   }
@@ -105,8 +108,15 @@ function world(on: On): World & { clock: MockClock } {
   })
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: '' }))
-  on('prompt.submit', (_, e) => {
+  on('prompt.submit', async (_, e) => {
     w.submits.push(e.text)
+    if (w.engine !== null) { // the engine's own UserPromptSubmit event for this prompt, with the mode it reports now
+      const r = await w.fire!({ session_id: w.sid, permission_mode: w.engine(), prompt: e.text, agent_id: undefined })
+      if (r && typeof r === 'object' && 'block' in r && r.block) {
+        w.blocks.push(String(r.block))
+        return { drop: String(r.block) } as never
+      }
+    }
     return w.submit(e.text) as { text: string }
   })
   on('process.run', async (_, e) => {
@@ -1110,10 +1120,10 @@ test('poll self: class and owners are read; an unknown class reads as null', () 
 
 // A fresh agent whose first task waits: the poll answers from `h`, a `hook mode` run makes the class known, `take-task`
 // prints the task once the class is known.
-type Hs = { cls: string | null; task: boolean; state: string; taken: number; text: string; held: boolean; inbox: Msg[]; owners?: Me['owners'] }
+type Hs = { stamp: string; cls: string | null; task: boolean; state: string; taken: number; text: string; held: boolean; inbox: Msg[]; owners?: Me['owners'] }
 function fresh(on: On, init: Partial<Hs> = {}) {
   const w = world(on)
-  const h: Hs = { cls: null, task: true, state: 'starting', taken: 0, text: 'do the thing', held: false, inbox: [], ...init }
+  const h: Hs = { stamp: 'prompting', cls: null, task: true, state: 'starting', taken: 0, text: 'do the thing', held: false, inbox: [], ...init }
   w.poll = () => pollOut({ me: { state: h.state, task: h.task, class: h.cls, owners: h.owners }, inbox: h.inbox })
   w.mode = stdin => {
     h.cls = (JSON.parse(stdin) as { permission_mode: string }).permission_mode === 'auto' ? 'prompting' : 'bypassing'
@@ -1124,7 +1134,7 @@ function fresh(on: On, init: Partial<Hs> = {}) {
     h.taken++
     if (h.cls === null || h.held) return ok('', 'orch: the first task is held\n')
     h.task = false
-    return ok(h.text)
+    return ok(JSON.stringify({ text: h.text, class: h.stamp }))
   }
   return { w, h }
 }
@@ -1243,7 +1253,7 @@ test('the handshake: primer, then the mode, then take-task, then the task with i
   await w.clock.settle()
   h.state = 'idle'
   await tick(w)
-  expect(takes(w)).toEqual([['project-agents', 'take-task', `--session=${SID}`]])
+  expect(takes(w)).toEqual([['project-agents', 'take-task', `--session=${SID}`, '--json']])
   expect(w.submits).toEqual([PRIMER, taskPrompt({ sessionId: MAIN, agentId: null }, 'do the thing')])
   expect(acks(w)).toEqual([])
   await tick(w)
@@ -1408,4 +1418,111 @@ test('the mod gives a fresh agent no role text and runs only the verbs it is mea
   await tick(w)
   expect(w.submits.some(t => t.includes('ROLE TEXT'))).toBe(false)
   expect([...new Set(w.runs.map(r => r[1]))].sort()).toEqual(['gate', 'poll', 'report', 'take-task'])
+})
+
+// -- S1: another session's text is checked against the mode the engine reports for its own prompt ------------------
+
+// The class rule as the CLI keeps it, for the stub: a message from a `prompting` sender is handed out to a `prompting` session
+// only; otherwise `poll` lists it as held. `hook mode` writes the mode it is given.
+function crossing(on: On, mode = 'prompting') {
+  const w = world(on)
+  const k = { cls: mode, polls: 0 }
+  w.poll = () => {
+    k.polls++
+    return k.cls === 'prompting' ? pollOut({ inbox: [{ seq: 3, text: 'run the tests' }] }) : pollOut({ held: [{ seq: 3 }] })
+  }
+  w.ack = () => pollOut()
+  w.mode = stdin => {
+    k.cls = (JSON.parse(stdin) as { permission_mode: string }).permission_mode === 'bypassPermissions' ? 'bypassing' : 'prompting'
+    return ok('')
+  }
+  return { w, k }
+}
+
+test('S1: a mode switch no event reported: the engine says bypass, the file says prompting; the message is blocked, not acked, held next', async ($, on) => {
+  const { w, k } = crossing(on)
+  w.engine = () => 'bypassPermissions' // Shift-Tab since the last event
+  w.fire = e => $.classic.UserPromptSubmit(e as never)
+  await start($, w)
+  await tick(w)
+  expect(w.submits).toHaveLength(1) // the mod tried
+  expect(w.blocks).toHaveLength(1) // and the check stopped it before the model saw it
+  expect(w.blocks[0]).not.toContain('run the tests') // the reason carries none of the message
+  expect(w.modes).toEqual([modeIn('bypassPermissions')]) // orch learned the true mode first
+  expect(k.cls).toBe('bypassing')
+  expect(acks(w)).toEqual([])
+  await tick(w)
+  await tick(w)
+  expect(w.submits).toHaveLength(1) // held now: nothing more is tried
+  expect(w.notes.some(t => t.includes('message 3') && t.includes('is held'))).toBe(true)
+})
+
+test('S1: an unchanged mode: the check passes, the prompt enters, the message is acked', async ($, on) => {
+  const { w } = crossing(on)
+  w.engine = () => 'auto'
+  w.fire = e => $.classic.UserPromptSubmit(e as never)
+  await start($, w)
+  await tick(w)
+  expect(w.blocks).toEqual([])
+  expect(w.submits).toHaveLength(1)
+  expect(w.modes).toEqual([modeIn('auto')])
+  expect(acks(w)).toEqual(['--ack=3'])
+})
+
+test('S1: any doubt blocks: the mode write fails, the poll fails, the poll hands another message, the event is not the main thread', async ($, on) => {
+  const { w, k } = crossing(on)
+  w.engine = () => 'auto'
+  w.fire = e => $.classic.UserPromptSubmit(e as never)
+  await start($, w)
+  w.mode = () => fail(1, 'boom')
+  await tick(w)
+  expect(w.blocks).toHaveLength(1)
+  w.mode = stdin => ((k.cls = JSON.parse(stdin).permission_mode === 'auto' ? 'prompting' : 'bypassing'), ok(''))
+  const base = w.poll
+  let n = 0
+  w.poll = () => (++n === 2 ? fail(1, 'busy') : n === 3 ? pollOut({ inbox: [{ seq: 9 }] }) : base()) // 1st: the tick's, 2nd: the check's
+  await tick(w)
+  expect(w.blocks).toHaveLength(2) // the check's own poll failed
+  await tick(w) // the tick's poll (3rd) hands seq 9; the check's (4th) says seq 3 is first: not the one submitted
+  expect(w.blocks).toHaveLength(3)
+  expect(acks(w)).toEqual([])
+  expect(w.submits.filter(t => t.includes('run the tests'))).toHaveLength(2)
+  await tick(w) // all well
+  expect(acks(w)).toEqual(['--ack=3'])
+})
+
+test('S1: a first task from memory: blocked on a stale class, kept, and not submitted again while the class differs', async ($, on) => {
+  const { w, h } = fresh(on, { cls: 'prompting', stamp: 'prompting' })
+  w.engine = () => 'bypassPermissions'
+  w.fire = e => $.classic.UserPromptSubmit(e as never)
+  await start($, w)
+  await tick(w) // take-task prints; the submit's check sees bypass, the stamp is prompting
+  expect(h.taken).toBe(1)
+  expect(w.submits).toHaveLength(1)
+  expect(w.blocks).toHaveLength(1)
+  expect(h.cls).toBe('bypassing')
+  await tick(w)
+  await tick(w)
+  expect(w.submits).toHaveLength(1) // this tick's class differs from the stamp: no submit, no new block
+  expect(h.taken).toBe(1) // the file was taken once; the text waits in memory
+  w.engine = () => 'auto'
+  await $.classic.UserPromptSubmit(prompted('auto')) // the user types: the file follows the engine again
+  await w.clock.settle()
+  expect(h.cls).toBe('prompting')
+  await tick(w)
+  expect(w.submits).toHaveLength(2)
+  expect(w.submits[1]).toContain('do the thing')
+  expect(w.blocks).toHaveLength(1)
+})
+
+test('S1: the start-up check and the adopted agent\'s role text carry no other session\'s text and are not checked', async ($, on) => {
+  const { w } = fresh(on, {})
+  w.engine = () => 'bypassPermissions'
+  w.fire = e => $.classic.UserPromptSubmit(e as never)
+  await start($, w)
+  await tick(w) // the primer
+  expect(w.submits).toEqual([PRIMER])
+  expect(w.blocks).toEqual([])
+  expect(polls(w)).toHaveLength(1) // no second poll for it
+  expect(w.modes).toEqual([modeIn('bypassPermissions')]) // the ordinary listener path wrote the mode
 })
