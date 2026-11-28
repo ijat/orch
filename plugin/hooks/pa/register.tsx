@@ -20,9 +20,9 @@ import {
   COMPACT_AFTER_MS, COMPACT_MIN_TOKENS, IDLE_MIN_FLOOR, PRIMER, ROLE_PATH, askText, taskPrompt, closeBlocker, parseIdleMin, permissionText, roleKey, rolePrompt,
   OPEN_DESCRIPTION, OPEN_SCHEMA, OPEN_TOOL, OPEN_TOOL_FULL, REFUSE_AGENT, REFUSE_LONG_ARGV, SEND_DESCRIPTION, SEND_SCHEMA, SEND_TOOL,
   SEND_TOOL_FULL, argvTooLongOnWindows, earlierNoticesLine, heldLine, noticeLine, openArgv, parseGate, parsePoll, parseTask, promptText, refusalFor, sendArgv,
-  toolResult,
+  toolResult, NO_TRIES, afterRefusal, refusalOf, undeliveredLine, undeliveredTaskLine,
 } from './lib'
-import type { Gate, Owner, Poll, Self } from './lib'
+import type { Gate, Owner, Poll, Self, Tries, Verdict } from './lib'
 
 const TICK_MS = 8000 // the pane's poll cadence (POLL_MS in pane/register.tsx)
 const RUN_TIMEOUT_MS = 10000
@@ -41,6 +41,7 @@ let sessionId: string | null = null
 let noticeMax: number | null = null // the highest notice seq seen; null before the first good poll
 const shownHeld = new Set<string>() // `${seq}:${reason}`
 const submitted = new Set<number>() // message seqs submitted in this mod's life
+const refused = new Map<number, Tries>() // message seqs whose submit did not enter, and what that counts toward (F5)
 
 // The managed session (step 4). `managed` is the last good poll's `self`: undefined before the first good poll of a
 // session id, null for a session that is no project agent.
@@ -69,11 +70,14 @@ let primerWait = false // the primer's turn has not ended
 let primerTurnSeen = false
 let primerTicks = 0 // ticks spent waiting for a primer whose turn never started
 let nullTaken = false // take-task ran once with the class still unknown (so the roots get the held notice)
-let pendingTask: { text: string; owner: Owner | null; cls: 'prompting' | 'bypassing' } | null = null // a printed task whose submit has not resolved
+// A printed task whose submit has not resolved; `tries`: its refused submits (F5).
+let pendingTask: { text: string; owner: Owner | null; cls: 'prompting' | 'bypassing'; tries: Tries } | null = null
 // The prompt of another session's text that the mod is submitting now (S1): while it is set, every main-thread
 // UserPromptSubmit event is that prompt's check, made on the mode the engine reports for it. `seq` for an inbox message,
-// `cls` for a first task.
-let delivering: { text: string; seq: number | null; cls: 'prompting' | 'bypassing' | null } | null = null
+// `cls` for a first task. What the checks found stays on it for the submit's caller (F5): `verdict`, the first check of an
+// event with exactly this text; `rewritten`, an event with other text was checked meanwhile.
+type Delivering = { text: string; seq: number | null; cls: 'prompting' | 'bypassing' | null; verdict?: Verdict; rewritten: boolean }
+let delivering: Delivering | null = null
 let checking = 0 // delivery checks begun and not yet settled (one the engine gave up on still counts until it settles)
 
 function debug($: EngineInterface, text: string) {
@@ -85,6 +89,7 @@ function resetSession(id: string) {
   noticeMax = null
   shownHeld.clear()
   submitted.clear()
+  refused.clear() // seqs number one session id's inbox
   managed = undefined // events from here to the new id's first good poll are remembered (`early`) for it
   periodCompacted = false
   closeTried = false
@@ -207,18 +212,38 @@ async function deliver($: EngineInterface, id: string, poll: Poll) {
     await ack($, id, m.seq) // submitted already: only its ack is retried
     return
   }
+  const before = refused.get(m.seq) ?? NO_TRIES
+  if (before.stopped) return // not submitted again in this mod's life (F5): it stays queued and unacked
   if (turnRunning || submitting) return // it comes again on a later tick
   submitting = true
-  const text = promptText(m)
-  delivering = { text, seq: m.seq, cls: null }
+  const d: Delivering = { text: promptText(m), seq: m.seq, cls: null, rewritten: false }
+  delivering = d
+  let sent = false
   try {
-    if (!(await submit($, text))) return
-    submitted.add(m.seq)
+    sent = await submit($, d.text)
+    if (sent) submitted.add(m.seq)
   } finally {
     delivering = null
     submitting = false
   }
+  if (!sent) {
+    refused.set(m.seq, await noteRefused($, d, before, why => undeliveredLine(m.seq, m.fromName, why)))
+    return
+  }
+  refused.delete(m.seq)
   await ack($, id, m.seq)
+}
+
+// A submit of another session's text did not enter: what its checks found decides what that counts toward (lib.ts,
+// afterRefusal); once it is not to be submitted again in this mod's life, the user is told once (F5).
+async function noteRefused($: EngineInterface, d: Delivering, before: Tries, line: (why: 'rewritten' | 'doubt') => string): Promise<Tries> {
+  const why = refusalOf(d.verdict, d.rewritten)
+  const after = afterRefusal(before, why)
+  if (after.stopped && !before.stopped && why !== 'held') {
+    debug($, `${d.seq === null ? 'the first task' : `message ${d.seq}`} is not submitted again in this mod's life (${why})`)
+    await notify($, line(why))
+  }
+  return after
 }
 
 async function tick($: EngineInterface) {
@@ -380,49 +405,65 @@ async function noteMode($: EngineInterface, e: Record<string, unknown>) {
 // judgement was made on it) and still hands out this message (or, for a first task, the session's class now equals the
 // opener's stamp). Anything else blocks the prompt: a mismatch, a failure, a throw, and an overrun of the hook's budget
 // (the registration's `.catch`). The engine then answers the submit with a drop, the message stays queued and a task stays
-// in memory.
+// in memory. What the checks found decides whether it is submitted again (F5, noteRefused): a prompt orch holds on the
+// reported mode, once it fits; one Claude Code received with other text, not in this mod's life; one with no verdict, at
+// most DOUBT_TRIES times in all.
 const NOT_DELIVERED = "orch: a message from another session was not delivered: orch could not show that it fits this session's permission mode now; it stays queued"
 
-async function deliveryVerdict($: EngineInterface, e: Record<string, unknown>, d: NonNullable<typeof delivering>): Promise<string | null> {
-  if (e.agent_id !== undefined || typeof e.session_id !== 'string' || typeof e.permission_mode !== 'string' || !gateOn()) return NOT_DELIVERED
+// `other`: the event is not the submitted prompt (its text differs); blocked like any answer but `pass`.
+async function deliveryVerdict($: EngineInterface, e: Record<string, unknown>, d: Delivering): Promise<Verdict | 'other'> {
   if (e.prompt !== d.text) {
     debug($, 'a prompt while another session\'s text was being submitted is not that text: blocked')
-    await noteMode($, e) // the reported mode still reaches orch's file
-    return NOT_DELIVERED
+    await noteMode($, e) // the reported mode still reaches orch's file (noteMode checks the payload itself)
+    return 'other'
   }
+  if (e.agent_id !== undefined || typeof e.session_id !== 'string' || typeof e.permission_mode !== 'string' || !gateOn()) return 'doubt'
   const id = await $.session.id()
-  if (id !== e.session_id) return NOT_DELIVERED
+  if (id !== e.session_id) return 'doubt'
   const written = await new Promise<boolean>(resolve => {
     modeQueue.push({ sid: id, mode: e.permission_mode as string, done: resolve })
     void drainModes($)
   })
-  if (!written) return NOT_DELIVERED
+  if (!written) return 'doubt'
   const poll = await readPoll($, id)
-  if (poll === null || poll.mode !== e.permission_mode) return NOT_DELIVERED // exit 0 alone does not show the write landed
-  if (d.seq !== null) return poll.message !== null && poll.message.seq === d.seq ? null : NOT_DELIVERED
-  return poll.self !== null && poll.self.class !== null && poll.self.class === d.cls ? null : NOT_DELIVERED
+  if (poll === null) return 'doubt'
+  const handed = d.seq !== null
+    ? poll.message !== null && poll.message.seq === d.seq
+    : poll.self !== null && poll.self.class !== null && poll.self.class === d.cls
+  if (!handed) return 'held' // the next tick's poll reads this same file, so it holds it too
+  return poll.mode === e.permission_mode ? 'pass' : 'doubt' // exit 0 alone does not show the write landed
 }
 
-// Hand a printed task to the model, with its header. A rejected submit keeps it in memory for the next idle tick. A tick
-// whose poll shows a class other than the opener's stamp leaves it there without a submit (the event check is the guard).
+// The first check of an event with exactly the prompt's text settles its verdict, so a check that settles after the engine
+// gave up on it (the `.catch` answered `doubt`) changes nothing; an event with other text marks it `rewritten`.
+function noteVerdict(d: Delivering, verdict: Verdict | 'other') {
+  if (verdict === 'other') d.rewritten = true
+  else if (d.verdict === undefined) d.verdict = verdict
+}
+
+// Hand a printed task to the model, with its header. A rejected submit keeps it in memory for the next idle tick, unless
+// what its check found stops it for this mod's life (F5). A tick whose poll shows a class other than the opener's stamp
+// leaves it there without a submit (the event check is the guard).
 async function submitTask($: EngineInterface, self: Self): Promise<boolean> {
   const t = pendingTask
-  if (t === null || turnRunning || submitting) return false
+  if (t === null || t.tries.stopped || turnRunning || submitting) return false
   if (self.class !== t.cls) {
     debug($, 'a first task waits: this session is not of its opener\'s permission class now')
     return false
   }
   submitting = true
-  const text = taskPrompt(t.owner, t.text)
-  delivering = { text, seq: null, cls: t.cls }
+  const d: Delivering = { text: taskPrompt(t.owner, t.text), seq: null, cls: t.cls, rewritten: false }
+  delivering = d
+  let sent = false
   try {
-    if (!(await submit($, text))) return false
-    pendingTask = null
-    return true
+    sent = await submit($, d.text)
+    if (sent) pendingTask = null
   } finally {
     delivering = null
     submitting = false
   }
+  if (!sent) t.tries = await noteRefused($, d, t.tries, undeliveredTaskLine)
+  return sent
 }
 
 async function takeTask($: EngineInterface, id: string, self: Self): Promise<boolean> {
@@ -433,7 +474,7 @@ async function takeTask($: EngineInterface, id: string, self: Self): Promise<boo
     debug($, 'take-task printed something that is not a task')
     return false
   }
-  pendingTask = { text: task.text, owner: self.owners[0] ?? null, cls: task.cls }
+  pendingTask = { text: task.text, owner: self.owners[0] ?? null, cls: task.cls, tries: NO_TRIES }
   await submitTask($, self)
   return true
 }
@@ -603,6 +644,7 @@ export async function startProjectAgents($: EngineInterface): Promise<void> {
   noticeMax = null
   shownHeld.clear()
   submitted.clear()
+  refused.clear()
   managed = undefined
   early = { state: null, userInput: false }
   reports.length = 0
@@ -717,16 +759,17 @@ export const registerProjectAgents: Register = on => {
     const d = delivering
     if (d !== null && event.agent_id === undefined) {
       checking++
-      let reason: string | null
+      let verdict: Verdict | 'other'
       try {
-        reason = await deliveryVerdict($, event, d)
+        verdict = await deliveryVerdict($, event, d)
       } catch (err) {
         debug($, `delivery check failed: ${String(err)}`)
-        reason = NOT_DELIVERED // a hook that fails is skipped by the engine: this one answers for itself
+        verdict = event.prompt === d.text ? 'doubt' : 'other' // a hook that fails is skipped by the engine: this one answers for itself
       } finally {
         checking--
       }
-      return reason === null ? next(e) : { block: reason }
+      noteVerdict(d, verdict)
+      return verdict === 'pass' ? next(e) : { block: NOT_DELIVERED }
     }
     try {
       await noteMode($, event)
@@ -738,7 +781,10 @@ export const registerProjectAgents: Register = on => {
     // The engine skips a hook that throws or overruns its budget (10 s of its own time, which a wait on a queued mode run
     // accrues): a delivery check that did not answer blocks, any other run of this listener is absent as if it let through.
     if (next.called) return next(e)
-    if ((delivering !== null && (e as unknown as Record<string, unknown>).agent_id === undefined) || checking > 0) {
+    const event = e as unknown as Record<string, unknown>
+    const d = delivering
+    if (d !== null && event.agent_id === undefined) noteVerdict(d, event.prompt === d.text ? 'doubt' : 'other')
+    if ((d !== null && event.agent_id === undefined) || checking > 0) {
       debug($, 'a delivery check did not answer: blocked')
       return { block: NOT_DELIVERED }
     }

@@ -353,3 +353,53 @@ export function parseTask(stdout: string): { text: string; cls: 'prompting' | 'b
   if (!data || typeof data.text !== 'string' || !data.text.trim() || (data.class !== 'prompting' && data.class !== 'bypassing')) return null
   return { text: data.text, cls: data.class }
 }
+
+// -- a delivery that did not enter (S1, F5) ---------------------------------------------------------
+
+// What the delivery check of the very prompt the mod submitted found: `pass` (it enters), `held` (the poll the check ran once
+// the reported mode was written does not hand it out now) or `doubt` (no verdict: a mode write or poll that failed, a mode
+// the poll does not show, a throw, a budget overrun, a payload without its fields).
+export type Verdict = 'pass' | 'held' | 'doubt'
+
+// Why a submit of another session's text did not enter, from what its checks found:
+// - `held`: its own check read orch's answer and orch holds it; the next poll reads the same file and holds it too, so it is
+//   submitted again only once it fits (a class change is meant to resolve).
+// - `rewritten`: no check saw the submitted text and one saw other text (another plugin or the engine changed the prompt);
+//   nothing about the message changes, so every new submit would be refused the same way.
+// - `doubt`: anything else: its check had no verdict, orch let it through and something beneath refused it, or no check
+//   ran at all (a hook above refused it, the submit threw).
+export type Refusal = 'held' | 'rewritten' | 'doubt'
+
+// `verdict`: the first check of an event with exactly the submitted text; `rewritten`: an event with other text was checked
+// while it was in flight (a prompt typed in that instant is one too, so the submitted prompt's own verdict wins).
+export function refusalOf(verdict: Verdict | undefined, rewritten: boolean): Refusal {
+  if (verdict === 'held') return 'held'
+  return verdict === undefined && rewritten ? 'rewritten' : 'doubt'
+}
+
+// A message or a first task whose submit was refused, in this mod's life: `doubts` counts the refusals without a verdict;
+// `stopped`, it is not submitted again. A `held` refusal counts nothing, `rewritten` stops it at once and the
+// DOUBT_TRIES-th doubt stops it, so no refusal is submitted again every tick for ever.
+export type Tries = { doubts: number; stopped: boolean }
+export const NO_TRIES: Tries = { doubts: 0, stopped: false }
+export const DOUBT_TRIES = 3
+
+export function afterRefusal(t: Tries, r: Refusal): Tries {
+  if (t.stopped || r === 'held') return t
+  if (r === 'rewritten') return { doubts: t.doubts, stopped: true }
+  return { doubts: t.doubts + 1, stopped: t.doubts + 1 >= DOUBT_TRIES }
+}
+
+const REFUSED_WORDS: Record<'rewritten' | 'doubt', string> = {
+  rewritten: 'Claude Code received a different text than orch submitted (another plugin may rewrite prompts), so orch could not check it',
+  doubt: `orch could not check it against this session's permission mode in ${DOUBT_TRIES} tries, or a hook refused it`,
+}
+
+// What the user is told, once, when the mod stops submitting a message: it stays queued and unacked (orch still lists it),
+// and the messages after it wait, since poll hands them out in order. A cause that has passed waits for the restart too.
+export const undeliveredLine = (seq: number, name: string, why: 'rewritten' | 'doubt') =>
+  `orch: message ${seq} from ${sanitize(name) || 'another session'} cannot be delivered here: ${REFUSED_WORDS[why]}. It stays queued, with later messages behind it; orch tries it again when this session restarts`
+
+// The same for a first task. take-task deleted its file, so it lives in the mod's memory only and is gone at a restart.
+export const undeliveredTaskLine = (why: 'rewritten' | 'doubt') =>
+  `orch: the first task from the session that started this one cannot be handed over here: ${REFUSED_WORDS[why]}. orch will not try it again, later messages wait behind it, and the task is gone once this session restarts: ask that session to send it again`

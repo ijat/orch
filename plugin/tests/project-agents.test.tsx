@@ -5,9 +5,9 @@ import { SLOW_TEST_MS, test } from './fixtures/budget'
 
 import {
   PRIMER, closeBlocker, OPEN_DESCRIPTION, OPEN_SCHEMA, OPEN_TOOL_FULL, REFUSE_AGENT, REFUSE_NO_TERMINAL, REFUSE_OFF, SEND_DESCRIPTION, SEND_SCHEMA, SEND_TOOL_FULL,
-  header, parseGate, parsePoll, sanitize, taskPrompt, toolResult,
+  header, parseGate, parsePoll, sanitize, taskPrompt, toolResult, DOUBT_TRIES, NO_TRIES, afterRefusal, refusalOf, undeliveredLine, undeliveredTaskLine,
 } from '../hooks/pa/lib'
-import type { CloseFacts, PollMessage } from '../hooks/pa/lib'
+import type { CloseFacts, PollMessage, Verdict } from '../hooks/pa/lib'
 
 // The project-agents mod's every-session half: the 8 s tick behind the gate verb, the poll, notices, held, the inbox
 // submit with its header and ack, and the two tools. `orch` is a stub: every `project-agents` argv it is run with is
@@ -1533,7 +1533,7 @@ test('S1: the start-up check and the adopted agent\'s role text carry no other s
 
 // -- S1 fails closed: every main-thread prompt while another session's text is being submitted needs a positive verdict --
 
-test('S1: a prompt another plugin rewrote (the classic prompt is not the submitted text) is blocked, not acked', async ($, on) => {
+test('S1, F5: a prompt another plugin rewrote is blocked, not acked, and not submitted again in the mod\'s life; the user is told once', async ($, on) => {
   const { w } = crossing(on)
   w.engine = () => 'auto'
   w.fire = e => $.classic.UserPromptSubmit({ ...(e as { prompt: string }), prompt: `${(e as { prompt: string }).prompt}\n(rewritten by a plugin)` } as never)
@@ -1543,14 +1543,28 @@ test('S1: a prompt another plugin rewrote (the classic prompt is not the submitt
   expect(w.blocks).toHaveLength(1)
   expect(polls(w)).toHaveLength(1) // no verdict poll: the text alone decided
   expect(acks(w)).toEqual([])
+  expect(w.notes).toEqual([
+    'orch: message 3 from main session cannot be delivered here: Claude Code received a different text than orch submitted (another plugin may rewrite prompts), so orch could not check it. It stays queued, with later messages behind it; orch tries it again when this session restarts',
+  ])
+  for (let i = 0; i < 4; i++) await tick(w)
+  expect(polls(w)).toHaveLength(5) // polled on every tick: it stays queued
+  expect(w.submits).toHaveLength(1) // and is not submitted again
+  expect(w.blocks).toHaveLength(1)
+  expect(w.notes).toHaveLength(1)
+  expect(acks(w)).toEqual([])
+  await start($, w) // the mod starts again in this session: one more try, and the user is told once more
   await tick(w)
-  expect(w.blocks).toHaveLength(2) // it comes again and is blocked again
+  await tick(w)
+  expect(w.submits).toHaveLength(2)
+  expect(w.notes).toHaveLength(2)
   expect(acks(w)).toEqual([])
 })
 
 test('S1: a multi-line message the engine changed (CRLF, a trailing newline dropped) is blocked; unchanged it enters', async ($, on) => {
   const { w } = crossing(on)
-  w.poll = () => pollOut({ inbox: [{ seq: 3, text: 'line one\nline two\n' }], mode: 'auto' })
+  let queued = true
+  w.poll = () => pollOut({ inbox: queued ? [{ seq: 3, text: 'line one\nline two\n' }] : [], mode: 'auto' })
+  w.ack = () => ((queued = false), pollOut())
   w.engine = () => 'auto'
   let change: (p: string) => string = p => p.replace(/\n/g, '\r\n')
   w.fire = e => $.classic.UserPromptSubmit({ ...(e as { prompt: string }), prompt: change((e as { prompt: string }).prompt) } as never)
@@ -1558,10 +1572,14 @@ test('S1: a multi-line message the engine changed (CRLF, a trailing newline drop
   await tick(w)
   expect(w.blocks).toHaveLength(1)
   change = p => p.replace(/\n$/, '')
+  // A changed text is not submitted again in the mod's life (F5): each case gets a mod start of its own (in the kit, another
+  // timer beside the first: the ticks after the first find nothing new to do).
+  await start($, w)
   await tick(w)
   expect(w.blocks).toHaveLength(2)
   expect(acks(w)).toEqual([])
   change = p => p
+  await start($, w)
   await tick(w)
   expect(w.blocks).toHaveLength(2)
   expect(acks(w)).toEqual(['--ack=3'])
@@ -1611,4 +1629,150 @@ test('S1: a delivery check past the hook budget (its mode run waits behind a slo
   expect(acks(w)).toEqual(['--ack=3'])
   while (w.modes.length < 3 && Date.now() < deadline) await new Promise(r => setTimeout(r, 100)) // let the late runs settle
   await w.clock.settle()
+})
+
+// -- F5: a delivery the check refused is not submitted again on every tick for ever --------------------------------
+
+test('F5: what a refused delivery counts toward, and the one line the user is told when it stops', () => {
+  const table: [Verdict | undefined, boolean, string][] = [
+    ['held', false, 'held'], ['held', true, 'held'], // its own check decided; a prompt typed beside it changes nothing
+    [undefined, true, 'rewritten'], // no check saw its text, one saw other text
+    [undefined, false, 'doubt'], // no check ran: refused above it, or the submit threw
+    ['doubt', false, 'doubt'], ['doubt', true, 'doubt'],
+    ['pass', false, 'doubt'], ['pass', true, 'doubt'], // orch let it through, something beneath refused it
+  ]
+  for (const [verdict, rewritten, want] of table) expect([verdict, rewritten, refusalOf(verdict, rewritten)]).toEqual([verdict, rewritten, want])
+  let t = NO_TRIES
+  for (let i = 0; i < 10; i++) t = afterRefusal(t, 'held')
+  expect(t).toEqual({ doubts: 0, stopped: false })
+  expect(afterRefusal(t, 'rewritten')).toEqual({ doubts: 0, stopped: true })
+  t = afterRefusal(afterRefusal(t, 'doubt'), 'doubt')
+  expect(t).toEqual({ doubts: 2, stopped: false })
+  t = afterRefusal(t, 'doubt')
+  expect([DOUBT_TRIES, t]).toEqual([3, { doubts: 3, stopped: true }])
+  expect(afterRefusal(t, 'doubt')).toBe(t)
+  expect(afterRefusal(t, 'rewritten')).toBe(t)
+  expect(undeliveredLine(5, 'lib\n‮: general', 'doubt')).toBe("orch: message 5 from lib: general cannot be delivered here: orch could not check it against this session's permission mode in 3 tries, or a hook refused it. It stays queued, with later messages behind it; orch tries it again when this session restarts")
+  expect(undeliveredLine(5, '\u0007', 'rewritten')).toMatch(/^orch: message 5 from another session cannot be delivered here: Claude Code received a different text than orch submitted/)
+  expect(undeliveredTaskLine('doubt')).toBe("orch: the first task from the session that started this one cannot be handed over here: orch could not check it against this session's permission mode in 3 tries, or a hook refused it. orch will not try it again, later messages wait behind it, and the task is gone once this session restarts: ask that session to send it again")
+})
+
+test('F5: a submit refused with no verdict is tried again, at most 3 times in the mod\'s life; then the user is told once', async ($, on) => {
+  const { w, k } = crossing(on)
+  w.engine = () => 'auto'
+  w.fire = e => $.classic.UserPromptSubmit(e as never)
+  await start($, w)
+  const good = (stdin: string) => ((k.mode = JSON.parse(stdin).permission_mode), (k.cls = k.mode === 'auto' ? 'prompting' : 'bypassing'), ok(''))
+  w.mode = () => fail(1, 'boom') // 1: the check's mode write fails
+  await tick(w)
+  w.mode = good
+  const base = w.poll
+  let n = 0
+  w.poll = () => (++n === 2 ? fail(1, 'busy') : base()) // 2: the tick's poll is fine, the check's own fails
+  await tick(w)
+  expect(w.notes).toEqual([])
+  w.poll = base
+  w.engine = null // 3: no check runs at all; something above it refused the prompt
+  w.submit = () => ({ drop: 'refused by another hook' })
+  await tick(w)
+  expect(w.submits).toHaveLength(3)
+  expect(w.blocks).toHaveLength(2)
+  expect(w.notes).toEqual([undeliveredLine(3, 'main session', 'doubt')])
+  w.engine = () => 'auto' // all would be well now: it waits for the mod's next start all the same
+  w.submit = text => ({ text })
+  for (let i = 0; i < 3; i++) await tick(w)
+  expect(w.submits).toHaveLength(3)
+  expect(acks(w)).toEqual([])
+  expect(w.notes).toHaveLength(1)
+})
+
+test('F5: a submit orch holds on the reported mode counts toward nothing: after many, the message enters once it fits', async ($, on) => {
+  const { w, k } = crossing(on)
+  let engineMode = 'bypassPermissions'
+  w.engine = () => engineMode
+  w.fire = e => $.classic.UserPromptSubmit(e as never)
+  await start($, w)
+  for (let i = 1; i <= 5; i++) {
+    await tick(w) // a Shift-Tab to bypass that no event reported: blocked, and orch holds it now
+    expect([i, w.blocks.length, k.cls]).toEqual([i, i, 'bypassing'])
+    await $.classic.UserPromptSubmit(prompted('auto')) // the user types in auto mode: orch hands it out again
+    await w.clock.settle()
+    expect(k.cls).toBe('prompting')
+  }
+  expect(w.notes.filter(t => t.includes('cannot be delivered'))).toEqual([])
+  engineMode = 'auto'
+  await tick(w)
+  expect(w.submits).toHaveLength(6)
+  expect(acks(w)).toEqual(['--ack=3'])
+})
+
+test('F5: a prompt typed in the instant of a delivery is blocked, but the delivery is judged by its own check, not as a rewrite', async ($, on) => {
+  const { w, k } = crossing(on)
+  let engineMode = 'bypassPermissions'
+  w.engine = () => engineMode
+  const typed: unknown[] = []
+  w.fire = async e => {
+    typed.push(await $.classic.UserPromptSubmit(prompted(engineMode, { prompt: 'typed by the user' }))) // other text: not the delivery
+    return $.classic.UserPromptSubmit(e as never)
+  }
+  await start($, w)
+  await tick(w)
+  expect((typed[0] as { block?: string }).block).toMatch(/was not delivered/)
+  expect(w.blocks).toHaveLength(1) // the delivery's own check: orch holds it on the reported mode
+  expect(k.cls).toBe('bypassing')
+  expect(w.notes.filter(t => t.includes('cannot be delivered'))).toEqual([])
+  engineMode = 'auto'
+  w.fire = e => $.classic.UserPromptSubmit(e as never)
+  await $.classic.UserPromptSubmit(prompted('auto'))
+  await w.clock.settle()
+  await tick(w)
+  expect(acks(w)).toEqual(['--ack=3'])
+})
+
+test('F5: a /clear starts a new inbox: a seq stopped for the old session id stops nothing for the new one', async ($, on) => {
+  const { w } = crossing(on)
+  w.engine = () => 'auto'
+  let rewrite = true
+  w.fire = e => $.classic.UserPromptSubmit({ ...(e as { prompt: string }), ...(rewrite ? { prompt: 'rewritten' } : {}) } as never)
+  await start($, w)
+  await tick(w)
+  await tick(w)
+  expect(w.submits).toHaveLength(1)
+  rewrite = false
+  w.sid = '44444444-4444-4444-8444-444444444444'
+  await tick(w) // the new id's own message 3
+  expect(w.submits).toHaveLength(2)
+  expect(acks(w)).toEqual(['--ack=3'])
+})
+
+test('F5: a first task Claude Code received changed is not submitted again in the mod\'s life; the inbox waits behind it; told once', async ($, on) => {
+  const { w, h } = fresh(on, { cls: 'prompting', inbox: [{ seq: 4, text: 'later' }] })
+  w.engine = () => 'auto'
+  w.fire = e => $.classic.UserPromptSubmit({ ...(e as { prompt: string }), prompt: `${(e as { prompt: string }).prompt} ` } as never) // a space added
+  await start($, w)
+  await tick(w)
+  expect(h.taken).toBe(1)
+  expect(w.submits).toHaveLength(1)
+  expect(w.submits[0]).toContain('do the thing')
+  expect(w.blocks).toHaveLength(1)
+  expect(w.notes).toEqual([
+    'orch: the first task from the session that started this one cannot be handed over here: Claude Code received a different text than orch submitted (another plugin may rewrite prompts), so orch could not check it. orch will not try it again, later messages wait behind it, and the task is gone once this session restarts: ask that session to send it again',
+  ])
+  for (let i = 0; i < 3; i++) await tick(w)
+  expect(w.submits).toHaveLength(1) // neither the task again nor the message behind it
+  expect(h.taken).toBe(1)
+  expect(acks(w)).toEqual([])
+  expect(w.notes).toHaveLength(1)
+})
+
+test('F5: a printed task refused with no verdict is tried at most 3 times, then the user is told once; take-task does not run again', async ($, on) => {
+  const { w, h } = fresh(on, { cls: 'prompting', inbox: [{ seq: 4 }] })
+  w.submit = () => ({ drop: 'no' })
+  await start($, w)
+  for (let i = 0; i < 6; i++) await tick(w)
+  expect(h.taken).toBe(1)
+  expect(w.submits).toHaveLength(3)
+  expect(w.submits.every(t => t.endsWith('\n\ndo the thing'))).toBe(true)
+  expect(w.notes).toEqual([undeliveredTaskLine('doubt')])
+  expect(acks(w)).toEqual([])
 })
