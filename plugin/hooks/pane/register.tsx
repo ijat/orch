@@ -20,7 +20,7 @@ import { parseGate, parsePoll, sanitize } from '../pa/lib'
 import type { Gate, Poll } from '../pa/lib'
 import {
   ADOPT_NO_MODE, ASK_FAILED, CHECK_GONE, CHECK_LIST_ARGV, GATE_ARGV, LIST_ARGV, NOTERM_TEXT, NO_SETTINGS, OFF_TEXT, OPEN_TIMEOUT, SETTING_NAMES, addPath, advance, busyBelow,
-  busyIds, cardKind, cardModel, checkAskArgv, checkLines, driverBanner, forceConfirm, foldedWords, headerWords, isPath, isTaskKey, isUuid, needsCheck, nothingToOverride,
+  busyIds, cardKind, cardModel, checkAskArgv, checkLines, driverBanner, forceConfirm, foldedWords, headerWords, isPath, isTaskKey, isUuid, needsCheck, nextValue, nothingToOverride,
   overrideArgv, parseCheckRecord, parseChecks, parseList, parseOpenUnmanaged, parseSetting, pollArgv, refusalLine, repoOf, repoTitle, settingGetArgv, verbArgv,
 } from './agents'
 import type { AgentRow, PaAction, PaCheck, PaList, PaPress, PaResult, PaSettings, SettingName, VerbSpec } from './agents'
@@ -99,6 +99,8 @@ const paSettings = atom({ plugin: 'orch', key: 'paSettings' } as const, NO_SETTI
 const paRepo = atom({ plugin: 'orch', key: 'paRepo' } as const, null as string | null, { shape: 'pa-repo-1' })
 // The card's one banner line (D4): a driver-family refusal sets it (step 4), the next action that succeeds through `ctl` clears it.
 const paBanner = atom({ plugin: 'orch', key: 'paBanner' } as const, null as string | null, { shape: 'pa-banner-1' })
+// A More-tab setting press the CLI refused: its row and the first line (shown until the next press or the next opening of More).
+const paSettingError = atom({ plugin: 'orch', key: 'paSettingError' } as const, null as { name: SettingName; line: string } | null, { shape: 'pa-setting-error-1' })
 // The one action in flight (kept for the drawing; `paCurrent` is the truth, set before any await) and the line a finished one leaves
 // under its row until the next action.
 const paActionAtom = atom({ plugin: 'orch', key: 'paAction' } as const, null as PaAction | null, { shape: 'pa-action-1' })
@@ -971,6 +973,23 @@ async function loadPaRepo($: EngineInterface) {
     root = null
   }
   await update($, paRepo, () => root)
+}
+
+// -- Project agents: the More tab's three settings (D14) -------------------------------------------------
+// A press sets the next value through the CLI (argv array, never a string), then reads the settings and the gate, so the card
+// leaves or enters its off state at once. A value that is not read (`?`) takes no press.
+async function pressPaSetting($: EngineInterface, name: SettingName) {
+  const where = await whereIsOrch($)
+  if (!where) return
+  const cur = (await read($, paSettings)) ?? NO_SETTINGS
+  const current = name === 'project_agents' ? cur.mode : name === 'project_agents_max' ? cur.max : cur.idleMin
+  if (current === null) return
+  await update($, paSettingError, () => null)
+  const ran = await paExec($, where, ['setting', 'set', name, nextValue(name, current)], RUN_TIMEOUT_MS)
+  if ('timedOut' in ran) await update($, paSettingError, () => ({ name, line: sanitize(ran.error, 200) }))
+  else if (ran.exitCode !== 0) await update($, paSettingError, () => ({ name, line: refusalLine(ran.stderr) || `exit ${ran.exitCode}` }))
+  await loadPaSettings($)
+  await readAgents($, false, true)
 }
 
 // -- Project agents: the actions and the C5 route ------------------------------------------------------
@@ -2542,11 +2561,14 @@ export const registerPane: Register = on => {
     let uiFormat: { on: boolean; note: string | null } | null = null
     let uiPills: { on: boolean; note: string | null } | null = null
     let uiRows: Awaited<ReturnType<typeof settingRows>> = []
+    // The Project agents settings (More only): the stored values and the gate's note (D14); nothing is read while More is shut.
+    let paMore: { settings: PaSettings; gate: Gate | null; error: { name: SettingName; line: string } | null } | null = null
     if (openTab === 'more') {
       await ensureLoaded($)
       uiFormat = await formatRow($)
       uiPills = await pillsRow($)
       uiRows = await settingRows($)
+      paMore = { settings: (await read($, paSettings)) ?? NO_SETTINGS, gate: await read($, paGate), error: await read($, paSettingError) }
     }
 
     // The Doctor section: problems only, fix text dim beneath; none -> one success line.
@@ -2577,11 +2599,27 @@ export const registerPane: Register = on => {
       return rows
     }
 
+    // The Project agents rows (D14): the three choices. The first one's note is the refused press's line, else the gate's note.
+    const paSettingRows = (m: NonNullable<typeof paMore>): RenderChildren[] => {
+      const gate = m.gate
+      const kind = gate ? cardKind(gate) : null
+      const gateNote = gate && kind === 'noterm'
+        ? `on in settings, but this session is not in a supported terminal (Luneterm)${gate.detail ? `: ${sanitize(gate.detail, 200)}` : ''}`
+        : kind === 'off' ? 'off: no tools and no messages; the card shows how to turn it on' : null
+      const refused = (name: SettingName) => (m.error?.name === name ? m.error.line : null)
+      return [
+        choice('pa-set:mode', 'Open project agents', m.settings.mode ?? '?', refused('project_agents') ?? gateNote, () => pressPaSetting($, 'project_agents')),
+        choice('pa-set:max', 'Most open at once', m.settings.max === null ? '?' : String(m.settings.max), refused('project_agents_max'), () => pressPaSetting($, 'project_agents_max')),
+        choice('pa-set:idle', 'Close after idle', m.settings.idleMin === null ? '?' : `${m.settings.idleMin} min`, refused('project_agent_idle_min'), () => pressPaSetting($, 'project_agent_idle_min')),
+      ]
+    }
+
     // The More tab: one titled divider per section, each section's rows indented. `spaced` puts a blank row between rows.
     const moreTab = () => {
       const index = indexRows()
       const sections: { title: string; rows: RenderChildren[]; spaced?: boolean }[] = [
         ...(index.length > 0 ? [{ title: 'Index', rows: index }] : []),
+        ...(paMore ? [{ title: 'Project agents', spaced: true, rows: paSettingRows(paMore) }] : []),
         {
           title: 'Advanced options',
           spaced: true,
@@ -2640,13 +2678,18 @@ export const registerPane: Register = on => {
         {TABS.flatMap((t, i) => [
           i > 0 ? <Text dimColor>{' │ '}</Text> : null,
           <Button key={`tab:${t.id}`} plain onPress={async () => {
-            if (t.id === 'more') {
-              await ensureLoaded($)   // orch-ui's stored settings, before the first draw of its section
-              await loadMythos($)     // the CLI's value, in case it changed since the last look
-              await loadAgentDocs($)
-              await loadMemory($)
-            }
+            const opening = t.id === 'more' && (await read($, tab)) !== 'more'
             await update($, tab, cur => (cur === t.id ? null : t.id))
+            // Opening More starts its loads without awaiting them (F4): the tab draws at once and each value shows when its read
+            // returns. Folding runs none. Mythos first, as before.
+            if (opening) {
+              await update($, paSettingError, () => null)   // a refused press's line lasts until the settings are read again
+              void ensureLoaded($)    // orch-ui's stored settings
+              void loadMythos($)      // the CLI's value, in case it changed since the last look
+              void loadAgentDocs($)
+              void loadMemory($)
+              void loadPaSettings($)  // the Project agents settings (D3)
+            }
           }}>
             <Text bold={openTab === t.id ? true : undefined} underline={openTab === t.id ? true : undefined}
               color={openTab === t.id ? 'suggestion' : undefined} dimColor={openTab === t.id ? undefined : true}>{t.label}</Text>

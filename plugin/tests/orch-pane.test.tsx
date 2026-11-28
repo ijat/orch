@@ -105,6 +105,9 @@ type World = {
   // `--session <id>` apart, the mod's `--session=<id>`). `gitRuns`: the repo read; `gitOut` null: git fails.
   pa?: { gate: Ran; list: Ran; poll: Ran; checks: Ran; settings: Record<string, string> }
   paRuns: string[][]; paFull: string[][]; gitRuns: string[][]; gitOut: string | null
+  // The More tab's Project agents settings (step 5): `setting set project_agent*` fails when `paSetRefuses`; `paOnSet` runs after a
+  // set that worked (a test makes the gate follow the value); `paSettingHang` holds every `setting get project_agent*` until it settles.
+  paSetRefuses?: boolean; paOnSet?: (name: string, value: string) => void; paSettingHang?: Promise<unknown>
   // The verbs of the actions (close, focus, release, adopt, open, check ask|override), answered by this when set; it may return a
   // promise (a call that waits) or throw (a call that times out). Recorded in `paRuns` like the reads.
   paDo?: (args: string[]) => Ran | Promise<Ran>
@@ -187,8 +190,15 @@ function world(on: On, result: Ran = { exitCode: 0, stdout: OUTPUT, stderr: '' }
       const args = e.argv.slice(e.argv.indexOf('setting'))
       w.paRuns.push(args)
       w.paFull.push([...e.argv])
+      if (args[1] === 'set') {
+        if (w.paSetRefuses) return out({ exitCode: 1, stdout: '', stderr: 'orch: the setting file is read-only\n' })
+        w.pa.settings[args[2]!] = args[3]!
+        w.paOnSet?.(args[2]!, args[3]!)
+        return out({ exitCode: 0, stdout: `${args[3]}\n`, stderr: '' })
+      }
       const value = w.pa.settings[args[2]!]
-      return out(value === undefined ? { exitCode: 1, stdout: '', stderr: 'orch: no such setting' } : { exitCode: 0, stdout: `${value}\n`, stderr: '' })
+      const answer = out(value === undefined ? { exitCode: 1, stdout: '', stderr: 'orch: no such setting' } : { exitCode: 0, stdout: `${value}\n`, stderr: '' })
+      return w.paSettingHang ? w.paSettingHang.then(() => answer) : answer
     }
     if (e.argv[0] === 'uname') {
       return { value: { exitCode: w.uname === null ? 1 : 0, stdout: w.uname ?? '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
@@ -237,6 +247,8 @@ function world(on: On, result: Ran = { exitCode: 0, stdout: OUTPUT, stderr: '' }
       // `orch setting get|set mythos_review`: the CLI's own file, here a field of the world.
       const [verb, name, value] = e.argv.slice(e.argv.indexOf('setting') + 1)
       w.settingRuns.push([...e.argv])
+      // Without `pa` the Project agents settings are not there (the generic answer below is the mythos value).
+      if (/^project_agent/.test(name ?? '')) return { value: { exitCode: 1, stdout: '', stderr: 'orch: no such setting', isStdoutTruncated: false, isStderrTruncated: false } }
       if (verb === 'set' && name === 'mythos_review' && !w.settingRefuses) w.mythos = value === 'on' ? 'on' : 'off'
       const out = verb === 'get' && name === 'agent_docs' ? `${w.agentDocs}\n` : verb === 'get' ? `${w.mythos}\n` : verb === 'set' && !w.settingRefuses ? `${value}\n` : ''
       return { value: { exitCode: verb === 'set' && w.settingRefuses ? 1 : 0, stdout: out, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
@@ -4523,7 +4535,7 @@ test('the More tab is sectioned: Index, Advanced options, orch-ui, Doctor, About
   const all = await drawnRows(ui)
   const card = all.slice(all.lastIndexOf('╭'))
   const dividers = card.flatMap((r, i) => (r.startsWith('── ') ? [{ r, i }] : []))
-  expect(dividers.map(d => d.r.replace(/ ─+$/, '').slice(3))).toEqual(['Index', 'Advanced options', 'orch-ui', 'Doctor', 'About'])
+  expect(dividers.map(d => d.r.replace(/ ─+$/, '').slice(3))).toEqual(['Index', 'Project agents', 'Advanced options', 'orch-ui', 'Doctor', 'About'])
   for (const d of dividers) {
     expect(d.r).toHaveLength(56)
     expect(card[d.i - 1]).toBe('')
@@ -4532,10 +4544,10 @@ test('the More tab is sectioned: Index, Advanced options, orch-ui, Doctor, About
     expect(card[d.i + 2]).not.toBe('')
   }
   // Notes stay, one blank row between rows; the two About rows stay together.
-  const opts = card.slice(dividers[1]!.i, dividers[2]!.i)
+  const opts = card.slice(dividers[2]!.i, dividers[3]!.i)
   expect(opts[2]).toMatch(/^\[x\] AI summaries/)
   expect(opts.slice(3, 6)).toEqual(['off shows the original text', '', expect.stringMatching(/^\[ \] Auto-answer/)])
-  expect(card.slice(dividers[4]!.i + 2, -1).map(r => r.split(' ')[0])).toEqual(['orch', 'orch-index'])
+  expect(card.slice(dividers[5]!.i + 2, -1).map(r => r.split(' ')[0])).toEqual(['orch', 'orch-index'])
   await ui.unmount()
 })
 
@@ -4545,7 +4557,7 @@ test('the Index section is drawn only when it has rows', async ($, on) => {
   const ui = await $.ui.mount(PANE60('terminal'))
   await ui.press({ key: 'tab:more' })
   const all = await drawnRows(ui)
-  expect(all.filter(r => r.startsWith('── ')).map(r => r.replace(/ ─+$/, '').slice(3))).toEqual(['Advanced options', 'orch-ui', 'Doctor'])
+  expect(all.filter(r => r.startsWith('── ')).map(r => r.replace(/ ─+$/, '').slice(3))).toEqual(['Project agents', 'Advanced options', 'orch-ui', 'Doctor'])
   await ui.unmount()
 })
 
@@ -4553,4 +4565,115 @@ test('busyReason counts this session\'s task in another folder', () => {
   const spawn = { ts: 't', role: 'planner', agent: 'orch-planner', tier: 'opus/high', steps: null, milestone: null, returned: false }
   expect(busyReason([task({ in_cwd: false, this_session: true, running: { roles: [], last_spawn: spawn } })]))
     .toBe('planner was spawned and has not returned (task r/t)')
+})
+
+// -- the More tab's Project agents settings (M5 step 5) ----------------------------------------------------
+
+test('More: the three Project agents rows show the settings; each press runs `setting set` with the next value (D14)', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab:more' })
+  expect(await buttonText(ui, 'pa-set:mode')).toBe('Open project agents: auto')
+  expect(await buttonText(ui, 'pa-set:max')).toBe('Most open at once: 6')
+  expect(await buttonText(ui, 'pa-set:idle')).toBe('Close after idle: 30 min')
+  await ui.press({ key: 'pa-set:mode' })                       // auto -> offer
+  expect(w.paRuns).toContainEqual(['setting', 'set', 'project_agents', 'offer'])
+  expect(w.paFull).toContainEqual([ORCH, 'setting', 'set', 'project_agents', 'offer'])
+  expect(await buttonText(ui, 'pa-set:mode')).toBe('Open project agents: offer')
+  await ui.press({ key: 'pa-set:max' })                        // 6 -> 8
+  expect(w.paRuns).toContainEqual(['setting', 'set', 'project_agents_max', '8'])
+  expect(await buttonText(ui, 'pa-set:max')).toBe('Most open at once: 8')
+  await ui.press({ key: 'pa-set:idle' })                       // 30 -> 60
+  expect(w.paRuns).toContainEqual(['setting', 'set', 'project_agent_idle_min', '60'])
+  expect(await buttonText(ui, 'pa-set:idle')).toBe('Close after idle: 60 min')
+  await ui.unmount()
+})
+
+test('More: a value outside the steps shows as it is, and the next press goes to the first step above it', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.pa!.settings.project_agents_max = '7'
+  w.pa!.settings.project_agent_idle_min = '45'
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab:more' })
+  expect(await buttonText(ui, 'pa-set:max')).toBe('Most open at once: 7')
+  await ui.press({ key: 'pa-set:max' })                        // 7 -> 8
+  expect(w.paRuns).toContainEqual(['setting', 'set', 'project_agents_max', '8'])
+  await ui.press({ key: 'pa-set:idle' })                       // 45 -> 60
+  expect(w.paRuns).toContainEqual(['setting', 'set', 'project_agent_idle_min', '60'])
+  await ui.unmount()
+})
+
+test('More: a press that turns Project agents on draws the open card on the same refresh', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.pa!.gate = paGate('off', 'setting')
+  w.pa!.settings.project_agents = 'off'
+  w.paOnSet = (name, value) => { if (name === 'project_agents') w.pa!.gate = paGate(value as 'auto') }
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await paButtonText(ui, 'pa:off')).toBe('▸ Project agents')
+  await ui.press({ key: 'tab:more' })
+  expect(await buttonText(ui, 'pa-set:mode')).toBe('Open project agents: off')
+  expect(await paTexts(ui)).toContain('off: no tools and no messages; the card shows how to turn it on')
+  await ui.press({ key: 'pa-set:mode' })                       // off -> auto
+  expect(await ui.find({ type: 'Button', key: 'pa:off' })).toBeUndefined()
+  expect(await paButtonText(ui, 'pa:card')).toMatch(/^[▾▸] Project agents/)
+  expect(await buttonText(ui, 'pa-set:mode')).toBe('Open project agents: auto')
+  await ui.unmount()
+})
+
+test('More: the note under Open project agents says no-terminal and carries the gate\'s detail', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.pa!.gate = paGate('off', 'no-terminal')
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab:more' })
+  expect(await paTexts(ui)).toContain('on in settings, but this session is not in a supported terminal (Luneterm): LUNETERM_BIN is not set')
+  expect(await paTexts(ui)).not.toContain('off: no tools and no messages')
+  await ui.unmount()
+})
+
+test('More: an unreadable setting shows ? and takes no press', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.pa!.settings.project_agents_max = 'many'
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab:more' })
+  expect(await buttonText(ui, 'pa-set:max')).toBe('Most open at once: ?')
+  await ui.press({ key: 'pa-set:max' })
+  expect(w.paRuns.some(a => a[1] === 'set')).toBe(false)
+  await ui.unmount()
+})
+
+test('More: a refused `setting set` shows its first stderr line under the row, and the row keeps the stored value', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.paSetRefuses = true
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab:more' })
+  await ui.press({ key: 'pa-set:mode' })
+  expect(w.paRuns).toContainEqual(['setting', 'set', 'project_agents', 'offer'])
+  expect(await paTexts(ui)).toContain('the setting file is read-only')
+  expect(await buttonText(ui, 'pa-set:mode')).toBe('Open project agents: auto')
+  await ui.unmount()
+})
+
+test('More: folding the tab runs no load; opening it does not wait for a setting read that never answers (F4)', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab:more' })
+  const runs = w.settingRuns.length
+  const paRuns = w.paRuns.length
+  await ui.press({ key: 'tab:more' })                          // folds
+  expect(w.settingRuns.length).toBe(runs)
+  expect(w.paRuns.length).toBe(paRuns)
+  let release: () => void = () => {}
+  w.paSettingHang = new Promise<void>(r => { release = r })   // the project_agent reads never answer
+  await ui.press({ key: 'tab:more' })                          // opens: the tab draws without them
+  expect(await buttonText(ui, 'pa-set:mode')).toBe('Open project agents: auto')
+  expect(await buttonText(ui, 'opt-mythos')).toMatch(/^\[ \] Offer Mythos/)
+  release()
+  await ui.unmount()
 })
