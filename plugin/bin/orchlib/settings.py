@@ -10,6 +10,7 @@ import json
 import os
 import re
 
+from . import pa_gate
 from .paths import OrchError, data_root, require_write_allowed, warn_stderr, write_atomic
 
 
@@ -37,7 +38,7 @@ SETTINGS = {
     # Whether the memory skill has already offered the global auto-memory switch (it offers it once).
     "memory_global_offered": ("no", ("yes", "no")),
     # Whether orch may open and message agents in other repos (orch project-agents).
-    "project_agents": ("off", ("auto", "offer", "off")),
+    "project_agents": (pa_gate.DEFAULT, pa_gate.VALUES),    # one definition, shared with the hooks (pa_gate.effective)
     # How many agents orch may have open at once, and the idle minutes after which one is closed.
     "project_agents_max": (6, IntRange(1, 20)),
     "project_agent_idle_min": (30, IntRange(5, 1440)),

@@ -13,7 +13,7 @@ import sys
 
 from . import merge, settings
 from .pa_store import is_key
-from .paths import OrchError, is_link, remove_link, warn_stderr
+from .paths import OrchError, is_link, sweep_links, warn_stderr
 
 ADD_TIMEOUT = 120
 TIMEOUT = 30
@@ -273,23 +273,6 @@ def _branch_there(repo, branch):
     return {0: True, 1: False}.get(ref.rc)
 
 
-def _sweep_links(folder):
-    """Take away the directory links under `folder`, never what they point at, and the folders that leaves empty. A
-    file stays, and so does every folder above it."""
-    if is_link(folder):
-        return
-    try:
-        for name in os.listdir(folder):
-            path = os.path.join(folder, name)
-            if is_link(path):
-                remove_link(path)
-            elif os.path.isdir(path):
-                _sweep_links(path)
-        os.rmdir(folder)
-    except OSError:
-        pass
-
-
 def remove(rec):
     """`git worktree remove <path>` (skipped when the path is gone), then `git branch -d pa/<key>` (skipped when the
     branch is gone). None when both went
@@ -313,7 +296,7 @@ def remove(rec):
         if not res.ok:
             return merge.first_lines(res, 3)
         if os.path.lexists(path):
-            _sweep_links(path)
+            sweep_links(path)
             if os.path.lexists(path):
                 warn_stderr("%s is no longer a worktree but could not be removed" % path)
     there = _branch_there(repo, branch)

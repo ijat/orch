@@ -225,7 +225,8 @@ class Launcher(Case):
     def test_hooks_json_wires_it(self):
         with open(os.path.join(BIN, "..", "hooks", "hooks.json"), encoding="utf-8") as f:
             hooks = json.load(f)["hooks"]["PreToolUse"]
-        self.assertEqual([h["matcher"] for h in hooks], ["Agent|Task", "AskUserQuestion", "Bash"])
+        self.assertEqual([h["matcher"] for h in hooks], ["Agent|Task", "AskUserQuestion", "Bash",
+                                                       "mcp__orch__orch_open|mcp__orch__orch_send"])
         self.assertEqual(hooks[0]["hooks"][0]["command"], '"${CLAUDE_PLUGIN_ROOT}/bin/orch" hook tier')
 
 

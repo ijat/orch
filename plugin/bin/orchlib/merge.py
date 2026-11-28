@@ -15,7 +15,7 @@ from . import flow
 from . import journal as jr
 from . import policy as pol
 from . import status as st
-from .paths import OrchError, TaskLock, agent_key, refresh_index, task_names, warn_stderr, write_atomic, require_write_allowed, now
+from .paths import OrchError, TaskLock, agent_key, refresh_index, sweep_links, task_names, warn_stderr, write_atomic, require_write_allowed, now
 
 # -- git layer -----------------------------------------------------------------------------------
 
@@ -625,10 +625,30 @@ def journal_cond(ctx):
     return Cond(0, "journal", True, "readable")
 
 
-def evaluate(ctx, recheck_ok):
+def cond_clash_check(ctx, check_id):
+    """Row 11 (D7). While project agents are on in this process: a clear (or overridden) clash check for (the main
+    checkout, merge, this branch), at most 10 minutes old. Off: ok, and the id is ignored. Lock order: this takes
+    pa_store.lock() inside the TaskLock(task_dir) of the caller; no code path takes them the other way round."""
+    from . import pa_check, pa_gate, pa_store, settings    # pa_check imports project_agents, which imports this module
+    if pa_gate.effective(settings.load(), os.environ)[0] == "off":
+        return Cond(11, "clash check", True, "project agents are off")
+    ask = "orch project-agents check ask %s --for merge --branch %s --json" % (shlex.quote(ctx.repo), shlex.quote(ctx.branch))
+    if check_id is None:
+        return Cond(11, "clash check", False, "pass --clash-check <id> from: %s" % ask)
+    try:
+        with pa_store.lock():
+            rec = pa_check.consume(check_id, ctx.repo, "merge", {"branch": ctx.branch})
+    except (OrchError, OSError) as exc:
+        return Cond(11, "clash check", False, "%s; to get one run `%s`" % (str(exc).splitlines()[0] if str(exc) else type(exc).__name__, ask))
+    since = pa_store.epoch(rec["overridden_at"] or rec["decided_at"])
+    return Cond(11, "clash check", True, "check %s %s, %d s old" % (
+        check_id, "overridden" if rec["overridden_at"] else "clear", max(0, int(pa_check._now() - since))))
+
+
+def evaluate(ctx, recheck_ok, clash_check=None):
     conds = [journal_cond(ctx), cond_policy(ctx), cond_state(ctx), cond_gate(ctx), cond_code_review(ctx),
              cond_security(ctx), cond_you(ctx), cond_recheck(ctx, recheck_ok), cond_checkouts(ctx), cond_base(ctx),
-             Cond(10, "task branch", True, "%s at %s" % (ctx.branch, ctx.tip[:9]))]
+             Cond(10, "task branch", True, "%s at %s" % (ctx.branch, ctx.tip[:9])), cond_clash_check(ctx, clash_check)]
     return conds
 
 
@@ -700,6 +720,10 @@ def do_cleanup(ctx, sha, warnings):
         r = git(ctx.repo, "worktree", "remove", ctx.wt)
         if r.ok:
             removed = True
+            if os.path.lexists(ctx.wt):             # Git for Windows: the links it leaves (.agent, docs)
+                sweep_links(ctx.wt)
+                if os.path.lexists(ctx.wt):
+                    warnings.append("%s is no longer a worktree but could not be removed" % ctx.wt)
         else:
             ok = False
             warnings.append("worktree not removed: %s" % first_lines(r, 2))
@@ -789,7 +813,7 @@ def cmd_merge(ns, extra):
     task_dir = cli.get_task(ns)
     if ns.check:
         ctx = load(task_dir)
-        conds = evaluate(ctx, ns.recheck_ok)
+        conds = evaluate(ctx, ns.recheck_ok, ns.clash_check)
         print("merge check for %s/%s: %s -> %s (tip %s)" % (task_names(task_dir) + (ctx.branch, ctx.base, ctx.tip[:9])))
         for line in table(conds):
             print(line)
@@ -799,7 +823,7 @@ def cmd_merge(ns, extra):
     require_write_allowed()
     with TaskLock(task_dir):
         ctx = load(task_dir)
-        conds = evaluate(ctx, ns.recheck_ok)
+        conds = evaluate(ctx, ns.recheck_ok, ns.clash_check)
         failed = [c for c in conds if not c.ok]
         if failed:
             raise OrchError("merge refused (%d condition%s):\n%s" % (len(failed), "s" if len(failed) != 1 else "", "\n".join(table(failed))), 2)
@@ -814,8 +838,12 @@ def cmd_merge(ns, extra):
 
 def register(add):
     sp = add("merge", cmd_merge, "guarded merge of the task branch into base (--check: conditions only)")
-    sp.add_argument("--check", action="store_true")
+    sp.add_argument("--check", action="store_true",
+                    help="conditions only; also settles a clash check that is due, which can queue its check-result")
     sp.add_argument("--recheck-ok", dest="recheck_ok", action="store_true")
+    sp.add_argument("--clash-check", dest="clash_check", default=None, metavar="CHECK_ID",
+                    help="a clear clash check (check ask --for merge --branch BRANCH); needed while project agents "
+                         "are on, ignored while off")
 
 
 # -- sha rules for `orch journal` ----------------------------------------------------------------

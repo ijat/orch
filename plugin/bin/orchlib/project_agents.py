@@ -3,18 +3,21 @@
     orch project-agents status [ID]                 one line per record, then the terminal
     orch project-agents list --json                 every record, with what is derived from it
     orch project-agents open REPO [--task KEY] [--for TEXT | --for-file PATH] [--new] [--caller SID]
-    orch project-agents adopt SID [--task KEY] [--caller SID]
+    orch project-agents adopt SID [--task KEY] [--caller SID] [--check CK]
     orch project-agents adopt --confirm --session SID
     orch project-agents adopt --self [--task KEY]
     orch project-agents release ID (--owner SID | --all)
-    orch project-agents close ID [--self | --force]
+    orch project-agents close ID [--self | --force [--check CK]]
     orch project-agents focus ID
-    orch project-agents forget ID
+    orch project-agents forget ID [--check CK]
     orch project-agents report --session SID [--state S] [--question ask|permission --text T] [--reason R]
                                [--user-input] [--compacted]
-    orch project-agents take-task --session SID
+    orch project-agents take-task --session SID [--json]
     orch project-agents send TO (--text TEXT | --file PATH) [--caller SID]
     orch project-agents poll --session SID [--ack SEQ] --json
+    orch project-agents clash REPO --for ACTION (--branch B | --agent ID | --session SID) [--caller SID] --json
+    orch project-agents gate --json
+    orch project-agents check ask|reply|list|override ...   clash checks (pa_check.py)
 
 `list` adds what Claude Code's session files say (sessionfacts.py): "sessions" is `ok` or `unknown`, each agent is
 live or not (null when unknown) and `twin` or not, and "unmanaged" lists the live sessions that are no agent's.
@@ -23,9 +26,15 @@ Neither `list` nor `status`'s records call a terminal.
 `send` queues a message inside a pair only: a main session and an agent it owns or is the root of, or two agents of
 which one owns the other. `poll` hands the receiver one message at a time, until `--ack` of it, and only between
 sessions of the same permission class (prompting or bypassing); anything else stays queued and is listed under `held`.
+A session whose permission mode orch does not know yet writes no message and no first task (D24, exit 2): `poll` could
+never hand it out. `poll --json` also prints "self": the polling session's own record as registry facts, or null.
 A held message waits aside: the next one that may be handed out is, in seq order (the user's ruling Q26). `take-task`
 keeps the same rule for an agent's first task: it is stamped with its opener's class when written, and handed out only
 to a session of that class; otherwise it stays and is held.
+
+While project agents are on, `forget`, `close --force` and `adopt SID` need `--check CK`: a clear (or overridden) clash
+check, at most 10 minutes old, for that repo, action (forget, stop, adopt) and target (pa_check.consume, D10). Off, they
+run as before and a given `--check` is ignored. A clear check lifts no other refusal.
 
 `adopt SID` asks for a session the user opened: it stays `adopting` until that session runs `adopt --confirm` in its
 own tab (`adopt --self` does both). `release --all` gives it back: nothing of it is closed.
@@ -33,24 +42,30 @@ own tab (`adopt --self` does both). `release --all` gives it back: nothing of it
 Locking (D4): every read-modify-write runs under pa_store.lock(), which is never held across `git worktree add`,
 `docs link` or `ctl tab new`. `open` reserves under the lock (phase A), makes the worktree and the tab without it
 (phase B), then finishes or undoes under it (phase C). `close`, `focus`, `adopt --confirm` and `release --all` hold
-it across their bounded `ctl` calls. `poll` reads without it and takes it only to ack and to append notices.
+it across their bounded `ctl` calls. `poll` reads without it and takes it only to ack, to append notices and to settle
+the polling session's own due checks (pa_check.py).
 """
 import json
 import os
 import re
 import secrets
+import shlex
+import signal
 import sys
 import uuid
 
-from . import current, merge, pa_store, pa_worktree, paths, sessionfacts, settings, terminal
+from . import clash, current, merge, pa_check, pa_gate, pa_store, pa_worktree, paths, sessionfacts, settings, terminal
 from .paths import OrchError
 
 DEFAULT_KEY = "general"
 BIN = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # plugin/bin
 PA_EXEC = os.path.join(BIN, "orch-pa-exec")
+# The role text every opened agent starts with (D9): `--append-system-prompt-file` on a new and a resumed launch alike.
+ROLE_FILE = os.path.join(os.path.dirname(BIN), "skills", "project-agents", "agent.md")
 DATA_ROOT_VARS = ("ORCH_DIR", "ORCH_DATA")
 TAB_ID_RE = re.compile(r"0|[1-9][0-9]{0,19}")    # the plain decimal Luneterm gives a tab
 OFF_MESSAGE = "project agents are off: orch setting set project_agents auto"
+NO_TERMINAL_MESSAGE = "project agents work only in a supported terminal (Luneterm): %s"
 
 
 # -- list and status ---------------------------------------------------------------------------------------------
@@ -126,8 +141,32 @@ def _caller(ns):
 
 
 def _require_on():
-    if settings.get("project_agents") == "off":
-        raise OrchError(OFF_MESSAGE, 2)
+    """Exit 2 unless project agents are on: the setting is not `off` and this process runs in a supported terminal
+    (pa_gate.effective, the rule the hooks and the mod's gate verb use too)."""
+    value, why, detail = pa_gate.effective(settings.load(), os.environ)
+    if value == "off":
+        raise OrchError(OFF_MESSAGE if why == "setting" else NO_TERMINAL_MESSAGE % detail, 2)
+
+
+def _gate_on():
+    """True while project agents are on (read once per call, as _require_on reads it)."""
+    return pa_gate.effective(settings.load(), os.environ)[0] != "off"
+
+
+def _need_check(on, check_id, repo, action, flag, value):
+    """D10: while the gate is `on`, the verb needs a clear (or overridden) clash check for (repo, action, target);
+    exit 2 with the reason and the command that asks one. Call it under pa_store.lock(), after the record is loaded and
+    before the first write; off, it does nothing and a given check is ignored."""
+    if not on:
+        return
+    ask = "orch project-agents check ask %s --for %s %s %s --json" % (
+        shlex.quote(repo), action, flag, shlex.quote(value))
+    if check_id is None:
+        raise OrchError("this needs a clear clash check: run `%s`, then pass --check <id>" % ask, 2)
+    try:
+        pa_check.consume(check_id, repo, action, {flag[2:]: value})
+    except OrchError as exc:
+        raise OrchError("%s; to get one run `%s`" % (exc, ask), 2)
 
 
 def _main_checkout(path):
@@ -267,15 +306,22 @@ def _driver():
     return drv
 
 
+def _role_file():
+    """ROLE_FILE when it is a readable regular file, else exit 2: `open` makes nothing without the role text."""
+    if not os.path.isfile(ROLE_FILE) or not os.access(ROLE_FILE, os.R_OK):
+        raise OrchError("orch's role text for project agents is missing (%s); nothing opened" % ROLE_FILE, 2)
+    return ROLE_FILE
+
+
 def launch_argv(python, claude, agent_id, session_args, env=None):
     """The tab's argument list (D2'/D3): orch's launcher, the marker, the data-root variables the caller has set, then
-    `claude` with `session_args`. Never a shell string, a positional prompt or task text."""
+    `claude` with `session_args` and the role file. Never a shell string, a positional prompt or task text."""
     env = os.environ if env is None else env
     argv = [python, "-I", PA_EXEC, "--agent", agent_id]
     for name in DATA_ROOT_VARS:
         if env.get(name):
             argv += ["--env", "%s=%s" % (name, env[name])]
-    return argv + ["--", claude] + list(session_args)
+    return argv + ["--", claude] + list(session_args) + ["--append-system-prompt-file", ROLE_FILE]
 
 
 def _owner_entry(caller, my_repo, me):
@@ -471,8 +517,11 @@ def cmd_open(ns):
     if not pa_store.is_key(key):
         raise OrchError("not a task key ([a-z0-9][a-z0-9-]{0,47}): %.80r" % (key,), 2)
     text = _read_for(ns)
+    if text:    # D24: before the reservation, the owner edge, the worktree, the tab and the task file
+        pa_store.require_known_class(caller)
     drv = _driver()
     python, claude = _executables()
+    _role_file()
     um_before = None
     if not ns.new:    # outside the lock: this reads the session files and runs git
         um_before = sessionfacts.unmanaged_in_main_checkout(repo, pa_store.load_records()[0])
@@ -590,7 +639,7 @@ def _adopted_record(repo, key, session_id, cwd):
             "close_blocked": None}
 
 
-def _adopt_other(caller, session_id, key):
+def _adopt_other(caller, session_id, key, check_id):
     if not pa_store.is_uuid(session_id):
         raise OrchError("not a session id (a UUID): %.80r" % (session_id,), 2)
     if session_id == caller:
@@ -611,6 +660,8 @@ def _adopt_other(caller, session_id, key):
         root = roots[0]
         if not isinstance(root.get("repo_root"), str):
             raise OrchError("the caller's chain has no root repo; nothing adopted", 2)
+        _need_check(True, check_id, repo, "adopt", "--session", session_id)    # D10; plain adopt runs only while on
+        pa_store.require_known_class(caller)    # D24: before the record is written
         rec = _adopted_record(repo, key, session_id, cwd)
         rec["root"] = {"session_id": root["session_id"], "repo_root": root["repo_root"]}
         rec["terminal"]["group"] = _group_name(rec["root"])
@@ -677,7 +728,7 @@ def cmd_adopt(ns):
     key = DEFAULT_KEY if ns.task is None else ns.task
     if not pa_store.is_key(key):
         raise OrchError("not a task key ([a-z0-9][a-z0-9-]{0,47}): %.80r" % (key,), 2)
-    return _adopt_self(caller, key) if ns.self else _adopt_other(caller, ns.session_id, key)
+    return _adopt_self(caller, key) if ns.self else _adopt_other(caller, ns.session_id, key, ns.check)
 
 
 def _restore_group(drv, rec):
@@ -752,8 +803,13 @@ def _live(facts, session_id):
 
 
 def cmd_close(ns):
+    if ns.self and hasattr(signal, "SIGHUP"):
+        # D7 (2): the tab close below hangs up this very process; ignore SIGHUP for the rest of the run so it still
+        # reaches _finish_close. Windows has no SIGHUP, so nothing changes there.
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
     facts = sessionfacts.read()    # outside the lock: it runs `ps`
     drv = terminal.driver(os.environ)
+    gate = _gate_on()    # D10: --force, or a plain close of a busy record, is a stop and needs a check
     with pa_store.lock():
         records = pa_store.load_records()[0]
         rec = records.get(ns.id) if pa_store.is_agent_id(ns.id) else None
@@ -764,6 +820,8 @@ def cmd_close(ns):
         busy = [d["id"] for d in pa_store.descendants(records, rec) if pa_store.busy(d)]
         if busy and not ns.force:
             raise OrchError("%s has busy agents below it: %s" % (rec["id"], ", ".join(busy)), 2)
+        on = gate and (ns.force or (not ns.self and pa_store.busy(rec)))
+        _need_check(on, ns.check, rec["repo_root"], "stop", "--agent", rec["id"])
         term = rec["terminal"]
         if ns.self:
             if rec["origin"] == "adopted" and rec["served_at"] is None:
@@ -815,10 +873,12 @@ def cmd_focus(ns):
 # -- forget ------------------------------------------------------------------------------------------------------
 
 def cmd_forget(ns):
+    on = _gate_on()
     with pa_store.lock():
         rec = _load(ns.id)
         if rec["state"] != "closed":
             raise OrchError("%s is not closed; close it first" % rec["id"], 2)
+        _need_check(on, ns.check, rec["repo_root"], "forget", "--agent", rec["id"])
         reason = pa_worktree.check_forget(rec) or pa_worktree.remove(rec)
         if reason is not None:
             raise OrchError("%s not forgotten: %s" % (rec["id"], reason), 2)
@@ -860,6 +920,8 @@ def cmd_report(ns):
         rec = _session_record(records, ns.session)
         if rec["state"] == "closed" and (state != "closed" or ns.user_input or ns.compacted):
             raise OrchError("%s is closed; it takes only --state closed" % rec["id"], 2)
+        if rec["state"] == "closed":
+            return 0    # D7 (1): a second closed report keeps the first closed_reason
         now = pa_store.timestamp()
         if ns.user_input:
             rec["user_input_at"] = now
@@ -888,8 +950,12 @@ def cmd_report(ns):
                                   "%s: %s" % (ns.question, asked))
             sender = {"session_id": rec["session_id"], "agent_id": rec["id"], "name": rec["name"]}
             text = "%s is asking (%s): %s" % (rec["name"], ns.question, asked)
-            for sid in dict.fromkeys(o["session_id"] for o in rec["owners"]):
-                pa_store.queue_message(sid, sender, "message", text)
+            if pa_store.session_class(rec["session_id"]) is None:    # D24: the roots keep the notice
+                sys.stderr.write("orch: %s's question was not sent to its owners: this session's permission mode is "
+                                 "not known to orch yet\n" % rec["id"])
+            else:
+                for sid in dict.fromkeys(o["session_id"] for o in rec["owners"]):
+                    pa_store.queue_message(sid, sender, "message", text)
     return 0
 
 
@@ -922,7 +988,10 @@ def cmd_take_task(ns):
         sys.stderr.write("orch: %s's first task is held (%s); it stays for a later take-task\n"
                          % (rec["id"], TASK_HELD[reason]))
         return 0
-    sys.stdout.write(task["text"])
+    if ns.json:    # the mod re-checks the stamped class against the session's mode when the prompt is submitted (S1)
+        print(json.dumps({"text": task["text"], "class": task["class"]}, separators=(",", ":")))
+    else:
+        sys.stdout.write(task["text"])
     return 0
 
 
@@ -964,13 +1033,15 @@ def cmd_send(ns):
     return 0
 
 
-def _sorted(session_id, rec, facts, pending):
-    """(the messages poll may hand out now, in seq order; [(message, reason)] for the ones it holds)."""
+def _sorted(session_id, rec, facts, pending, mine=False):
+    """(the messages poll may hand out now, in seq order; [(message, reason)] for the ones it holds). `mine`: the
+    session's class as the caller read it (None when unknown); read here when not given."""
     if facts.state == sessionfacts.OK and session_id in facts.twins:
         return [], [(m, "twin") for m in pending]
     if rec and rec["state"] == "closed":    # a closed agent's messages wait for its reopen
         return [], []
-    mine = pa_store.session_class(session_id)
+    if mine is False:
+        mine = pa_store.session_class(session_id)
     deliverable, held = [], []
     for msg in pending:
         reason = _hold_reason(mine, msg)
@@ -1043,6 +1114,18 @@ def _notify_held(records, session_id, rec, held):
                                   "held", rec["id"] if rec else None, receiver if rec else "", text, dedupe=True)
 
 
+def _self_facts(records, rec, cls):
+    """D6: the polling session's own record as registry facts only, or None when no record names it. `cls`: its class as
+    poll read it."""
+    if rec is None:
+        return None
+    return {"id": rec["id"], "state": rec["state"], "shown": pa_store.shown_state(rec), "origin": rec["origin"],
+            "task": os.path.lexists(pa_store.task_path(rec["id"])), "class": cls,
+            "busy": any(pa_store.busy(d) for d in pa_store.descendants(records, rec)),
+            "served": rec["served_at"] is not None,
+            "owners": [{"session_id": o["session_id"], "agent_id": o["agent_id"]} for o in rec["owners"]]}
+
+
 def cmd_poll(ns):
     session_id = ns.session
     if not pa_store.is_uuid(session_id):
@@ -1050,20 +1133,54 @@ def cmd_poll(ns):
     facts = sessionfacts.read()    # outside the lock: it runs `ps`
     if ns.ack is not None:
         _ack(session_id, ns.ack, facts)
+    pa_check.settle_for_poll(session_id)    # its own due checks first, so their check-result goes out in this poll
     records = pa_store.load_records()[0]
     rec = _by_session(records, session_id)
     pending = pa_store.pending_messages(session_id)
-    deliverable, held = _sorted(session_id, rec, facts, pending)
+    # One read of the mode file serves the judgement, `self.class` and `mode`: the mod's delivery check (S1) lets a prompt in
+    # only when `mode` is the one the engine reported for it, so the answer it gets was judged on that very mode.
+    mode = pa_store.session_mode(session_id)
+    mine = pa_store.CLASSES.get(mode)
+    deliverable, held = _sorted(session_id, rec, facts, pending, mine)
     if facts.state == sessionfacts.OK and session_id in facts.twins:    # said even with nothing queued, as before
         _notify(_roots_of(records, session_id), "twin", rec,
                 "two live processes use session %s; orch delivers nothing to it" % session_id)
     elif held:
         _notify_held(records, session_id, rec, held)
     out = {"inbox": deliverable[:1], "notices": pa_store.read_notices(session_id),
-           "held": [_held(m, reason) for m, reason in held]}
+           "held": [_held(m, reason) for m, reason in held], "self": _self_facts(records, rec, mine),
+           "mode": mode}
     if facts.state != sessionfacts.OK:
         out["sessions"] = facts.state    # no twin check was possible
     print(json.dumps(out, separators=(",", ":")))
+    return 0
+
+
+def cmd_gate(ns):
+    """The effective value of `project_agents` in this process's environment (pa_gate.effective), with its parts: the
+    setting before the terminal rule, whether settings.json holds a value for it, and the terminal. It reads the
+    settings file and the environment only: no `ctl` call, no `ps`, no registry read, nothing written."""
+    stored = settings.load(warn=False)
+    value, why, detail = pa_gate.effective(stored, os.environ)
+    setting, was_stored = pa_gate.stored_value(stored)
+    problem = pa_gate.terminal_problem(os.environ)
+    print(json.dumps({"v": 1, "value": value, "setting": setting, "stored": was_stored,
+                      "terminal": "luneterm" if problem is None else None, "why": why, "detail": detail},
+                     separators=(",", ":")))
+    return 0
+
+
+# -- clash ---------------------------------------------------------------------------------------------------------
+
+def cmd_clash(ns):
+    """The clash facts for one action (clash.py); reads only, works whatever the gate."""
+    repo = _main_checkout(ns.repo)
+    target = clash.parse_target(ns.action, ns.branch, ns.agent, ns.session)
+    asker = ns.caller if ns.caller is not None else os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if ns.caller is not None and not pa_store.is_uuid(ns.caller):
+        raise OrchError("not a session id (a UUID): %.80r" % (ns.caller,), 2)
+    print(json.dumps(clash.facts(repo, ns.action, target, asker if pa_store.is_uuid(asker) else None),
+                     separators=(",", ":")))
     return 0
 
 
@@ -1076,7 +1193,7 @@ def cmd_project_agents(ns, extra):
 def register(add):
     sp = add("project-agents", cmd_project_agents,
              "sessions orch runs in other repos: status | list | open | adopt | release | close | focus | forget | "
-             "report | take-task | send | poll")
+             "report | take-task | send | clash | check | poll")
     verbs = sp.add_subparsers(dest="verb", metavar="VERB", parser_class=type(sp))
     verbs.required = True
 
@@ -1102,6 +1219,9 @@ def register(add):
     how = p.add_mutually_exclusive_group()
     how.add_argument("--self", action="store_true")
     how.add_argument("--force", action="store_true")
+    p.add_argument("--check", default=None, metavar="CHECK_ID",
+                   help="a clear clash check (check ask --for stop --agent ID); needed for --force, or a close of a busy agent, while "
+                        "project agents are on, ignored while off")
 
     p = verb("adopt", cmd_adopt, "manage a session the user opened")
     p.add_argument("session_id", nargs="?", default=None, metavar="SESSION_ID")
@@ -1111,6 +1231,9 @@ def register(add):
     p.add_argument("--session", default=None, metavar="SESSION_ID")
     p.add_argument("--task", default=None, metavar="KEY")
     p.add_argument("--caller", default=None, metavar="SESSION_ID")
+    p.add_argument("--check", default=None, metavar="CHECK_ID",
+                   help="a clear clash check (check ask --for adopt --session SID); needed for adopt SESSION_ID "
+                        "while project agents are on, ignored while off")
 
     p = verb("release", cmd_release, "drop one owner of an agent, or give an adopted session back")
     p.add_argument("id", metavar="ID")
@@ -1119,7 +1242,11 @@ def register(add):
     what.add_argument("--all", action="store_true")
 
     verb("focus", cmd_focus, "bring an agent's tab to the front").add_argument("id", metavar="ID")
-    verb("forget", cmd_forget, "remove a closed agent's record, worktree and branch").add_argument("id", metavar="ID")
+    p = verb("forget", cmd_forget, "remove a closed agent's record, worktree and branch")
+    p.add_argument("id", metavar="ID")
+    p.add_argument("--check", default=None, metavar="CHECK_ID",
+                   help="a clear clash check (check ask --for forget --agent ID); needed while project agents are "
+                        "on, ignored while off")
 
     p = verb("report", cmd_report, "an agent's own session reports its state")
     p.add_argument("--session", required=True, metavar="SESSION_ID")
@@ -1132,6 +1259,7 @@ def register(add):
 
     p = verb("take-task", cmd_take_task, "print an agent's first task once, to a session of its opener's class")
     p.add_argument("--session", required=True, metavar="SESSION_ID")
+    p.add_argument("--json", action="store_true", help='print {"text", "class"}: the opener\'s class stamp with the text')
 
     p = verb("send", cmd_send, "queue a message for an agent or its main session")
     p.add_argument("to", metavar="TO")
@@ -1139,6 +1267,20 @@ def register(add):
     body.add_argument("--text", default=None)
     body.add_argument("--file", default=None, metavar="PATH")
     p.add_argument("--caller", default=None, metavar="SESSION_ID")
+
+    p = verb("gate", cmd_gate, "whether project agents are on here, and why not, as JSON")
+    p.add_argument("--json", action="store_true", required=True)
+
+    p = verb("clash", cmd_clash, "who an action (merge, push, forget, stop, adopt) could hurt, as JSON; reads only")
+    p.add_argument("repo", metavar="REPO")
+    p.add_argument("--for", dest="action", required=True, choices=clash.ACTIONS)
+    p.add_argument("--branch", default=None, metavar="BRANCH")
+    p.add_argument("--agent", default=None, metavar="AGENT_ID")
+    p.add_argument("--session", default=None, metavar="SESSION_ID")
+    p.add_argument("--caller", default=None, metavar="SESSION_ID")
+    p.add_argument("--json", action="store_true", required=True)
+
+    pa_check.register(verb)
 
     p = verb("poll", cmd_poll, "a session's next message and its notices, as JSON")
     p.add_argument("--session", required=True, metavar="SESSION_ID")

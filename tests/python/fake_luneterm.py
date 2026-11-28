@@ -12,6 +12,8 @@ FAKE_LUNETERM_TIMES    each call's {"ppid", "argv", "start", "end"} (time.time()
                        appended as one JSON line when the call ends
 FAKE_LUNETERM_CONTROL  "off": every command but `status` exits 3
 FAKE_LUNETERM_DELAY    seconds slept before the call acts
+FAKE_LUNETERM_HUP_PARENT  set: a `tab close` hangs up the process that called it (as a closing tab hangs up its own
+                       shell's children), after acting and before it answers
 FAKE_LUNETERM_BAD      exit:<n>   fail with exit n and a two-line stderr
                        duplicate | two | array | text | empty | non-utf8 | huge | bool-id | other-id | instance
                                   act, then print the answer spoiled that way
@@ -19,6 +21,7 @@ FAKE_LUNETERM_BAD      exit:<n>   fail with exit n and a two-line stderr
 import json
 import os
 import re
+import signal
 import sys
 import time
 import unicodedata
@@ -221,7 +224,12 @@ def answer(argv):
             return int(bad[len("exit:"):])
         if argv[:1] != ["ctl"]:
             usage()
-        sys.stdout.buffer.write(spoil(run(argv[1:]), bad))
+        answer_bytes = spoil(run(argv[1:]), bad)
+        if (os.environ.get("FAKE_LUNETERM_HUP_PARENT") and argv[:3] == ["ctl", "tab", "close"]
+                and hasattr(signal, "SIGHUP")):
+            os.kill(os.getppid(), signal.SIGHUP)
+            time.sleep(0.3)
+        sys.stdout.buffer.write(answer_bytes)
         return 0
     except Fail as exc:
         sys.stderr.write("luneterm: %s\n" % exc)

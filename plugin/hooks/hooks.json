@@ -30,6 +30,15 @@
             "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/orch\" hook git-guard"
           }
         ]
+      },
+      {
+        "matcher": "mcp__orch__orch_open|mcp__orch__orch_send",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/orch\" hook project-agents"
+          }
+        ]
       }
     ],
     "PostToolUse": [

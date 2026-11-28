@@ -43,15 +43,17 @@ def _entry(path):
         return None
 
 
-def read():
+def read(timeout=None):
     """The live sessions. An entry with `startedAt` is live only while its pid's process started by then (pid reuse);
-    one without it, while its pid is."""
+    one without it, while its pid is. `timeout` (seconds) bounds the one `ps` run; None keeps usage.proc_starts's own
+    limit. A `ps` that times out reads as unusable, so the pids are judged as alive as they are."""
     folder = os.path.join(usage.home_dir(), "sessions")
     paths = sorted(glob.glob(os.path.join(glob.escape(folder), "*.json")))
     found = [e for e in map(_entry, paths) if e is not None]
     if not found:
         return Facts(UNKNOWN, (), frozenset())
-    starts = usage.proc_starts([entry.pid for entry, started in found if started is not None])
+    pids = [entry.pid for entry, started in found if started is not None]
+    starts = usage.proc_starts(pids) if timeout is None else usage.proc_starts(pids, timeout=timeout)
     live = []
     for entry, started in found:
         if started is not None and starts is not None:
@@ -60,10 +62,10 @@ def read():
             alive = usage.pid_alive(entry.pid)
         if alive:
             live.append(entry)
-    pids = {}
+    by_session = {}
     for entry in live:
-        pids.setdefault(entry.session_id, set()).add(entry.pid)
-    return Facts(OK, tuple(live), frozenset(s for s, found_in in pids.items() if len(found_in) > 1))
+        by_session.setdefault(entry.session_id, set()).add(entry.pid)
+    return Facts(OK, tuple(live), frozenset(s for s, found_in in by_session.items() if len(found_in) > 1))
 
 
 def _listing(entries, records):

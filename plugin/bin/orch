@@ -81,6 +81,14 @@ if sys.argv[1:3] == ["hook", "git-guard"]:  # PreToolUse hook on the Bash tool: 
     from orchlib.gitguard import run  # noqa: E402
     sys.exit(run())
 
+if sys.argv[1:3] == ["hook", "project-agents"]:  # PreToolUse hook on orch's two session tools: same early path
+    from orchlib.pa_gate import run  # noqa: E402
+    sys.exit(run())
+
+if sys.argv[1:3] == ["hook", "mode"]:  # the project-agents mod's mode writer (note_mode): same early path
+    from orchlib.pa_gate import mode_run  # noqa: E402
+    sys.exit(mode_run())
+
 from orchlib.cli import main  # noqa: E402
 
 if __name__ == "__main__":

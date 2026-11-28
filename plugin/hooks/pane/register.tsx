@@ -15,6 +15,7 @@ import {
   COMPACT_SEND_NOTE, COMPACT_TOOL, COMPACT_TOOL_FULL, COMPACT_WAKE_TEXT, busyReason,
 } from './lib'
 import type { ItemState, MdLine, MemoryState } from './lib'
+import { noteTurnEnd } from '../pa/register'
 import { ensureLoaded, formatRow, pillsRow, pressFormat, pressPills, pressSetting, settingRows } from '../ui/format-view'
 
 const PANE = 'orch-pane'
@@ -1305,6 +1306,7 @@ export const registerPane: Register = on => {
   })
 
   on('turn.complete', async ($, e, next) => {
+    if (e.agentId === undefined) noteTurnEnd($) // the project-agents mod's idle check (pa/register.tsx)
     const done = await next(e)
     void refreshIfOpen($)
     // A subagent's own turn.complete carries its agentId; only the main loop's end runs a requested compaction.

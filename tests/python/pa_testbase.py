@@ -142,6 +142,20 @@ class PABase(core.Base):
             fh.write(b"#!" + os.fsencode(sys.executable) + b"\n" + body)
         os.chmod(self.luneterm, 0o755)
 
+    def check_args(self, action, flag, value, repo, caller=None, override=False):
+        """["--check", id] of a clash check asked through the CLI. The scene must leave nobody affected (clear), or
+        `override` takes the check past its clash the way the user's own press does."""
+        import json
+        caller = caller or uid(9000)
+        out, _ = self.ok("project-agents", "check", "ask", repo, "--for", action, flag, value, "--caller", caller,
+                         "--json")
+        got = json.loads(out)
+        if override:
+            self.ok("project-agents", "check", "override", got["id"], "--caller", caller)
+        else:
+            self.assertEqual(got["state"], "clear", out)
+        return ["--check", got["id"]]
+
     def need_fake(self):
         """Skip a test that runs the fake `luneterm` where there is none to run."""
         if not os.path.isfile(self.luneterm):

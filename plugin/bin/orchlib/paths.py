@@ -133,6 +133,23 @@ def remove_link(path):
         os.rmdir(path)         # a directory link on Windows: RemoveDirectory removes the link, not the target
 
 
+def sweep_links(folder):
+    """Take away the directory links under `folder`, never what they point at, and the folders that leaves empty. A
+    file stays, and so does every folder above it."""
+    if is_link(folder):
+        return
+    try:
+        for name in os.listdir(folder):
+            path = os.path.join(folder, name)
+            if is_link(path):
+                remove_link(path)
+            elif os.path.isdir(path):
+                sweep_links(path)
+        os.rmdir(folder)
+    except OSError:
+        pass
+
+
 class OrchError(Exception):
     """An error with an exit code: 1 usage/validation, 2 refused, 3 internal."""
 

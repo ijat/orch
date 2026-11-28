@@ -385,9 +385,9 @@ class TestLeftovers(WorktreeBase):
     def test_a_folder_that_is_itself_a_link_is_not_entered(self):
         other = os.path.join(self.tmp, "other")
         os.makedirs(os.path.join(other, "empty"))
-        pa_worktree._sweep_links(self.path)
+        paths.sweep_links(self.path)
         paths.link_dir(other, self.path)
-        pa_worktree._sweep_links(self.path)
+        paths.sweep_links(self.path)
         self.assertTrue(os.path.isdir(os.path.join(other, "empty")))
         self.assertTrue(paths.is_link(self.path))
 

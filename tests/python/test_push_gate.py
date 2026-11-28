@@ -50,9 +50,18 @@ class GateBase(base.PABase):
         return subprocess.run([sys.executable, LAUNCHER, "hook", which], input=data, capture_output=True,
                               encoding="utf-8", errors="replace", env=env, cwd=self.tmp)
 
-    def asked(self, res):
+    def asked(self, res, facts=False):
+        """The push ask; with `facts` (the gate is on) its reason is today's text plus the clash facts (D8)."""
         self.assertEqual((res.returncode, res.stderr), (0, ""))
-        self.assertEqual(json.loads(res.stdout), ANSWER)
+        got = json.loads(res.stdout)
+        if not facts:
+            self.assertEqual(got, ANSWER)
+            return
+        out, want = got["hookSpecificOutput"], ANSWER["hookSpecificOutput"]
+        self.assertEqual({k: v for k, v in out.items() if k != "permissionDecisionReason"},
+                         {k: v for k, v in want.items() if k != "permissionDecisionReason"})
+        self.assertTrue(out["permissionDecisionReason"].startswith(want["permissionDecisionReason"] + " Clash facts"),
+                        out["permissionDecisionReason"])
 
     def silent(self, res):
         self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "", ""))
@@ -154,7 +163,7 @@ class Signals(GateBase):
     def test_the_setting_is_not_consulted(self):
         for value in ("off", "offer", "auto"):
             self.ok("setting", "set", "project_agents", value)
-            self.asked(self.hook(bash(), marker=aid(1)))
+            self.asked(self.hook(bash(), marker=aid(1)), facts=value != "off")    # on: the facts are added
 
     def test_an_agent_docs_refusal_wins(self):
         self.ok("setting", "set", "agent_docs", "on")
@@ -298,7 +307,7 @@ class ModeNotes(GateBase):
 
     def test_a_note_never_changes_the_push_answer(self):
         self.put(record(1))
-        self.asked(self.hook(bash(permission_mode="auto")))
+        self.asked(self.hook(bash(permission_mode="auto")), facts=True)    # the gate is on here
         self.assertEqual(self.stat()[0], b"auto\n")
 
 
