@@ -4,11 +4,12 @@ the reopen case runs against temp repos and the fake `luneterm`."""
 import json
 import os
 import unittest
+from unittest import mock
 
 from pa_testbase import PABase, aid, owner, record, uid
 from test_project_agents import Env
 
-from orchlib import pa_gate
+from orchlib import pa_check, pa_gate
 from orchlib import pa_store as store
 
 MAIN = uid(1)
@@ -258,6 +259,24 @@ class TestPoll(Hand):
         self.assertEqual(self.poll(A, "--ack", "2")["inbox"], [])
         self.assertEqual(self.poll(A, "--ack", "7")["inbox"], [])
         self.assertEqual(self.send(aid(1), MAIN)["seq"], 3)    # never reused
+
+    def test_a_poll_with_no_due_check_of_its_own_takes_no_extra_lock(self):
+        """M4 step 2: poll settles only the polling session's own due checks, and takes the lock only for one."""
+        self.tree()
+        self.modes(MAIN, A)
+
+        def check(n, by, unknown):
+            return {"v": 1, "id": "ck-%012x" % n, "by": by, "repo": self.tmp, "action": "merge",
+                    "target": {"branch": "feat"}, "unknown": unknown, "affected": [], "blockers": [],
+                    "asked": [{"session_id": A, "at": store.timestamp(), "reply": None, "reply_at": None}],
+                    "state": "open", "created": store.timestamp(), "decided_at": None, "overridden_at": None,
+                    "overridden_by": None}
+        with store.lock():
+            pa_check.write_check(check(1, MAIN, []))                                      # MAIN's, not due
+            pa_check.write_check(check(2, OTHER_MAIN, [{"kind": "git", "id": "", "why": "x"}]))    # due, not MAIN's
+        with mock.patch.object(store, "lock", side_effect=AssertionError("lock taken")):
+            self.assertEqual(self.poll(MAIN)["inbox"], [])
+        self.assertEqual([pa_check.read_check("ck-%012x" % n)["state"] for n in (1, 2)], ["open", "open"])
 
     def test_served_at_follows_message_and_task_only(self):
         self.tree()

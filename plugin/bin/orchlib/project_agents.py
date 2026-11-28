@@ -17,6 +17,7 @@
     orch project-agents poll --session SID [--ack SEQ] --json
     orch project-agents clash REPO --for ACTION (--branch B | --agent ID | --session SID) [--caller SID] --json
     orch project-agents gate --json
+    orch project-agents check ask|reply|list|override ...   clash checks (pa_check.py)
 
 `list` adds what Claude Code's session files say (sessionfacts.py): "sessions" is `ok` or `unknown`, each agent is
 live or not (null when unknown) and `twin` or not, and "unmanaged" lists the live sessions that are no agent's.
@@ -37,7 +38,8 @@ own tab (`adopt --self` does both). `release --all` gives it back: nothing of it
 Locking (D4): every read-modify-write runs under pa_store.lock(), which is never held across `git worktree add`,
 `docs link` or `ctl tab new`. `open` reserves under the lock (phase A), makes the worktree and the tab without it
 (phase B), then finishes or undoes under it (phase C). `close`, `focus`, `adopt --confirm` and `release --all` hold
-it across their bounded `ctl` calls. `poll` reads without it and takes it only to ack and to append notices.
+it across their bounded `ctl` calls. `poll` reads without it and takes it only to ack, to append notices and to settle
+the polling session's own due checks (pa_check.py).
 """
 import json
 import os
@@ -47,7 +49,7 @@ import signal
 import sys
 import uuid
 
-from . import clash, current, merge, pa_gate, pa_store, pa_worktree, paths, sessionfacts, settings, terminal
+from . import clash, current, merge, pa_check, pa_gate, pa_store, pa_worktree, paths, sessionfacts, settings, terminal
 from .paths import OrchError
 
 DEFAULT_KEY = "general"
@@ -1099,6 +1101,7 @@ def cmd_poll(ns):
     facts = sessionfacts.read()    # outside the lock: it runs `ps`
     if ns.ack is not None:
         _ack(session_id, ns.ack, facts)
+    pa_check.settle_for_poll(session_id)    # its own due checks first, so their check-result goes out in this poll
     records = pa_store.load_records()[0]
     rec = _by_session(records, session_id)
     pending = pa_store.pending_messages(session_id)
@@ -1158,7 +1161,7 @@ def cmd_project_agents(ns, extra):
 def register(add):
     sp = add("project-agents", cmd_project_agents,
              "sessions orch runs in other repos: status | list | open | adopt | release | close | focus | forget | "
-             "report | take-task | send | clash | poll")
+             "report | take-task | send | clash | check | poll")
     verbs = sp.add_subparsers(dest="verb", metavar="VERB", parser_class=type(sp))
     verbs.required = True
 
@@ -1234,6 +1237,8 @@ def register(add):
     p.add_argument("--session", default=None, metavar="SESSION_ID")
     p.add_argument("--caller", default=None, metavar="SESSION_ID")
     p.add_argument("--json", action="store_true", required=True)
+
+    pa_check.register(verb)
 
     p = verb("poll", cmd_poll, "a session's next message and its notices, as JSON")
     p.add_argument("--session", required=True, metavar="SESSION_ID")
