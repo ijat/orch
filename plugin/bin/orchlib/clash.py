@@ -125,7 +125,13 @@ class _Gather(object):
             self.checkouts = found
 
     def load_sessions(self):
-        facts = sessionfacts.read()
+        if self.deadline is None:
+            facts = sessionfacts.read()
+        else:    # the one `ps` run gets what is left of the time, as a git call does
+            left = self.deadline - time.monotonic()
+            if left <= DEADLINE_MARGIN:
+                raise _Stop()
+            facts = sessionfacts.read(timeout=left)
         if facts.state != sessionfacts.OK:
             self.unk("sessions", "", "cannot read Claude Code's session files")
             return
@@ -394,3 +400,67 @@ def facts(repo, action, target, asker, deadline=None):
     if not isinstance(target, dict) or list(target) != [TARGET_KEY[action]]:
         raise OrchError("%s takes exactly --%s" % (action, TARGET_KEY[action]), 2)
     return _Gather(repo, action, target, asker, deadline).run()
+
+
+# -- the push dialog's line (D8) -------------------------------------------------------------------------------------
+
+HOOK_LINE_LIMIT = 500
+
+
+def _locate(g, cwd):
+    """(main checkout, branch checked out at `cwd`, None), or (None, None, why) when `cwd` is in no ordinary checkout
+    with a branch or git cannot tell. Raises _Stop at the deadline."""
+    res = g.git(cwd, "rev-parse", "--git-common-dir")
+    if res is None:
+        return None, None, "; ".join(u["why"] for u in g.unknown) or "git could not tell"
+    common = os.path.realpath(os.path.join(cwd, res.text))
+    if os.path.basename(common) != ".git":
+        return None, None, "not an ordinary git checkout"
+    res = g.git(cwd, "symbolic-ref", "-q", "HEAD", ok=(0, 1))
+    if res is None:
+        return None, None, "; ".join(u["why"] for u in g.unknown) or "git could not tell"
+    if res.rc == 1 or not res.text.startswith("refs/heads/"):
+        return None, None, "no branch is checked out here"
+    return os.path.dirname(common), res.text[len("refs/heads/"):], None
+
+
+def _describe(got, branch):
+    sessions = [e["name"] or e["id"][:8] for e in got["affected"] if e["kind"] == "session"]
+    tasks = [e["id"] for e in got["affected"] if e["kind"] == "task"]
+    blockers = [e["why"] for e in got["affected"] if e["kind"] == "repo"]
+    parts = []
+    if sessions:
+        parts.append("other live session(s) there: %s" % ", ".join(sessions))
+    if tasks:
+        parts.append("orch task(s): %s" % ", ".join(tasks))
+    if blockers:
+        parts.append("blocked: %s" % "; ".join(blockers))
+    return "; ".join(parts) or "no other live session or orch task found for %s" % branch
+
+
+def hook_line(cwd, asker, deadline):
+    """What the push dialog adds while project agents are on: " Clash facts: <line>" for the branch checked out at
+    `cwd`, or " Clash facts unknown: <why>" when `deadline` (a time.monotonic() value) is reached, git or the facts
+    fail, or no branch is checked out. At most HOOK_LINE_LIMIT characters, cleaned. Never raises."""
+    try:
+        g = _Gather(cwd, "push", {"branch": ""}, asker, deadline)
+        try:
+            main, branch, why = _locate(g, cwd)
+        except _Stop:
+            main, branch, why = None, None, "time limit"
+        if main is None:
+            text = " Clash facts unknown: %s" % why
+        else:
+            got = facts(main, "push", {"branch": branch}, asker, deadline=deadline)
+            line = _describe(got, _clean(branch, 80))
+            if got["unknown"]:
+                text = " Clash facts unknown: %s" % "; ".join(u["why"] for u in got["unknown"])
+                if got["affected"]:
+                    text += ". Known so far: %s" % line
+            else:
+                text = " Clash facts: %s" % line
+    except OrchError as exc:
+        text = " Clash facts unknown: %s" % exc
+    except BaseException as exc:    # the dialog does not depend on the facts
+        text = " Clash facts unknown: %s" % type(exc).__name__
+    return pa_store.clean_text(text, HOOK_LINE_LIMIT)

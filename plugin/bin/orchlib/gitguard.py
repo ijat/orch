@@ -6,7 +6,9 @@ Reads the PreToolUse JSON on stdin. Exit 2 and one stderr message when blocked, 
 stdout for such a push. The refusals act only when the `agent_docs` setting is `on`, and fail open: unreadable JSON, or
 any surprise, allows the call (the git hooks still check content at commit and push). The push answer reads no setting;
 in a session that has ORCH_PROJECT_AGENT it is also the answer to unreadable input and to any error on its way. It also
-notes the session's permission mode while `project_agents` is not `off`.
+notes the session's permission mode while `project_agents` is not `off`. A command that names `project-agents`, `check`
+and `override` (the way past a clash check) gets an `ask` in every session, whatever the setting (D6); while
+`project_agents` is on, the push `ask` also carries the clash facts of the branch (D8).
 
 The decision is per command line (gitrules.py): a line that runs no git is allowed, except an `AGENTDOCS_ALLOW=`
 assignment and the switch-off commands `orch docs disable` / `orch setting set agent_docs off`, refused anywhere. A line
@@ -91,7 +93,7 @@ def run():
         pass
     try:
         from . import pa_gate
-        answer = pa_gate.push_answer(payload, os.environ)
+        answer = pa_gate.bash_answer(payload, os.environ)
     except BaseException:
         answer = PUSH_ASK if "ORCH_PROJECT_AGENT" in os.environ else None
     if answer is not None:

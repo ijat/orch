@@ -2,8 +2,9 @@
 mode that the class rule of `send` and `poll` reads, `orch hook project-agents`, the permission answer for orch's
 two session tools, and `orch hook mode`, the writer the project-agents mod runs with the mode the engine reported.
 
-It runs on every Bash call, so it loads only json, os, re, stat, sys and gitguard, and repeats what it needs of pa_store (a
-test keeps the directory and the record rules equal). A session is managed when ORCH_PROJECT_AGENT is defined, with any
+It runs on every Bash call, so it loads only json, os, re, stat, sys, time and gitguard (clash only for a managed
+session's push while the gate is on), and repeats what it needs of pa_store (a test keeps the directory and the record
+rules equal). A session is managed when ORCH_PROJECT_AGENT is defined, with any
 value, or when a record that parses names the payload's session id. Both signals are advisory against the agent they
 gate: a settings file can empty the variable, and a record is a file the agent can delete.
 """
@@ -12,6 +13,7 @@ import os
 import re
 import stat
 import sys
+import time
 
 from . import gitguard
 
@@ -39,12 +41,25 @@ CONTINUATION_RE = re.compile(r"\\\r?\n")
 QUOTING_RE = re.compile(r"[\"'\\]")
 GIT_RE = re.compile("git", re.I | re.A)
 PUSH_RE = re.compile(r"(?<![A-Za-z0-9_])push(?![A-Za-z0-9_])", re.I | re.A)
+# The way past a clash check (D6): any command that names project-agents, check and override gets a dialog.
+OVERRIDE_REASON = "orch: overriding a clash check needs your OK here"
+AGENTS_RE = re.compile(r"project-agents", re.I | re.A)
+CHECK_RE = re.compile(r"(?<![A-Za-z0-9_])check(?![A-Za-z0-9_])", re.I | re.A)
+OVERRIDE_RE = re.compile(r"(?<![A-Za-z0-9_])override(?![A-Za-z0-9_])", re.I | re.A)
+FACTS_SECONDS = 4    # the push dialog's time for its clash facts (D8)
 
 
 def is_push(command):
     """Coarse and fail safe: `git` anywhere and `push` as a word of its own (`git log --grep=push` counts too)."""
     text = QUOTING_RE.sub("", CONTINUATION_RE.sub("", command))
     return bool(GIT_RE.search(text) and PUSH_RE.search(text))
+
+
+def is_override(command):
+    """Coarse and fail safe, as is_push: `project-agents`, the word `check` and the word `override` all in the command.
+    A false positive costs a dialog; a miss costs the dialog only (the verb still needs the user's own press)."""
+    text = QUOTING_RE.sub("", CONTINUATION_RE.sub("", command))
+    return bool(AGENTS_RE.search(text) and CHECK_RE.search(text) and OVERRIDE_RE.search(text))
 
 
 def root(env):
@@ -136,9 +151,37 @@ def _recorded(session_id, base):
                for name in names if name.endswith(".json") and not name.startswith("."))
 
 
+def _ask(reason):
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
+                                   "permissionDecisionReason": reason}}
+
+
+def _facts_cwd(payload):
+    """The payload's cwd when it names a directory, else the hook's own (which Claude Code sets to the session's)."""
+    cwd = payload.get("cwd")
+    if isinstance(cwd, str) and "\0" not in cwd and os.path.isabs(cwd) and os.path.isdir(cwd):
+        return cwd
+    return os.getcwd()
+
+
+def _push_ask(payload, env):
+    """gitguard.PUSH_ASK, with " Clash facts: <line>" added while the effective gate is on in `env` (D8). Off: today's
+    answer exactly, and nothing is imported or run. The facts never decide the ask."""
+    try:
+        if effective(gitguard.load_settings(), env)[0] not in SETTING_ON:
+            return gitguard.PUSH_ASK
+        from . import clash    # only here: an ordinary Bash call never loads it
+        deadline = time.monotonic() + FACTS_SECONDS
+        line = clash.hook_line(_facts_cwd(payload), payload.get("session_id"), deadline)
+    except BaseException as exc:
+        line = " Clash facts unknown: %s" % type(exc).__name__
+    return _ask(gitguard.PUSH_ASK["hookSpecificOutput"]["permissionDecisionReason"] + line)
+
+
 def push_answer(payload, env):
-    """gitguard.PUSH_ASK for a git push in a managed session, else None. `payload` is the hook's parsed stdin, None
-    when it could not be read; then, and on any error, only the variable can be read."""
+    """gitguard.PUSH_ASK for a git push in a managed session (with the clash facts while the gate is on), else None.
+    `payload` is the hook's parsed stdin, None when it could not be read; then, and on any error, only the variable can
+    be read."""
     try:
         if payload is not None:
             tool_input = payload.get("tool_input")
@@ -146,10 +189,31 @@ def push_answer(payload, env):
             if not isinstance(command, str) or not is_push(command):
                 return None
             managed = MARKER in env or _recorded(payload.get("session_id"), root(env))
-            return gitguard.PUSH_ASK if managed else None
+            return _push_ask(payload, env) if managed else None
     except BaseException:
         pass
     return gitguard.PUSH_ASK if MARKER in env else None
+
+
+def bash_answer(payload, env):
+    """The PreToolUse answer for a Bash call: one `ask` when the command is an override of a clash check (every
+    session, whatever the setting) and/or a push in a managed session (both reasons in the one answer), else None. A
+    failure in the push part falls back to the plain push ask, as gitguard.run does."""
+    reasons = []
+    try:
+        tool_input = payload.get("tool_input") if isinstance(payload, dict) else None
+        command = tool_input.get("command") if isinstance(tool_input, dict) else None
+        if isinstance(command, str) and is_override(command):
+            reasons.append(OVERRIDE_REASON)
+    except BaseException:
+        pass
+    try:
+        push = push_answer(payload, env)
+    except BaseException:
+        push = gitguard.PUSH_ASK if MARKER in env else None
+    if push is not None:
+        reasons.append(push["hookSpecificOutput"]["permissionDecisionReason"])
+    return _ask(" ".join(reasons)) if reasons else None
 
 
 # -- the gate: one rule for "project agents are on" ----------------------------------------------------------------

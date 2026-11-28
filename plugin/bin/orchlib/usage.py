@@ -709,7 +709,7 @@ def _nt_cmdline(pid):
         k32.CloseHandle(ctypes.c_void_p(h))
 
 
-def proc_starts(pids):
+def proc_starts(pids, timeout=5):
     """{pid: start epoch} for the live pids among `pids` (from `ps -o etime=`, locale-free, 1 s resolution; on
     Windows from the kernel's creation time). {} when none of them is alive; None when `ps` is unusable (missing,
     fails, times out, or lists none of the live pids) -- callers then fall back to `pid_alive`, so a degraded reader
@@ -729,7 +729,7 @@ def proc_starts(pids):
         return res or None
     try:
         out = subprocess.run(['ps', '-o', 'pid=,etime=', '-p', ','.join(map(str, live))], stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, encoding='utf-8', errors='replace', timeout=5,
+                             stderr=subprocess.DEVNULL, encoding='utf-8', errors='replace', timeout=timeout,
                              env=dict(os.environ, LC_ALL='C')).stdout
     except (OSError, subprocess.SubprocessError):
         return None

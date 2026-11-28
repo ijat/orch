@@ -25,7 +25,7 @@ class Facts(PABase):
         os.makedirs(self.sessions)
         self.pids = {}
         for name, value in (("pid_alive", lambda pid: pid in self.pids),
-                            ("proc_starts", lambda asked: {p: 0.0 for p in asked if p in self.pids})):
+                            ("proc_starts", lambda asked, timeout=5: {p: 0.0 for p in asked if p in self.pids})):
             patcher = mock.patch.object(usage, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
