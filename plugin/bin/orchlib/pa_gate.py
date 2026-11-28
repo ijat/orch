@@ -2,7 +2,7 @@
 mode that the class rule of `send` and `poll` reads, and `orch hook project-agents`, the permission answer for orch's
 two session tools.
 
-It runs on every Bash call, so it loads only json, os, re, sys and gitguard, and repeats what it needs of pa_store (a
+It runs on every Bash call, so it loads only json, os, re, stat, sys and gitguard, and repeats what it needs of pa_store (a
 test keeps the directory and the record rules equal). A session is managed when ORCH_PROJECT_AGENT is defined, with any
 value, or when a record that parses names the payload's session id. Both signals are advisory against the agent they
 gate: a settings file can empty the variable, and a record is a file the agent can delete.
@@ -10,6 +10,7 @@ gate: a settings file can empty the variable, and a record is a file the agent c
 import json
 import os
 import re
+import stat
 import sys
 
 from . import gitguard
@@ -21,6 +22,13 @@ KEY_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
 MODE_RE = re.compile(r"[A-Za-z]{1,32}")
 STATES = ("starting", "adopting", "working", "idle", "question", "closed")
 SETTING_ON = ("auto", "offer")
+# The one definition of the setting's default and allowed values (settings.SETTINGS reads them from here; M6 changes the
+# default here only). The hooks load this module on every Bash call, so it stays free of the store and the CLI.
+DEFAULT = "off"
+VALUES = ("auto", "offer", "off")
+# What terminal.driver() needs of the environment, repeated here for the same reason as pa_store's rules (a test keeps
+# the two equal: the availability and the reason).
+INSTANCE_RE = re.compile(r"[A-Za-z0-9_-]{8,64}")
 # orch's two session tools (the hooks.json matcher names the same two) and the reasons shown with an answer for them.
 OPEN_TOOL, SEND_TOOL = "mcp__orch__orch_open", "mcp__orch__orch_send"
 ALLOW_REASON = "orch: a project-agents tool between sessions orch manages"
@@ -144,6 +152,52 @@ def push_answer(payload, env):
     return gitguard.PUSH_ASK if MARKER in env else None
 
 
+# -- the gate: one rule for "project agents are on" ----------------------------------------------------------------
+
+def stored_value(settings):
+    """(the setting's value before the terminal rule, whether settings.json holds an allowed value for the key): the
+    stored value when it is one of VALUES exactly (a string), else DEFAULT. `settings` is the settings object (as
+    gitguard.load_settings() or settings.load() return it)."""
+    value = settings.get("project_agents") if isinstance(settings, dict) else None
+    if type(value) is str and value in VALUES:
+        return value, True
+    return DEFAULT, False
+
+
+def terminal_problem(env):
+    """None when `env` names a supported terminal (as terminal.driver(env).available: LUNETERM_BIN an absolute path to
+    an executable regular file, LUNETERM_INSTANCE a valid token; no process is run), else terminal's one-line reason."""
+    path, instance = env.get("LUNETERM_BIN"), env.get("LUNETERM_INSTANCE")
+    if not path:
+        return "LUNETERM_BIN is not set"
+    if not os.path.isabs(path):
+        return "LUNETERM_BIN is not an absolute path"
+    try:
+        mode = os.stat(path).st_mode
+    except (OSError, ValueError):
+        return "LUNETERM_BIN names no file"
+    if not stat.S_ISREG(mode) or not os.access(path, os.X_OK):
+        return "LUNETERM_BIN is not an executable file"
+    if not instance:
+        return "LUNETERM_INSTANCE is not set"
+    if not INSTANCE_RE.fullmatch(instance):
+        return "LUNETERM_INSTANCE is not an instance token"
+    return None
+
+
+def effective(settings, env):
+    """(value, reason, detail): the effective `project_agents` value `auto|offer|off`, then why it is `off`: None when
+    it is not, "setting" when the setting is off, "no-terminal" with the terminal's reason as detail when the setting
+    is on and `env` names no supported terminal (roadmap D26 R1). The one reader every gate uses."""
+    value, _stored = stored_value(settings)
+    if value == "off":
+        return "off", "setting", None
+    problem = terminal_problem(env)
+    if problem is not None:
+        return "off", "no-terminal", problem
+    return value, None, None
+
+
 # -- mode notes --------------------------------------------------------------------------------------------------
 
 def note_mode(payload, settings=None):
@@ -156,7 +210,7 @@ def note_mode(payload, settings=None):
             return
         if settings is None:
             settings = gitguard.load_settings()
-        if settings.get("project_agents") not in SETTING_ON:
+        if effective(settings, os.environ)[0] not in SETTING_ON:
             return
         path = os.path.join(root(os.environ), "modes", session_id)
         data = (mode + "\n").encode("ascii")
@@ -174,13 +228,13 @@ def note_mode(payload, settings=None):
 
 # -- the session tools -------------------------------------------------------------------------------------------
 
-def tool_answer(payload, settings):
+def tool_answer(payload, settings, env=None):
     """The PreToolUse answer for orch's two session tools, None to give none: only for exactly those names, called by
-    the session itself, with project_agents on. `auto` allows both; `offer` asks before an open and allows a send. The
-    call's input is not read."""
+    the session itself, with project_agents on (effective(): the setting and a supported terminal in `env`, os.environ
+    by default). `auto` allows both; `offer` asks before an open and allows a send. The call's input is not read."""
     if not isinstance(payload, dict) or "agent_id" in payload:
         return None
-    tool, setting = payload.get("tool_name"), settings.get("project_agents")
+    tool, setting = payload.get("tool_name"), effective(settings, os.environ if env is None else env)[0]
     if tool not in (OPEN_TOOL, SEND_TOOL) or setting not in SETTING_ON:
         return None
     ask = setting == "offer" and tool == OPEN_TOOL

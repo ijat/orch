@@ -81,6 +81,13 @@ class Answers(ToolHookBase):
             self.assertIsNone(self.hook(call()), text)
         self.assertFalse(os.path.exists(store.root()))
 
+    def test_no_supported_terminal_gives_no_answer_and_notes_nothing(self):
+        """The setting says `auto`, but the hook's own environment names no Luneterm (roadmap D26 R1)."""
+        del os.environ["LUNETERM_BIN"]
+        for tool in (OPEN, SEND):
+            self.assertIsNone(self.hook(call(tool)), tool)
+        self.assertFalse(os.path.exists(store.root()))
+
     def test_a_subagents_call_gets_no_answer_and_notes_nothing(self):
         for value in ("a1", "", None, 0, False):
             for tool in (OPEN, SEND):
@@ -157,6 +164,13 @@ class ModeNote(ToolHookBase):
         self.hook(call(permission_mode="dontAsk"))
         self.assertEqual(self.mode(), b"dontAsk\n")
         self.assertIsNone(store.session_class(SESSION))
+
+    def test_no_supported_terminal_writes_no_mode(self):
+        os.environ["LUNETERM_INSTANCE"] = "bad"    # the setting is `auto`; the terminal is not one
+        self.hook(call())
+        self.hook(call("Bash", permission_mode="plan"))
+        self.assertIsNone(self.mode())
+        self.assertFalse(os.path.exists(store.root()))
 
     def test_noted_before_the_answer_and_for_a_call_that_gets_none(self):
         with mock.patch.object(pa_gate, "tool_answer", side_effect=RuntimeError):

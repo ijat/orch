@@ -15,6 +15,7 @@
     orch project-agents take-task --session SID
     orch project-agents send TO (--text TEXT | --file PATH) [--caller SID]
     orch project-agents poll --session SID [--ack SEQ] --json
+    orch project-agents gate --json
 
 `list` adds what Claude Code's session files say (sessionfacts.py): "sessions" is `ok` or `unknown`, each agent is
 live or not (null when unknown) and `twin` or not, and "unmanaged" lists the live sessions that are no agent's.
@@ -45,7 +46,7 @@ import signal
 import sys
 import uuid
 
-from . import current, merge, pa_store, pa_worktree, paths, sessionfacts, settings, terminal
+from . import current, merge, pa_gate, pa_store, pa_worktree, paths, sessionfacts, settings, terminal
 from .paths import OrchError
 
 DEFAULT_KEY = "general"
@@ -54,6 +55,7 @@ PA_EXEC = os.path.join(BIN, "orch-pa-exec")
 DATA_ROOT_VARS = ("ORCH_DIR", "ORCH_DATA")
 TAB_ID_RE = re.compile(r"0|[1-9][0-9]{0,19}")    # the plain decimal Luneterm gives a tab
 OFF_MESSAGE = "project agents are off: orch setting set project_agents auto"
+NO_TERMINAL_MESSAGE = "project agents work only in a supported terminal (Luneterm): %s"
 
 
 # -- list and status ---------------------------------------------------------------------------------------------
@@ -129,8 +131,11 @@ def _caller(ns):
 
 
 def _require_on():
-    if settings.get("project_agents") == "off":
-        raise OrchError(OFF_MESSAGE, 2)
+    """Exit 2 unless project agents are on: the setting is not `off` and this process runs in a supported terminal
+    (pa_gate.effective, the rule the hooks and the mod's gate verb use too)."""
+    value, why, detail = pa_gate.effective(settings.load(), os.environ)
+    if value == "off":
+        raise OrchError(OFF_MESSAGE if why == "setting" else NO_TERMINAL_MESSAGE % detail, 2)
 
 
 def _main_checkout(path):
@@ -1094,6 +1099,20 @@ def cmd_poll(ns):
     return 0
 
 
+def cmd_gate(ns):
+    """The effective value of `project_agents` in this process's environment (pa_gate.effective), with its parts: the
+    setting before the terminal rule, whether settings.json holds a value for it, and the terminal. It reads the
+    settings file and the environment only: no `ctl` call, no `ps`, no registry read, nothing written."""
+    stored = settings.load(warn=False)
+    value, why, detail = pa_gate.effective(stored, os.environ)
+    setting, was_stored = pa_gate.stored_value(stored)
+    problem = pa_gate.terminal_problem(os.environ)
+    print(json.dumps({"v": 1, "value": value, "setting": setting, "stored": was_stored,
+                      "terminal": "luneterm" if problem is None else None, "why": why, "detail": detail},
+                     separators=(",", ":")))
+    return 0
+
+
 # -- registration ------------------------------------------------------------------------------------------------
 
 def cmd_project_agents(ns, extra):
@@ -1166,6 +1185,9 @@ def register(add):
     body.add_argument("--text", default=None)
     body.add_argument("--file", default=None, metavar="PATH")
     p.add_argument("--caller", default=None, metavar="SESSION_ID")
+
+    p = verb("gate", cmd_gate, "whether project agents are on here, and why not, as JSON")
+    p.add_argument("--json", action="store_true", required=True)
 
     p = verb("poll", cmd_poll, "a session's next message and its notices, as JSON")
     p.add_argument("--session", required=True, metavar="SESSION_ID")
