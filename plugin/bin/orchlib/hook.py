@@ -496,9 +496,12 @@ def cmd_hook(ns, extra):
     if ns.which == "project-agents":
         from . import pa_gate
         return pa_gate.run()
+    if ns.which == "mode":
+        from . import pa_gate
+        return pa_gate.mode_run()
     return run()
 
 
 def register(add):
-    sp = add("hook", cmd_hook, "PreToolUse hooks (hook delegate: send repo-wide searches to orch:explorer; hook tier: keep explorer, executor and graph on haiku/low; hook git-guard: refuse commands that bypass the agent-docs hooks, with agent_docs on, and ask before a project agent's git push; hook project-agents: answer the permission check for the orch_open and orch_send tools)")
-    sp.add_argument("which", choices=["delegate", "tier", "git-guard", "project-agents"])
+    sp = add("hook", cmd_hook, "PreToolUse hooks (hook delegate: send repo-wide searches to orch:explorer; hook tier: keep explorer, executor and graph on haiku/low; hook git-guard: refuse commands that bypass the agent-docs hooks, with agent_docs on, and ask before a project agent's git push; hook project-agents: answer the permission check for the orch_open and orch_send tools; hook mode: note the permission mode the project-agents mod read from the engine)")
+    sp.add_argument("which", choices=["delegate", "tier", "git-guard", "project-agents", "mode"])

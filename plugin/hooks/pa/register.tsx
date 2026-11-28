@@ -4,6 +4,8 @@
 //
 // A session whose own record the poll names (`self`, a project agent) also reports its state, confirms an adoption,
 // gets orch's role text once when adopted, compacts once per idle period and closes itself when idle long enough (step 4).
+// A fresh agent with a first task is handed it after a start-up check that makes its permission mode known: the mod's
+// own listener of the engine's UserPromptSubmit event passes that mode to `orch hook mode`, then `take-task` runs (step 5).
 //
 // The module never runs `ctl`, never passes text to `claude`, writes no orch file of its own and, while the gate reads
 // `off`, runs nothing but that one `gate` call per tick. plugin/hooks/register.tsx starts it from the plugin's one
@@ -11,12 +13,12 @@
 import type { EngineInterface, Register } from 'claude-code'
 
 import {
-  COMPACT_AFTER_MS, COMPACT_MIN_TOKENS, IDLE_MIN_FLOOR, ROLE_PATH, askText, closeBlocker, parseIdleMin, permissionText, roleKey, rolePrompt,
+  COMPACT_AFTER_MS, COMPACT_MIN_TOKENS, IDLE_MIN_FLOOR, PRIMER, ROLE_PATH, askText, taskPrompt, closeBlocker, parseIdleMin, permissionText, roleKey, rolePrompt,
   OPEN_DESCRIPTION, OPEN_SCHEMA, OPEN_TOOL, OPEN_TOOL_FULL, REFUSE_AGENT, REFUSE_LONG_ARGV, SEND_DESCRIPTION, SEND_SCHEMA, SEND_TOOL,
   SEND_TOOL_FULL, argvTooLongOnWindows, earlierNoticesLine, heldLine, noticeLine, openArgv, parseGate, parsePoll, promptText, refusalFor, sendArgv,
   toolResult,
 } from './lib'
-import type { Gate, Poll, Self } from './lib'
+import type { Gate, Owner, Poll, Self } from './lib'
 
 const TICK_MS = 8000 // the pane's poll cadence (POLL_MS in pane/register.tsx)
 const RUN_TIMEOUT_MS = 10000
@@ -52,6 +54,19 @@ let closing = false // `close --self` exited 0 or is running: the session is end
 let confirmTries = 0
 let role: 'todo' | 'done' | 'skip' = 'todo' // the role text of an adopted agent, in this mod's life
 
+// The first-task handshake (step 5).
+type ModeRun = { sid: string; mode: string }
+const modeQueue: ModeRun[] = [] // `orch hook mode` runs, one at a time, in event order
+let modeRunning: ModeRun | null = null
+let modeDraining = false
+let modeWritten: ModeRun | null = null // the last mode a run wrote with exit 0 (per session id)
+let primerSent = false // the primer was submitted in this mod's life
+let primerWait = false // the primer's turn has not ended
+let primerTurnSeen = false
+let primerTicks = 0 // ticks spent waiting for a primer whose turn never started
+let nullTaken = false // take-task ran once with the class still unknown (so the roots get the held notice)
+let pendingTask: { text: string; owner: Owner | null } | null = null // a printed task whose submit has not resolved
+
 function debug($: EngineInterface, text: string) {
   $.ui.log(`orch-project-agents: ${text}`, { to: 'debug' })
 }
@@ -66,6 +81,9 @@ function resetSession(id: string) {
   closeTried = false
   confirmTries = 0
   role = 'todo'
+  nullTaken = false
+  pendingTask = null
+  primerWait = false
 }
 
 // `orch` is a Python script; Windows does not honour its #! line, so it runs through `python` there (as the pane does).
@@ -215,6 +233,7 @@ async function tick($: EngineInterface) {
         return
       }
       if (self.origin === 'adopted' && !(await roleTextDone($, id, self))) return
+      if (!(await handshake($, id, self))) return
     }
     await deliver($, id, poll)
     if (self !== null && poll.message === null) await idleWork($, self, poll)
@@ -289,6 +308,115 @@ async function endReport($: EngineInterface, sid: string) {
 
 const questionOpen = () => askOpen || permTool !== null
 
+// -- the first task (step 5) -----------------------------------------------------------------------
+
+const modesBusy = () => modeQueue.length > 0 || modeRunning !== null
+
+// The mode the engine reported for this session's own main thread, handed to orch's one writer (`orch hook mode`, which is
+// note_mode: the only validation). One run at a time, in event order; a failed run is a debug line and no retry.
+async function drainModes($: EngineInterface) {
+  if (modeDraining) return
+  modeDraining = true
+  try {
+    while (modeQueue.length) {
+      const m = modeQueue.shift()!
+      if (!gateOn()) continue
+      modeRunning = m
+      try {
+        const { argv } = await orchArgv($, ['hook', 'mode'])
+        const ran = await $.process.run(argv, { stdin: JSON.stringify({ session_id: m.sid, permission_mode: m.mode }), timeoutMs: RUN_TIMEOUT_MS })
+        if (ran.exitCode === 0) modeWritten = m
+        else debug($, `hook mode exit ${ran.exitCode}`)
+      } catch (err) {
+        debug($, `hook mode failed: ${String(err)}`)
+      } finally {
+        modeRunning = null
+      }
+    }
+  } finally {
+    modeDraining = false
+  }
+}
+
+// The listener's work: queue a mode run when this session's main thread reported a mode that differs from the last one
+// written. The value of `agent_id` is tested, never the key's presence (probe P18c).
+async function noteMode($: EngineInterface, e: Record<string, unknown>) {
+  if (e.agent_id !== undefined || !gateOn()) return
+  const sid = e.session_id
+  const mode = e.permission_mode
+  if (typeof sid !== 'string' || typeof mode !== 'string') return
+  if ((await $.session.id()) !== sid) return
+  const last = modeQueue.length ? modeQueue[modeQueue.length - 1]! : modeRunning ?? modeWritten
+  if (last !== null && last.sid === sid && last.mode === mode) return
+  modeQueue.push({ sid, mode })
+  void drainModes($)
+}
+
+// Hand a printed task to the model, with its header. A rejected submit keeps it in memory for the next idle tick.
+async function submitTask($: EngineInterface): Promise<boolean> {
+  const t = pendingTask
+  if (t === null || turnRunning || submitting) return false
+  submitting = true
+  try {
+    if (!(await submit($, taskPrompt(t.owner, t.text)))) return false
+    pendingTask = null
+    return true
+  } finally {
+    submitting = false
+  }
+}
+
+async function takeTask($: EngineInterface, id: string, self: Self): Promise<boolean> {
+  const ran = await runOrch($, ['project-agents', 'take-task', `--session=${id}`], 'take-task')
+  if (ran === null || ran.exitCode !== 0 || !ran.stdout.trim()) return false // nothing printed: held, or none
+  pendingTask = { text: ran.stdout, owner: self.owners[0] ?? null }
+  await submitTask($)
+  return true
+}
+
+async function sendPrimer($: EngineInterface) {
+  primerWait = true // before the submit: the turn may start before it resolves
+  primerTurnSeen = false
+  primerTicks = 0
+  submitting = true
+  let sent = false
+  try {
+    sent = await submit($, PRIMER)
+  } finally {
+    submitting = false
+  }
+  if (sent) primerSent = true
+  else primerWait = false
+}
+
+// True when the inbox may go on this tick. A fresh agent with a first task: the primer first (its turn makes the mode
+// known), then `take-task` on each tick while the class is known; nothing from the inbox before the task.
+async function handshake($: EngineInterface, id: string, self: Self): Promise<boolean> {
+  if (pendingTask !== null) {
+    await submitTask($)
+    return false
+  }
+  if (primerWait) {
+    if (!primerTurnSeen && ++primerTicks > 8) primerWait = false // the primer never started a turn: stop waiting
+    return false
+  }
+  if (!self.task) {
+    // a fresh agent with no task has nothing to wait for
+    if (self.state === 'starting' && reports.length === 0 && !draining) report($, ['--state=idle'])
+    return true
+  }
+  if (turnRunning || submitting || modesBusy()) return false
+  if (self.class === null) {
+    if (!primerSent && self.state === 'starting' && gateOn()) await sendPrimer($)
+    else if (primerSent && !nullTaken) {
+      nullTaken = true
+      await takeTask($, id, self) // still unknown: held, and each root hears of it
+    }
+    return false
+  }
+  return !(await takeTask($, id, self))
+}
+
 // -- the managed session: adoption, role text, idle -------------------------------------------------
 
 async function confirmAdoption($: EngineInterface, id: string) {
@@ -343,7 +471,7 @@ async function roleTextDone($: EngineInterface, id: string, self: Self): Promise
 
 // Once per idle period: the self-close when its conditions hold (read on this tick), else the compaction (D8).
 async function idleWork($: EngineInterface, self: Self, poll: Poll) {
-  const blocker = () => closeBlocker({ idle: idleSince !== null, turnRunning, questionOpen: questionOpen(), submitting, message: poll.message !== null, self })
+  const blocker = () => closeBlocker({ idle: idleSince !== null, turnRunning, questionOpen: questionOpen(), submitting, message: poll.message !== null, taskWaiting: self.task || pendingTask !== null, self })
   if (idleSince === null || turnRunning) return
   const idle = (await $.clock.now()) - idleSince
   if (!closeTried && idle >= IDLE_MIN_FLOOR * 60_000 && blocker() === null) {
@@ -423,6 +551,16 @@ export async function startProjectAgents($: EngineInterface): Promise<void> {
   closing = false
   confirmTries = 0
   role = 'todo'
+  modeQueue.length = 0
+  modeRunning = null
+  modeDraining = false
+  modeWritten = null
+  primerSent = false
+  primerWait = false
+  primerTurnSeen = false
+  primerTicks = 0
+  nullTaken = false
+  pendingTask = null
   $.clock.every(TICK_MS, () => void tick($))
 }
 
@@ -432,6 +570,7 @@ export async function startProjectAgents($: EngineInterface): Promise<void> {
 // period; a turn end starts the next one.
 export function noteTurnStart($: EngineInterface) {
   turnRunning = true
+  if (primerWait) primerTurnSeen = true
   turnGen++
   idleSince = null
   periodCompacted = false
@@ -441,6 +580,7 @@ export function noteTurnStart($: EngineInterface) {
 
 export function noteTurnEnd($: EngineInterface) {
   turnRunning = false
+  if (primerWait && primerTurnSeen) primerWait = false // the start-up check is answered
   askOpen = false
   permTool = null
   const gen = ++turnGen
@@ -485,6 +625,17 @@ export const registerProjectAgents: Register = on => {
     if (e.agent_id === undefined) {
       permTool = typeof e.tool_name === 'string' ? e.tool_name : ''
       report($, ['--state=question', '--question=permission', `--text=${permissionText(e.tool_name, e.tool_input)}`])
+    }
+    return next(e)
+  })
+
+  // The mode the engine reports for this session's own main thread, the handshake's one source (step 5). It queues the run
+  // and lets the prompt through at once; nothing of the prompt is read.
+  on('classic.UserPromptSubmit', async ($, e, next) => {
+    try {
+      await noteMode($, e as unknown as Record<string, unknown>)
+    } catch (err) {
+      debug($, `mode note failed: ${String(err)}`)
     }
     return next(e)
   })

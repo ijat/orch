@@ -180,6 +180,99 @@ class ModeNote(ToolHookBase):
         self.assertEqual(self.mode(), b"plan\n")
 
 
+class ModeWriter(ToolHookBase):
+    """`orch hook mode` (pa_gate.mode_run): the mod's writer; note_mode stays the only validation."""
+    def run_mode(self, payload):
+        data = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            self.assertEqual(pa_gate.mode_run(io.BytesIO(data)), 0)
+        self.assertEqual(out.getvalue(), "")
+
+    @staticmethod
+    def note(**fields):
+        payload = {"session_id": SESSION, "permission_mode": "auto"}
+        payload.update(fields)
+        return payload
+
+    def test_writes_from_a_good_payload_once(self):
+        self.run_mode(self.note())
+        self.assertEqual(self.mode(), b"auto\n")
+        with mock.patch("orchlib.paths.write_atomic", side_effect=AssertionError("written again")) as write:
+            self.run_mode(self.note())
+        write.assert_not_called()
+        self.run_mode(self.note(permission_mode="bypassPermissions"))
+        self.assertEqual(self.mode(), b"bypassPermissions\n")
+
+    def test_odd_payloads_write_nothing(self):
+        for fields in ({"permission_mode": "Auto "}, {"permission_mode": "auto\n"}, {"permission_mode": ""},
+                       {"permission_mode": "x" * 33}, {"permission_mode": 7}, {"permission_mode": None},
+                       {"permission_mode": ["auto"]}, {"session_id": "not-a-uuid"}, {"session_id": "ABCDEF00-0000-4000-8000-000000000001"},
+                       {"session_id": 7}, {"agent_id": "a1"}, {"agent_id": None}, {"agent_id": ""}):
+            self.run_mode(self.note(**fields))
+            self.assertIsNone(self.mode(), fields)
+        for key in ("session_id", "permission_mode"):
+            payload = self.note()
+            del payload[key]
+            self.run_mode(payload)
+        self.assertFalse(os.path.exists(store.root()))
+
+    def test_another_sessions_id_writes_that_sessions_file_only(self):
+        other = uid(2)
+        self.run_mode(self.note(session_id=other))
+        self.assertIsNone(self.mode())
+        self.assertTrue(os.path.isfile(store.mode_path(other)))
+
+    def test_no_terminal_or_the_setting_off_writes_nothing(self):
+        self.setting("off")
+        self.run_mode(self.note())
+        self.setting("auto")
+        del os.environ["LUNETERM_BIN"]
+        self.run_mode(self.note())
+        os.environ["LUNETERM_INSTANCE"] = "bad"
+        self.run_mode(self.note())
+        self.assertFalse(os.path.exists(store.root()))
+
+    def test_garbage_exits_0_and_writes_nothing(self):
+        good = json.dumps(self.note())
+        for raw in (good[:-1] + ', "session_id": "x"}', good[:-1] + ', "x": NaN}', good[:-1], "[%s]" % good, "null",
+                    "7", "", "   ", "[" * 100000):
+            self.run_mode(raw.encode("utf-8"))
+        for raw in (good.encode("utf-8") + b"\xff", b"\xff", good.encode("utf-16")):
+            self.run_mode(raw)
+        self.assertFalse(os.path.exists(store.root()))
+        for stdin in (mock.Mock(**{"read.side_effect": OSError}),):
+            self.assertEqual(pa_gate.mode_run(stdin), 0)
+        with mock.patch("sys.stdin", None):
+            self.assertEqual(pa_gate.mode_run(), 0)
+
+    def test_it_never_answers_a_permission(self):
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            pa_gate.mode_run(io.BytesIO(json.dumps(call()).encode("utf-8")))
+        self.assertEqual(out.getvalue(), "")
+
+    def test_through_the_launcher(self):
+        data = json.dumps(self.note()).encode("utf-8")
+        for argv in ((LAUNCHER, "hook", "mode"), (LAUNCHER, "-t", "x", "hook", "mode")):    # the early path, then the CLI's
+            os.makedirs(os.path.dirname(store.mode_path(SESSION)), exist_ok=True)
+            if os.path.exists(store.mode_path(SESSION)):
+                os.unlink(store.mode_path(SESSION))
+            res = subprocess.run([sys.executable] + list(argv), input=data, capture_output=True, env=dict(os.environ),
+                                 cwd=self.tmp, timeout=60)
+            self.assertEqual((res.returncode, res.stdout, res.stderr), (0, b"", b""), argv)
+            self.assertEqual(self.mode(), b"auto\n", argv)
+        res = subprocess.run([sys.executable, LAUNCHER, "hook", "mode"], input=b"\xff{", capture_output=True,
+                             env=dict(os.environ), cwd=self.tmp, timeout=60)
+        self.assertEqual((res.returncode, res.stdout, res.stderr), (0, b"", b""))
+
+    def test_hooks_json_is_unchanged_by_the_mode_writer(self):
+        with open(os.path.join(PLUGIN, "hooks", "hooks.json"), encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertNotIn("hook mode", text)
+        self.assertNotIn("UserPromptSubmit", text)
+
+
 class Launcher(ToolHookBase):
     def launch(self, data, *argv):
         return subprocess.run([sys.executable] + list(argv or (LAUNCHER, "hook", "project-agents")), input=data,

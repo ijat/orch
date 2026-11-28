@@ -1,6 +1,6 @@
 """The hook side of project agents: the push `ask` of `orch hook git-guard`, the note of each session's permission
-mode that the class rule of `send` and `poll` reads, and `orch hook project-agents`, the permission answer for orch's
-two session tools.
+mode that the class rule of `send` and `poll` reads, `orch hook project-agents`, the permission answer for orch's
+two session tools, and `orch hook mode`, the writer the project-agents mod runs with the mode the engine reported.
 
 It runs on every Bash call, so it loads only json, os, re, stat, sys and gitguard, and repeats what it needs of pa_store (a
 test keeps the directory and the record rules equal). A session is managed when ORCH_PROJECT_AGENT is defined, with any
@@ -258,5 +258,20 @@ def run(stdin=None, stdout=None):
             out.write(json.dumps(answer) + "\n")
             out.flush()
     except BaseException:    # never an `allow` on doubt
+        pass
+    return 0
+
+
+def mode_run(stdin=None):
+    """`orch hook mode`: the mod's way to give orch the permission mode the engine reported for its own session. Reads
+    one JSON object (duplicate keys refused, as run() reads) and passes it to note_mode, the only writer of `modes/`
+    and the only validation. Prints nothing; always returns 0, after any error too."""
+    try:
+        data = (sys.stdin.buffer if stdin is None else stdin).read()
+        payload = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_keys, parse_float=_finite,
+                             parse_constant=_finite)
+        if isinstance(payload, dict):
+            note_mode(payload)
+    except BaseException:
         pass
     return 0
