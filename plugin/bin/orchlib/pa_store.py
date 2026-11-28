@@ -433,12 +433,26 @@ def check_text(text):
     return text
 
 
+UNKNOWN_MODE_MESSAGE = ("this session's permission mode is not known to orch yet (orch learns it from its hooked tool "
+                        "calls); nothing was sent")
+
+
+def require_known_class(session_id):
+    """The session's class (`prompting` or `bypassing`), else OrchError 2 (D24): text from a session of unknown class
+    could never be handed out by the read side, so no writer queues it."""
+    cls = session_class(session_id)
+    if cls is None:
+        raise OrchError(UNKNOWN_MODE_MESSAGE, 2)
+    return cls
+
+
 def write_task(agent_id, text, opener_session_id):
     """Write the agent's first-task file, stamped with the opener's permission class as it is now (`unknown` when its
     mode is not known): `{"v":1,"at","class","text"}`. The class rule of the inbox holds for it too: take-task hands it
-    only to a session of that class (S2). Call it under lock()."""
-    task = {"v": 1, "at": timestamp(), "class": session_class(_session(opener_session_id)) or UNKNOWN_CLASS,
-            "text": check_text(text)}
+    only to a session of that class (S2). An opener whose class is unknown writes nothing (D24, exit 2). Call it under
+    lock()."""
+    cls = require_known_class(_session(opener_session_id))
+    task = {"v": 1, "at": timestamp(), "class": cls, "text": check_text(text)}
     make_dir(root())
     write_atomic(task_path(agent_id), (json.dumps(task, sort_keys=True) + "\n").encode("utf-8"))
 
@@ -538,8 +552,8 @@ def _next_seq(folder):
 
 def queue_message(receiver_session_id, sender, kind, text):
     """Write `inbox/<receiver>/<seq>.json` (D9: `.next` holds the next seq, never reused). `sender` is
-    {session_id, agent_id, name}; its class is read from its mode file now. Call it under lock(). Returns the
-    message."""
+    {session_id, agent_id, name}; its class is read from its mode file now, and a sender whose class is unknown
+    writes nothing (D24, exit 2). Call it under lock(). Returns the message."""
     folder = inbox_dir(receiver_session_id)
     if kind not in MESSAGE_KINDS:
         raise OrchError("unknown message kind %.40r" % (kind,), 3)
@@ -548,11 +562,12 @@ def queue_message(receiver_session_id, sender, kind, text):
     if agent is not None:
         _agent(agent)
     check_text(text)
+    cls = require_known_class(sid)
     make_dir(folder)
     seq = _next_seq(folder)
     msg = {"v": 1, "seq": seq, "at": timestamp(), "kind": kind, "text": text,
            "from": {"session_id": sid, "agent_id": agent, "name": clean_text(sender.get("name") or ""),
-                    "class": session_class(sid) or UNKNOWN_CLASS}}
+                    "class": cls}}
     write_atomic(os.path.join(folder, "%d.json" % seq), (json.dumps(msg, sort_keys=True) + "\n").encode("utf-8"))
     write_atomic(os.path.join(folder, ".next"), ("%d\n" % (seq + 1)).encode("ascii"))
     return msg

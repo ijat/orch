@@ -44,6 +44,7 @@ class AdoptEnv(Env):
         return [t["group"] for t in self.tabs() if t["id"] == tab_id][0]
 
     def adopt(self, session_id=THEIRS, *args, caller=MAIN):
+        self.known(caller)
         out, _ = self.ok("project-agents", "adopt", session_id, "--caller", caller, *args)
         return json.loads(out)["id"]
 
@@ -71,6 +72,16 @@ class AdoptEnv(Env):
 
 
 class TestAdopt(AdoptEnv):
+    def test_plain_adopt_by_an_unknown_caller_makes_no_record_and_no_message(self):
+        """D24: the `adopted` message would never be handed out, so nothing is written."""
+        rc, out, err = self.pa("adopt", THEIRS, "--caller", MAIN)
+        self.assertEqual(rc, 2, err)
+        self.assertIn("permission mode is not known to orch yet", err)
+        self.assertEqual(self.records(), {})
+        self.assertEqual(self.messages(THEIRS), [])
+        self.known(MAIN)
+        self.adopt()    # known now: the same call goes through
+
     def test_adopt_writes_an_adopting_record_and_queues_a_message(self):
         sub = os.path.join(self.proj, "sub")
         os.makedirs(sub)
@@ -197,6 +208,7 @@ class TestConfirm(AdoptEnv):
     def test_a_report_before_confirm_leaves_the_record_adopting(self):
         """F3: the adopted session's mod reports at a turn's start and confirms on its next poll."""
         got = self.adopt()
+        self.known(THEIRS)    # else the question is not sent to its owners (D24)
         at = self.rec(got)["state_at"]
         for args in (("--state", "working"), ("--state", "idle"), ("--user-input",),
                      ("--question", "ask", "--text", "which branch?")):

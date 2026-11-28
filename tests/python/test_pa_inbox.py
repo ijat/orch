@@ -40,13 +40,28 @@ class Inbox(object):
         for session_id in session_ids:
             self.mode(session_id)
 
-    def send(self, to, caller, text="hello", code=0):
+    def send(self, to, caller, text="hello", code=0, known=True):
+        """`known`: write the caller's mode first when it has none (an unknown sender queues nothing, D24)."""
+        if code == 0 and known and store.session_class(caller) is None:
+            self.mode(caller)
         rc, out, err = self.run_orch("project-agents", "send", to, "--text", text, "--caller", caller)
         self.assertEqual(rc, code, "send %s: %s%s" % (to, out, err))
         return json.loads(out) if rc == 0 else err
 
     def poll(self, session_id, *args):
-        return json.loads(self.ok("project-agents", "poll", "--session", session_id, "--json", *args)[0])
+        """`poll --json` without `self` (the field has its own tests)."""
+        out = json.loads(self.ok("project-agents", "poll", "--session", session_id, "--json", *args)[0])
+        out.pop("self")
+        return out
+
+    def stamp(self, receiver, seq, cls):
+        """Make queued message `seq` carry sender class `cls`, as one written before D24 does."""
+        path = os.path.join(store.inbox_dir(receiver), "%d.json" % seq)
+        with open(path, encoding="utf-8") as fh:
+            msg = json.load(fh)
+        msg["from"]["class"] = cls
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(msg, fh)
 
     def inbox_files(self):
         base = os.path.join(store.root(), "inbox")
@@ -138,7 +153,73 @@ class TestPair(Hand):
         self.assertEqual(msg["from"], {"session_id": MAIN, "agent_id": None, "name": "main session",
                                        "class": "bypassing"})
         self.assertEqual(store.pending_messages(B)[0]["from"],
-                         {"session_id": A, "agent_id": aid(1), "name": "repo1: general", "class": "unknown"})
+                         {"session_id": A, "agent_id": aid(1), "name": "repo1: general", "class": "prompting"})
+
+
+class TestUnknownSender(Hand):
+    def test_an_unknown_sender_queues_nothing(self):
+        """D24: nothing is queued that the read side could never hand out."""
+        self.tree()
+        err = self.send(aid(1), MAIN, code=2, known=False)
+        self.assertIn("permission mode is not known to orch yet", err)
+        self.assertEqual(self.inbox_files(), [])
+        self.send(aid(1), MAIN)    # its mode is known now
+        self.assertEqual(len(store.pending_messages(A)), 1)
+
+
+class TestPollSelf(Hand):
+    def poll_all(self, session_id, *args):
+        return json.loads(self.ok("project-agents", "poll", "--session", session_id, "--json", *args)[0])
+
+    def test_a_main_session_has_no_self(self):
+        self.tree()
+        self.assertIsNone(self.poll_all(MAIN)["self"])
+        self.assertEqual(sorted(self.poll_all(A)), ["held", "inbox", "notices", "self"])
+
+    def test_the_own_record_as_registry_facts(self):
+        self.put(record(1, owners=[owner(MAIN), owner(OTHER_MAIN)]),
+                 record(2, owners=[agent_owner(1)], state="working"))
+        got = self.poll_all(A)["self"]
+        self.assertEqual(sorted(got), ["busy", "class", "id", "origin", "owners", "served", "shown", "state", "task"])
+        self.assertEqual((got["id"], got["state"], got["shown"], got["origin"]), (aid(1), "idle", "idle", "opened"))
+        self.assertEqual(got["owners"], [{"session_id": MAIN, "agent_id": None},
+                                         {"session_id": OTHER_MAIN, "agent_id": None}])
+        self.assertEqual((got["task"], got["class"], got["served"]), (False, None, False))
+        self.assertTrue(got["busy"])    # B, owned by A, is working
+        self.assertFalse(self.poll_all(B)["self"]["busy"])
+
+    def test_task_class_and_served(self):
+        self.tree()
+        self.modes(MAIN, A)
+        self.mode(A, "bypassPermissions")
+        self.mode(MAIN, "bypassPermissions")
+        with store.lock():
+            store.write_task(aid(1), "do it", MAIN)
+        got = self.poll_all(A)["self"]
+        self.assertEqual((got["task"], got["class"], got["served"]), (True, "bypassing", False))
+        with store.lock():
+            store.remove_file(store.task_path(aid(1)))
+        self.assertFalse(self.poll_all(A)["self"]["task"])
+        self.send(aid(1), MAIN)
+        self.assertEqual([m["seq"] for m in self.poll(A)["inbox"]], [1])
+        self.assertFalse(self.poll_all(A)["self"]["served"])    # handed out, not yet acked
+        self.assertTrue(self.poll_all(A, "--ack", "1")["self"]["served"])
+
+    def test_a_task_that_is_no_regular_file_still_counts(self):
+        self.tree()
+        os.makedirs(store.task_path(aid(1)))
+        self.assertTrue(self.poll_all(A)["self"]["task"])
+
+    def test_self_is_there_under_a_twin_and_for_a_closed_record(self):
+        self.put(record(1), record(2, state="closed"))
+        for pid in (os.getpid(), os.getppid()):
+            path = os.path.join(self.usage_home, "sessions", "%d.json" % pid)
+            with open(path, "w", encoding="utf-8", newline="\n") as fh:
+                json.dump({"pid": pid, "sessionId": A, "cwd": self.tmp}, fh)
+        got = self.poll_all(A)
+        self.assertEqual((got["inbox"], got["self"]["id"]), ([], aid(1)))
+        got = self.poll_all(B)
+        self.assertEqual((got["inbox"], got["held"], got["self"]["state"]), ([], [], "closed"))
 
 
 class TestPoll(Hand):
@@ -260,7 +341,8 @@ class TestPoll(Hand):
 
     def test_an_unknown_sender_class_stays_held(self):
         self.tree()
-        self.send(aid(1), MAIN)    # the sender has no mode file yet
+        self.send(aid(1), MAIN)
+        self.stamp(A, 1, "unknown")    # the sender's mode was not known when it was written
         self.modes(MAIN, A)
         got = self.poll(A)
         self.assertEqual((got["inbox"], got["held"][0]["reason"]), ([], "class-unknown"))
@@ -271,6 +353,7 @@ class TestPoll(Hand):
     def test_two_unknown_classes_are_not_equal(self):
         self.tree()
         self.send(aid(1), MAIN)
+        self.stamp(A, 1, "unknown")
         self.assertEqual(self.poll(A)["inbox"], [])
 
     def test_held_notices_go_to_the_roots_of_both_ends(self):
@@ -359,7 +442,7 @@ class TestPoll(Hand):
 
     def test_an_odd_class_in_a_file_is_unknown(self):
         self.tree()
-        self.mode(A)
+        self.modes(A, MAIN)
         with store.lock():
             msg = store.queue_message(A, {"session_id": MAIN, "agent_id": None, "name": "m"}, "message", "t")
         msg["from"]["class"] = ["prompting"]

@@ -60,7 +60,15 @@ class Env(PABase):
     def pa(self, *argv, **kw):
         return self.run_orch("project-agents", *argv, **kw)
 
-    def open(self, repo, *args, caller=MAIN, code=0):
+    def known(self, session_id, mode="default"):
+        """Write the session's mode first when it has none: an unknown session sends nothing (D24)."""
+        if store.session_class(session_id) is None:
+            pa_gate.note_mode({"session_id": session_id, "permission_mode": mode})
+        return session_id
+
+    def open(self, repo, *args, caller=MAIN, code=0, known=True):
+        if known and ("--for" in args or "--for-file" in args):
+            self.known(caller)
         rc, out, err = self.pa("open", repo, "--caller", caller, *args)
         self.assertEqual(rc, code, "open %s: %s%s" % (repo, out, err))
         return json.loads(out) if rc in (0, 4) and out.strip() else err
@@ -81,6 +89,8 @@ class Env(PABase):
         return a, b
 
     def report(self, agent_id, *args):
+        if "question" in args:
+            self.known(self.rec(agent_id)["session_id"])    # else its owners are not told (D24)
         self.ok("project-agents", "report", "--session", self.rec(agent_id)["session_id"], *args)
 
 
@@ -397,6 +407,7 @@ class TestOpen(Env):
         for n, kind in enumerate(("timeout", "bad-output")):
             with self.subTest(kind=kind):
                 key = "k%d" % n
+                self.known(MAIN)
                 boom = terminal.TerminalError(kind, "tab new", "no answer")
                 with mock.patch.object(terminal.Luneterm, "tab_new", side_effect=boom):
                     rc, _out, err = self.pa("open", self.proj, "--task", key, "--for", "t", "--caller", MAIN)
@@ -494,10 +505,10 @@ class TestOpen(Env):
         path = os.path.join(self.tmp, "big.txt")
         with open(path, "wb") as fh:
             fh.write(b"x" * (64 * 1024 + 1))
-        self.open(self.proj, "--for-file", path, code=2)
+        self.open(self.proj, "--for-file", path, code=2, known=False)
         with open(path, "wb") as fh:
             fh.write(b"\xff")
-        self.open(self.proj, "--for-file", path, code=2)
+        self.open(self.proj, "--for-file", path, code=2, known=False)
         self.assertFalse(os.path.exists(store.root()))
 
     def test_off_refuses_open(self):
@@ -568,7 +579,7 @@ class TestClose(Env):
         rec["terminal"]["tab_id"] = None
         with store.lock():
             store.write_record(rec)
-            store.write_task(aid(1), "t", MAIN)
+            store.write_task(aid(1), "t", self.known(MAIN))
         self.ok("project-agents", "close", aid(1))
         self.assertEqual(self.rec(aid(1))["state"], "closed")
         self.assertFalse(os.path.exists(store.task_path(aid(1))))
@@ -593,6 +604,55 @@ class TestClose(Env):
         self.refuse(2, "project-agents", "focus", "nope")
 
 
+class TestUnknownClassAndClosedReport(Env):
+    def test_a_question_by_an_agent_with_no_mode_notifies_the_root_and_queues_nothing(self):
+        a, b = self.chain()
+        sid = self.rec(b)["session_id"]
+        self.assertIsNone(store.session_class(sid))
+        rc, _out, err = self.pa("report", "--session", sid, "--state", "question", "--question", "ask", "--text", "q?")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("orch: %s's question was not sent to its owners: this session's permission mode is not known "
+                      "to orch yet" % b, err)
+        self.assertEqual(self.rec(b)["state"], "question")
+        self.assertEqual([(n["kind"], n["agent"]) for n in store.read_notices(MAIN)], [("question", b)])
+        self.assertEqual(store.pending_messages(self.rec(a)["session_id"]), [])
+
+    def test_a_second_closed_report_keeps_the_first_reason(self):
+        for how, reason in (("--force", "force"), ("--self", "self")):
+            with self.subTest(how=how):
+                a = self.open(self.proj, "--task", "t" + reason)["id"]
+                if how == "--self":
+                    self.report(a, "--state", "idle")
+                    self.env["LUNETERM_TAB_ID"] = str(self.rec(a)["terminal"]["tab_id"])
+                self.ok("project-agents", "close", a, how)
+                self.assertEqual(self.rec(a)["closed_reason"], reason)
+                at = self.rec(a)["state_at"]
+                self.report(a, "--state", "closed", "--reason", "user")
+                self.report(a, "--state", "closed")
+                rec = self.rec(a)
+                self.assertEqual((rec["closed_reason"], rec["state_at"]), (reason, at))
+                self.refuse(2, "project-agents", "report", "--session", rec["session_id"], "--state", "idle")
+
+    @unittest.skipIf(os.name == "nt", "a #! fake luneterm and SIGHUP are POSIX only")
+    def test_close_self_survives_the_hangup_its_own_tab_close_causes(self):
+        """D7 (2): without `signal.signal(SIGHUP, SIG_IGN)` in cmd_close the process dies before _finish_close."""
+        import subprocess
+        a = self.open(self.proj)["id"]
+        self.report(a, "--state", "idle")
+        env = dict(os.environ)
+        env.update(self.env)
+        env.update({"LUNETERM_TAB_ID": str(self.rec(a)["terminal"]["tab_id"]), "FAKE_LUNETERM_HUP_PARENT": "1",
+                    "PYTHONDONTWRITEBYTECODE": "1"})
+        launcher = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                                "plugin", "bin", "orch")
+        proc = subprocess.run([sys.executable, launcher, "project-agents", "close", a, "--self"], cwd=self.main,
+                              env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        rec = self.rec(a)
+        self.assertEqual((rec["state"], rec["closed_reason"]), ("closed", "self"))
+        self.assertNotIn(rec["terminal"]["tab_id"], [t["id"] for t in self.tabs()])
+
+
 class TestForgetReportTask(Env):
     def test_forget_removes_a_clean_merged_closed_agent(self):
         a = self.open(self.proj)["id"]
@@ -600,6 +660,7 @@ class TestForgetReportTask(Env):
         ra = self.rec(a)
         self.report(a, "--state", "question", "--question", "ask", "--text", "q")    # a message for main
         self.report(a, "--state", "idle")
+        self.known(MAIN)
         with store.lock():
             store.queue_message(ra["session_id"], {"session_id": MAIN, "agent_id": None, "name": "m"}, "message", "hi")
         self.ok("project-agents", "close", a)
@@ -635,7 +696,7 @@ class TestForgetReportTask(Env):
         self.refuse(2, "project-agents", "report", "--session", sid, "--state", "working")
         self.refuse(2, "project-agents", "report", "--session", sid, "--user-input")
         self.ok("project-agents", "report", "--session", sid, "--state", "closed", "--reason", "exit")
-        self.assertEqual(self.rec(aid(1))["closed_reason"], "exit")
+        self.assertIsNone(self.rec(aid(1))["closed_reason"])    # D7 (1): a closed record is not written again
         with store.lock():
             store.write_record(record(2))
         s2 = uid(1002)
@@ -696,12 +757,35 @@ class TestFirstTask(Env):
         self.assertFalse(os.path.lexists(store.task_path(a)))
         self.assertEqual(self.take(sid), ("", ""))
 
-    def test_an_opener_whose_class_is_unknown_stamps_unknown_and_it_is_never_handed_out(self):
-        a = self.open(self.proj, "--for", "t")["id"]    # MAIN has run no hooked tool: no mode file
+    def test_an_opener_whose_class_is_unknown_makes_nothing(self):
+        """D24: `open --for` by a caller with no mode file exits 2 before anything is written or run."""
+        self.open(self.proj, "--for", "t", code=2, known=False)    # MAIN has run no hooked tool: no mode file
+        self.assertEqual(self.records(), {})
+        self.assertEqual(self.calls(), [])
+        self.assertEqual([n for n in os.listdir(store.root()) if n.endswith(".task")] if os.path.isdir(store.root())
+                         else [], [])
+        self.assertEqual(self.branches(self.proj), [])
+        self.assertFalse(os.path.lexists(os.path.join(self.proj, ".claude", "worktrees", "pa-general")))
+        err = self.open(self.proj, "--for", "t", code=2, known=False)
+        self.assertIn("permission mode is not known to orch yet", err)
+
+    def test_a_shared_agent_gets_no_new_owner_from_an_unknown_caller(self):
+        a = self.open(self.proj)["id"]
+        before = self.rec(a)["owners"]
+        self.open(self.proj, "--for", "t", caller=OTHER_MAIN, code=2, known=False)
+        self.assertEqual(self.rec(a)["owners"], before)
+        self.assertEqual(store.pending_messages(self.rec(a)["session_id"]), [])
+
+    def test_an_unknown_stamp_already_on_disk_is_never_handed_out(self):
+        self.mode(MAIN, "default")
+        a = self.open(self.proj, "--for", "t")["id"]
         sid = self.rec(a)["session_id"]
         self.mode(sid, "default")
         with open(store.task_path(a), encoding="utf-8") as fh:
-            self.assertEqual(json.load(fh)["class"], "unknown")
+            task = json.load(fh)
+        task["class"] = "unknown"    # as a task written before D24 may be
+        with open(store.task_path(a), "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(task, fh)
         out, err = self.take(sid)
         self.assertEqual(out, "")
         self.assertIn("a permission class is unknown", err)

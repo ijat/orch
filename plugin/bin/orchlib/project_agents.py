@@ -23,6 +23,8 @@ Neither `list` nor `status`'s records call a terminal.
 `send` queues a message inside a pair only: a main session and an agent it owns or is the root of, or two agents of
 which one owns the other. `poll` hands the receiver one message at a time, until `--ack` of it, and only between
 sessions of the same permission class (prompting or bypassing); anything else stays queued and is listed under `held`.
+A session whose permission mode orch does not know yet writes no message and no first task (D24, exit 2): `poll` could
+never hand it out. `poll --json` also prints "self": the polling session's own record as registry facts, or null.
 A held message waits aside: the next one that may be handed out is, in seq order (the user's ruling Q26). `take-task`
 keeps the same rule for an agent's first task: it is stamped with its opener's class when written, and handed out only
 to a session of that class; otherwise it stays and is held.
@@ -39,6 +41,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import sys
 import uuid
 
@@ -471,6 +474,8 @@ def cmd_open(ns):
     if not pa_store.is_key(key):
         raise OrchError("not a task key ([a-z0-9][a-z0-9-]{0,47}): %.80r" % (key,), 2)
     text = _read_for(ns)
+    if text:    # D24: before the reservation, the owner edge, the worktree, the tab and the task file
+        pa_store.require_known_class(caller)
     drv = _driver()
     python, claude = _executables()
     um_before = None
@@ -611,6 +616,7 @@ def _adopt_other(caller, session_id, key):
         root = roots[0]
         if not isinstance(root.get("repo_root"), str):
             raise OrchError("the caller's chain has no root repo; nothing adopted", 2)
+        pa_store.require_known_class(caller)    # D24: before the record is written
         rec = _adopted_record(repo, key, session_id, cwd)
         rec["root"] = {"session_id": root["session_id"], "repo_root": root["repo_root"]}
         rec["terminal"]["group"] = _group_name(rec["root"])
@@ -752,6 +758,10 @@ def _live(facts, session_id):
 
 
 def cmd_close(ns):
+    if ns.self and hasattr(signal, "SIGHUP"):
+        # D7 (2): the tab close below hangs up this very process; ignore SIGHUP for the rest of the run so it still
+        # reaches _finish_close. Windows has no SIGHUP, so nothing changes there.
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
     facts = sessionfacts.read()    # outside the lock: it runs `ps`
     drv = terminal.driver(os.environ)
     with pa_store.lock():
@@ -860,6 +870,8 @@ def cmd_report(ns):
         rec = _session_record(records, ns.session)
         if rec["state"] == "closed" and (state != "closed" or ns.user_input or ns.compacted):
             raise OrchError("%s is closed; it takes only --state closed" % rec["id"], 2)
+        if rec["state"] == "closed":
+            return 0    # D7 (1): a second closed report keeps the first closed_reason
         now = pa_store.timestamp()
         if ns.user_input:
             rec["user_input_at"] = now
@@ -888,8 +900,12 @@ def cmd_report(ns):
                                   "%s: %s" % (ns.question, asked))
             sender = {"session_id": rec["session_id"], "agent_id": rec["id"], "name": rec["name"]}
             text = "%s is asking (%s): %s" % (rec["name"], ns.question, asked)
-            for sid in dict.fromkeys(o["session_id"] for o in rec["owners"]):
-                pa_store.queue_message(sid, sender, "message", text)
+            if pa_store.session_class(rec["session_id"]) is None:    # D24: the roots keep the notice
+                sys.stderr.write("orch: %s's question was not sent to its owners: this session's permission mode is "
+                                 "not known to orch yet\n" % rec["id"])
+            else:
+                for sid in dict.fromkeys(o["session_id"] for o in rec["owners"]):
+                    pa_store.queue_message(sid, sender, "message", text)
     return 0
 
 
@@ -1043,6 +1059,17 @@ def _notify_held(records, session_id, rec, held):
                                   "held", rec["id"] if rec else None, receiver if rec else "", text, dedupe=True)
 
 
+def _self_facts(records, rec):
+    """D6: the polling session's own record as registry facts only, or None when no record names it."""
+    if rec is None:
+        return None
+    return {"id": rec["id"], "state": rec["state"], "shown": pa_store.shown_state(rec), "origin": rec["origin"],
+            "task": os.path.lexists(pa_store.task_path(rec["id"])), "class": pa_store.session_class(rec["session_id"]),
+            "busy": any(pa_store.busy(d) for d in pa_store.descendants(records, rec)),
+            "served": rec["served_at"] is not None,
+            "owners": [{"session_id": o["session_id"], "agent_id": o["agent_id"]} for o in rec["owners"]]}
+
+
 def cmd_poll(ns):
     session_id = ns.session
     if not pa_store.is_uuid(session_id):
@@ -1060,7 +1087,7 @@ def cmd_poll(ns):
     elif held:
         _notify_held(records, session_id, rec, held)
     out = {"inbox": deliverable[:1], "notices": pa_store.read_notices(session_id),
-           "held": [_held(m, reason) for m, reason in held]}
+           "held": [_held(m, reason) for m, reason in held], "self": _self_facts(records, rec)}
     if facts.state != sessionfacts.OK:
         out["sessions"] = facts.state    # no twin check was possible
     print(json.dumps(out, separators=(",", ":")))
