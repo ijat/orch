@@ -1165,6 +1165,49 @@ test('actions: a clash shows its facts, and Cancel drops the action and runs not
   await h.ui.unmount()
 })
 
+test('actions: a clash older than ten minutes still offers Go ahead anyway and Cancel; after Cancel another press runs', async ($, on) => {
+  const { w, clock, h, press, tick, texts } = await clashPane($, on, 'wait')
+  await clock.advance(15 * 60000)
+  await tick()
+  expect((await texts()).includes('Clash: stop dark-glass')).toBe(true)
+  expect((await h.ui.find({ type: 'Button', key: `pa:go:${CK}` }))?.text).toBe('Go ahead anyway')
+  expect((await h.ui.find({ type: 'Button', key: `pa:cancel:${CK}` }))?.text).toBe('Cancel')
+  expect(hasOverride(w)).toBe(false)
+  await press(`pa:open:${paAid(3)}`) // held off while the action waits
+  expect(acts(w)).toHaveLength(2)
+  await press(`pa:cancel:${CK}`)
+  await tick()
+  expect(await h.ui.find({ type: 'Button', key: `pa:go:${CK}` })).toBeUndefined()
+  expect((await texts()).includes('Clash: stop dark-glass')).toBe(false) // another check is cut at ten minutes as before
+  await press(`pa:open:${paAid(3)}`)
+  expect(acts(w)).toHaveLength(3)
+  await h.ui.unmount()
+})
+
+test('actions: a pending action whose row is no longer drawn shows its buttons under the header', async ($, on) => {
+  const { w, h, press, tick, texts } = await actPane($, on)
+  const tab = paAid(1)
+  w.paDo = a => {
+    const verb = a.slice(1)
+    if (verb[0] === 'close' && !verb.includes('--force')) return BUSY(tab, paAid(2))
+    return verb[0] === 'close' ? OK : refused('orch: no answer')
+  }
+  await press(`pa:stop:${tab}`)
+  expect((await h.ui.find({ type: 'Button', key: 'pa:force' }))?.text).toBe('Stop tab-labels')
+  // the record is forgotten by another session: its row is gone, the confirm is still drawn
+  const list = JSON.parse(w.pa!.list.stdout)
+  list.agents = list.agents.filter((x: { id: string }) => x.id !== tab)
+  w.pa!.list = paOk(list)
+  await tick()
+  expect((await texts()).some(l => l.includes('anyway?'))).toBe(true)
+  expect((await h.ui.find({ type: 'Button', key: 'pa:keep' }))?.text).toBe('Keep running')
+  await press('pa:keep')
+  expect(await h.ui.find({ type: 'Button', key: 'pa:keep' })).toBeUndefined()
+  await press(`pa:open:${paAid(3)}`)
+  expect(acts(w)).toHaveLength(2)
+  await h.ui.unmount()
+})
+
 test('actions: only the press overrides (R1): nothing else runs `check override`; the press runs one, then the verb', async ($, on) => {
   const { w, clock, h, press, tick } = await clashPane($, on, null)
   const quiet = async (what: string) => {

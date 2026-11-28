@@ -381,6 +381,15 @@ test('checks: those by this session or by a session of a shown agent; open ones 
   expect(model([], { checks: checks.filter(c => c.by !== ME) }).checks).toEqual([])
 })
 
+test('checks: the check of the pane\'s own pending action stays past ten minutes; the others are still cut', () => {
+  const checks = parseChecks(checksOf([
+    check(ck(1), { by: ME, state: 'clash', created: ago(40), decided_at: ago(30) }),
+    check(ck(2), { by: ME, state: 'clash', created: ago(40), decided_at: ago(30) }),
+  ]))!
+  expect(model([], { checks }).checks).toEqual([])
+  expect(model([], { checks, pinnedCheck: ck(2) }).checks.map(c => c.id)).toEqual([ck(2)])
+})
+
 // -- suggestions -------------------------------------------------------------------------------------------------
 
 test('suggestions: repos the registry knows and the card does not show, newest first, at most five', () => {

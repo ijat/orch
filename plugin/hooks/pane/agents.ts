@@ -379,6 +379,7 @@ export type Model = {
 export type ModelInput = {
   list: PaList | null; poll: Poll | null; checks: PaCheck[] | null; tasks: StatusTask[]
   me: string; myRepo: string | null; windows: boolean; settings: PaSettings; now: number
+  pinnedCheck?: string | null // the check of the pane's own pending action: it stays while the action waits on it
 }
 
 const WARNING_WORDS: Record<string, string> = { 'last-tab': 'last tab: close it by hand', 'tab-mismatch': 'tab mismatch', 'tab-missing': 'tab missing' }
@@ -537,7 +538,8 @@ export function cardModel(input: ModelInput): Model {
     lines.push({ kind: n.kind, icon: n.kind === 'question' ? '?' : n.kind === 'closed-idle' ? '✓' : '!', text, age: elapsed(n.at, now) })
   }
 
-  // Clash checks (D10): by this session or by a session of a record the card shows; open ones, and settled ones for ten minutes.
+  // Clash checks (D10): by this session or by a session of a record the card shows; open ones, settled ones for ten minutes, and the check of
+  // the pane's own pending action for as long as it is pending (its `Go ahead anyway` and `Cancel` are drawn on that row).
   const mine = new Set([me, ...scoped.map(a => a.sessionId)])
   const names = (c: PaCheck, id: string) => {
     const party = [...c.affected, ...c.blockers].find(p => p.ask === id)
@@ -548,7 +550,7 @@ export function cardModel(input: ModelInput): Model {
     if (!mine.has(c.by)) continue
     const state = c.overriddenAt !== null ? 'overridden' : c.state
     const settled = time(c.overriddenAt) ?? time(c.decidedAt) ?? time(c.created)
-    if (state !== 'open' && (settled === null || now - settled > CHECK_SHOWN_MS)) continue
+    if (state !== 'open' && c.id !== input.pinnedCheck && (settled === null || now - settled > CHECK_SHOWN_MS)) continue
     const words = checkWords(c, byId)
     const headline = state === 'open' ? `Waiting: ${words}` : state === 'clash' ? `Clash: ${words}` : state === 'clear' ? `Clear: ${words}` : `Overridden: ${words}`
     checks.push({

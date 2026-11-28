@@ -20,7 +20,7 @@ import { parseGate, parsePoll, sanitize } from '../pa/lib'
 import type { Gate, Poll } from '../pa/lib'
 import {
   ADOPT_NO_MODE, ASK_FAILED, CHECK_GONE, CHECK_LIST_ARGV, GATE_ARGV, LIST_ARGV, NOTERM_TEXT, NO_SETTINGS, OFF_TEXT, OPEN_TIMEOUT, SETTING_NAMES, addPath, advance, busyBelow,
-  busyIds, cardKind, cardModel, checkAskArgv, checkLines, driverBanner, forceConfirm, foldedWords, headerWords, isPath, isTaskKey, isUuid, needsCheck, nextValue, nothingToOverride,
+  busyIds, cardKind, cardModel, checkAskArgv, checkLines, driverBanner, forceConfirm, foldedWords, headerWords, inScope, isPath, isTaskKey, isUuid, needsCheck, nextValue, nothingToOverride,
   overrideArgv, parseCheckRecord, parseChecks, parseList, parseOpenUnmanaged, parseSetting, pollArgv, refusalLine, repoOf, repoTitle, settingGetArgv, verbArgv,
 } from './agents'
 import type { AgentRow, PaAction, PaCheck, PaList, PaPress, PaResult, PaSettings, SettingName, VerbSpec } from './agents'
@@ -782,13 +782,19 @@ async function expireLost($: EngineInterface) {
   }
 }
 
-// An agent that is working, starting or being adopted, or a clash check that waits: the card's spinners turn (gate on only).
+// An agent the card shows that is working, starting or being adopted, or a clash check of the card's that waits: the card's spinners
+// turn (gate on only). The same scope as the card (`inScope`, and checks by this session or a shown record's session).
 async function paBusy($: EngineInterface): Promise<boolean> {
   const gate = await read($, paGate)
   if (!gate?.on) return false
+  const me = await paMe($)
+  if (me === null) return false
   const data = await read($, paData)
-  return (data.list?.agents ?? []).some(a => a.state !== 'closed' && ['working', 'starting', 'adopting'].includes(a.shown))
-    || (data.checks ?? []).some(c => c.state === 'open' && c.overriddenAt === null)
+  const windows = (await $.env.get('OS')) === 'Windows_NT'
+  const scoped = data.list ? inScope(data.list, me, await read($, paRepo), windows) : []
+  const mine = new Set([me, ...scoped.map(a => a.sessionId)])
+  return scoped.some(a => a.state !== 'closed' && ['working', 'starting', 'adopting'].includes(a.shown))
+    || (data.checks ?? []).some(c => c.state === 'open' && c.overriddenAt === null && mine.has(c.by))
 }
 
 async function spinIfRunning($: EngineInterface) {
@@ -2815,7 +2821,7 @@ export const registerPane: Register = on => {
       const myRepo = await read($, paRepo)
       const windows = (await $.env.get('OS')) === 'Windows_NT'
       const banner = await read($, paBanner)
-      const model = cardModel({ list: data.list, poll: data.poll, checks: data.checks, tasks: everyTask, me, myRepo, windows, settings, now: now ?? Date.now() })
+      const model = cardModel({ list: data.list, poll: data.poll, checks: data.checks, tasks: everyTask, me, myRepo, windows, settings, now: now ?? Date.now(), pinnedCheck: paNow?.checkId ?? null })
       const counts = model.header
       if (!isExpanded('pa:card', true)) {
         const f = foldedWords(counts, spin ?? '')
@@ -2902,6 +2908,23 @@ export const registerPane: Register = on => {
         )
       }
 
+      // An action (or the line a finished one left) whose row is not drawn any more, and a pending clash check with no row of its own,
+      // still show their lines and buttons: right under the header, so nothing waits on a control that is not there.
+      const drawn = new Set<string>(['add'])
+      const walk = (rows: AgentRow[]) => rows.forEach(r => { drawn.add(r.id); walk(r.children) })
+      model.groups.forEach(g => walk(g.rows))
+      model.unmanaged.rows.forEach(u => drawn.add(u.sessionId))
+      model.closed.rows.forEach(c => drawn.add(c.id))
+      const orphanKeys = [...new Set([paNow?.rowKey, paRes?.key].filter((k): k is string => k !== undefined && !drawn.has(k)))]
+      const checkPending = paNow && paNow.checkId !== null && (paNow.phase === 'waiting' || paNow.phase === 'clash')
+      const checkShown = checkPending && model.checks.some(c => c.id === paNow.checkId)
+      const orphan: RenderChildren[] = [
+        ...orphanKeys.flatMap(k => paLines(k)),
+        ...(checkPending && !checkShown && paNow.checkId !== null
+          ? [<Box flexDirection="row" columnGap={2}>{paChoice(`pa:go:${paNow.checkId}`, 'Go ahead anyway', () => paGoAhead($))}{paChoice(`pa:cancel:${paNow.checkId}`, 'Cancel', () => paCancel($))}</Box>]
+          : []),
+      ]
+
       const readError = data.errors.list ? [<Text color="warning">{clip(`could not read agents: ${sanitize(data.errors.list, 160)}`, room)}</Text>] : []
       return cardFrame([
         paTitle('pa:card', true, repo ? `Project agents · ${repo}` : 'Project agents',
@@ -2912,6 +2935,7 @@ export const registerPane: Register = on => {
             </Text>)),
         ...(banner ? [blank, <Text color="warning">{sanitize(banner, 200)}</Text>] : []),
         ...(readError.length > 0 ? [blank, ...readError] : []),
+        ...(orphan.length > 0 ? [blank, ...orphan] : []),
         ...dividerSection('Alerts', undefined, alerts),
         ...dividerSection('Clash checks', undefined, checks),
         ...model.groups.flatMap(g => dividerSection(g.title, undefined, g.rows.map((r, i) => paRow(r, 0, i === 0)))),
