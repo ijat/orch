@@ -5,7 +5,9 @@
 // when it has its shape (ids are checked against their patterns), and every text is passed through `sanitize` before
 // the model hands it on to be drawn.
 
-import type { StatusTask } from '../../types'
+import type {
+  CheckParty, CheckTarget, PaAction, PaAgent, PaCheck, PaList, PaOwner, PaSettings, PaUnmanaged, SettingName, StatusTask, VerbSpec,
+} from '../../types'
 import { HELD_WORDS, sanitize } from '../pa/lib'
 import type { Gate, Poll } from '../pa/lib'
 import { elapsed } from './lib'
@@ -57,18 +59,12 @@ const baseName = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, '').
 
 // -- the answers the card reads ----------------------------------------------------------------------
 
-export type PaOwner = { sessionId: string; agentId: string | null }
-export type PaQuestion = { kind: string; text: string }
-export type PaAgent = {
-  id: string; sessionId: string; task: string; name: string; origin: 'opened' | 'adopted'; repoRoot: string
-  root: { sessionId: string; repoRoot: string } | null
-  owners: PaOwner[]; state: string; stateAt: string | null; servedAt: string | null
-  question: PaQuestion | null; closedReason: string | null
-  byOrch: boolean // the terminal's tab was opened by orch (counts toward the cap)
-  shown: string; twin: boolean; live: boolean | null; closeBlocked: string | null
-}
-export type PaUnmanaged = { sessionId: string; name: string; cwd: string; adoptable: boolean }
-export type PaList = { agents: PaAgent[]; sessions: string; unmanaged: PaUnmanaged[] | null; unreadable: number }
+// The shapes of the answers, the settings and the action are in the plugin's types contract (plugin/types), where the card
+// keeps them in its state.
+export type {
+  CheckParty, CheckState, CheckTarget, PaAction, PaAgent, PaCheck, PaList, PaOwner, PaPhase, PaQuestion, PaResult, PaSettings, PaUnmanaged,
+  SettingName, VerbSpec,
+} from '../../types'
 
 const STATES = ['starting', 'adopting', 'working', 'idle', 'question', 'closed']
 const BUSY_SHOWN = ['starting', 'adopting', 'working', 'question']
@@ -135,15 +131,6 @@ export function parseList(stdout: string): PaList | null {
   return { agents, sessions: isStr(data.sessions) ? data.sessions : '', unmanaged, unreadable }
 }
 
-export type CheckState = 'open' | 'clear' | 'clash'
-export type CheckParty = { kind: string; id: string; name: string; why: string; ask: string | null }
-export type PaCheck = {
-  id: string; by: string; repo: string; action: string; target: string
-  asked: { sessionId: string; reply: string | null }[]
-  affected: CheckParty[]; blockers: CheckParty[]; unknown: { kind: string; id: string; why: string }[]
-  state: CheckState; created: string; decidedAt: string | null; overriddenAt: string | null; overriddenBy: string | null
-}
-
 const ACTIONS = ['merge', 'push', 'forget', 'stop', 'adopt']
 const REPLIES = ['ok', 'wait', 'stop']
 
@@ -193,10 +180,8 @@ export function parseChecks(stdout: string): PaCheck[] | null {
 
 // -- settings ----------------------------------------------------------------------------------------
 
-export type PaSettings = { mode: 'auto' | 'offer' | 'off' | null; max: number | null; idleMin: number | null }
 export const NO_SETTINGS: PaSettings = { mode: null, max: null, idleMin: null }
 
-export type SettingName = 'project_agents' | 'project_agents_max' | 'project_agent_idle_min'
 export const SETTING_NAMES: SettingName[] = ['project_agents', 'project_agents_max', 'project_agent_idle_min']
 const MODES = ['auto', 'offer', 'off']
 const MAX_STEPS = [2, 3, 4, 6, 8, 10]
@@ -304,8 +289,6 @@ export function openArgv(path: string, me: string, windows: boolean, opts: { tas
   if (!isPath(path, windows) || !isUuid(me) || (opts.task != null && !isTaskKey(opts.task))) return null
   return [PA, 'open', path, ...(opts.task ? ['--task', opts.task] : []), '--caller', me, ...(opts.fresh ? ['--new'] : [])]
 }
-
-export type CheckTarget = { action: 'stop' | 'adopt' | 'forget' | 'merge' | 'push'; flag: '--agent' | '--session' | '--branch'; value: string }
 
 export function checkAskArgv(repo: string, target: CheckTarget, me: string, windows: boolean): string[] | null {
   if (!isPath(repo, windows) || !isUuid(me)) return null
@@ -659,13 +642,6 @@ export const CHECK_GONE = 'the check is gone; ask again'
 export const OPEN_TIMEOUT = 'may still be opening; it shows here once it does'
 export const ASK_FAILED = 'could not ask for a clash check'
 
-// The verb a press runs, without its `--check`.
-export type VerbSpec =
-  | { v: 'focus' | 'release'; id: string }
-  | { v: 'close'; id: string; force: boolean }
-  | { v: 'adopt'; sessionId: string; task: string | null }
-  | { v: 'open'; path: string; task: string | null; fresh: boolean }
-
 // The argv (after `orch`) of a verb, with `check` when one is given; null when a value failed its pattern.
 export function verbArgv(spec: VerbSpec, me: string, windows: boolean, check: string | null): string[] | null {
   switch (spec.v) {
@@ -676,21 +652,6 @@ export function verbArgv(spec: VerbSpec, me: string, windows: boolean, check: st
     case 'open': return openArgv(spec.path, me, windows, { task: spec.task, fresh: spec.fresh })
   }
 }
-
-export type PaPhase = 'running' | 'confirm' | 'waiting' | 'clash' | 'unmanaged'
-// The one action in flight. Plain data (it is kept in an atom for the drawing); `checkId` is set once a check was asked.
-export type PaAction = {
-  rowKey: string // the row its lines appear under: an agent id, a session id, or `add`
-  spec: VerbSpec
-  route: { repo: string; target: CheckTarget } | null
-  phase: PaPhase
-  checkId: string | null
-  askedRead: number // the number of the last read that began before the check was asked: it does not judge the check
-  text: string | null // the question of `confirm` and `unmanaged`
-  forceLabel: string // the label of the forced stop's button
-  unmanaged: PaUnmanaged[]
-}
-export type PaResult = { key: string; line: string; tone: 'error' | 'warning' }
 
 // The ids after `has busy agents below it: ` in the CLI's refusal of a plain stop.
 export function busyIds(stderr: string): string[] {

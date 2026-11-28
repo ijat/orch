@@ -3,6 +3,8 @@
 // Everything that arrives here from another session or from the model (a poll's text, a tool's input, orch's output) is
 // data: it is checked, cleaned and capped before it reaches the user's screen, the model or a command line.
 
+import type { Gate, Owner, Poll, PollHeld, PollMessage, PollNotice, Self } from '../../types'
+
 export const OPEN_TOOL = 'orch_open'
 export const SEND_TOOL = 'orch_send'
 export const OPEN_TOOL_FULL = `mcp__orch__${OPEN_TOOL}`
@@ -33,12 +35,8 @@ export const utf8Bytes = (text: string) => new TextEncoder().encode(text).length
 
 // -- the two JSON answers the mod reads -----------------------------------------------------------
 
-// `detail`: the gate's own words for why it is off (null when it gave none); `setting`: the stored setting before the
-// terminal rule (null when it is not one of the three values).
-export type Gate = {
-  on: boolean; value: 'auto' | 'offer' | 'off'; why: 'setting' | 'no-terminal' | null
-  detail: string | null; setting: 'auto' | 'offer' | 'off' | null
-}
+// Their shapes are in the plugin's types contract (plugin/types), where the pane's card keeps them in its state.
+export type { Gate, Owner, Poll, PollHeld, PollMessage, PollNotice, Self } from '../../types'
 
 // The gate verb's answer: one JSON object with `v` 1 and a string `value`, or null (anything else is `off`).
 export function parseGate(stdout: string): Gate | null {
@@ -51,20 +49,6 @@ export function parseGate(stdout: string): Gate | null {
   const detail = typeof data.detail === 'string' && data.detail !== '' ? data.detail : null
   return { on: value !== 'off', value, why: value === 'off' ? why : null, detail, setting }
 }
-
-export type PollMessage = { seq: number; kind: string; text: string; fromSession: string; fromAgent: string | null; fromName: string }
-// `kind` and `at` are as the notice file has them ('' and null when it has none).
-export type PollNotice = { seq: number; name: string; text: string; kind: string; at: string | null }
-export type PollHeld = { seq: number; name: string; reason: string }
-// The polling session's own record (D6), registry facts only; null when no record names this session.
-export type Owner = { sessionId: string; agentId: string | null }
-export type Self = {
-  id: string; state: string; origin: 'opened' | 'adopted'; task: boolean; busy: boolean; served: boolean
-  class: 'prompting' | 'bypassing' | null // the session's own permission class (null: not known to orch yet)
-  owners: Owner[]
-}
-// `mode`: the session's mode as orch has it on file, read once with the judgement (null: unknown or absent).
-export type Poll = { message: PollMessage | null; notices: PollNotice[]; held: PollHeld[]; self: Self | null; mode: string | null }
 
 const isSeq = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 1
 

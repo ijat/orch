@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { About, AboutPart, AskState, ChangeDraft, DoctorState, Draft, Drafts, IndexStatus, PlainEntry, QState, Snapshot, StatusJson, StatusMilestone, StatusQuestion, StatusStep, StatusTask, Tab } from '../../types'
+import type { About, AboutPart, AskState, ChangeDraft, DoctorState, Draft, Drafts, IndexStatus, PaData, PlainEntry, QState, Snapshot, StatusJson, StatusMilestone, StatusQuestion, StatusStep, StatusTask, Tab } from '../../types'
 import {
   ago, askContext, barCells, barLayout, clip, dividerLine, elapsed, fold, headingLine, goalLine, hhmm, idleMinutes, indexCandidates, indexDetails, indexHeadline, indexTarget,
   doctorAutoCount, doctorCouldNot, doctorProblems, doctorUnfixed, parseDoctor,
@@ -17,13 +17,13 @@ import {
 import type { ItemState, MdLine, MemoryState } from './lib'
 import { noteTurnEnd } from '../pa/register'
 import { parseGate, parsePoll, sanitize } from '../pa/lib'
-import type { Gate, Poll } from '../pa/lib'
+import type { Gate } from '../pa/lib'
 import {
   ADOPT_NO_MODE, ASK_FAILED, CHECK_GONE, CHECK_LIST_ARGV, GATE_ARGV, LIST_ARGV, NOTERM_TEXT, NO_SETTINGS, OFF_TEXT, OPEN_TIMEOUT, SETTING_NAMES, addPath, advance, busyBelow,
   busyIds, cardKind, cardModel, checkAskArgv, checkLines, driverBanner, forceConfirm, foldedWords, headerWords, inScope, isPath, isTaskKey, isUuid, needsCheck, nextValue, nothingToOverride,
   overrideArgv, parseCheckRecord, parseChecks, parseList, parseOpenUnmanaged, parseSetting, pollArgv, refusalLine, repoOf, repoTitle, settingGetArgv, verbArgv,
 } from './agents'
-import type { AgentRow, PaAction, PaCheck, PaList, PaPress, PaResult, PaSettings, SettingName, VerbSpec } from './agents'
+import type { AgentRow, PaAction, PaCheck, PaPress, PaResult, PaSettings, SettingName, VerbSpec } from './agents'
 import { ensureLoaded, formatRow, pillsRow, pressFormat, pressPills, pressSetting, settingRows } from '../ui/format-view'
 
 const PANE = 'orch-pane'
@@ -86,11 +86,7 @@ const qstate = atom({ plugin: 'orch', key: 'qstate' } as const, EMPTY_Q)
 const hist = atom({ plugin: 'orch', key: 'hist' } as const, { query: '', page: 0 })
 
 // The Project agents card's reads (steps 2 and 3 of M5). `gate` is null until it has been read (or when it failed or printed a
-// bad shape): the card is then not drawn. The three answers keep their last good value and the last error of each read.
-type PaData = {
-  list: PaList | null; poll: Poll | null; checks: PaCheck[] | null
-  errors: { list: string | null; poll: string | null; checks: string | null }
-}
+// bad shape): the card is then not drawn. The three answers keep their last good value and the last error of each read (PaData).
 const PA_EMPTY: PaData = { list: null, poll: null, checks: null, errors: { list: null, poll: null, checks: null } }
 const paGate = atom({ plugin: 'orch', key: 'paGate' } as const, null as Gate | null, { shape: 'pa-gate-1' })
 const paData = atom({ plugin: 'orch', key: 'paData' } as const, PA_EMPTY, { shape: 'pa-data-1' })
