@@ -632,7 +632,7 @@ def cond_clash_check(ctx, check_id):
     from . import pa_check, pa_gate, pa_store, settings    # pa_check imports project_agents, which imports this module
     if pa_gate.effective(settings.load(), os.environ)[0] == "off":
         return Cond(11, "clash check", True, "project agents are off")
-    ask = "orch project-agents check ask %s --for merge --branch %s" % (shlex.quote(ctx.repo), shlex.quote(ctx.branch))
+    ask = "orch project-agents check ask %s --for merge --branch %s --json" % (shlex.quote(ctx.repo), shlex.quote(ctx.branch))
     if check_id is None:
         return Cond(11, "clash check", False, "pass --clash-check <id> from: %s" % ask)
     try:

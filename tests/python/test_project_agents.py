@@ -159,7 +159,7 @@ class TestOpen(Env):
         self.report(b, "--state", "question", "--question", "permission", "--text", "x")
         self.refuse(2, "project-agents", "close", a)
         self.report(b, "--state", "idle")
-        self.ok("project-agents", "close", a)
+        self.ok("project-agents", "close", a, *self.stop_check(a))
         self.assertEqual(self.rec(a)["closed_reason"], "user")
         close = self.calls("ctl", "tab", "close")
         self.assertEqual(close, [["ctl", "tab", "close", str(self.rec(a)["terminal"]["tab_id"])]])
@@ -697,7 +697,7 @@ class TestForgetReportTask(Env):
 
     def test_forget_refuses_a_dirty_worktree_and_keeps_everything(self):
         a = self.open(self.proj)["id"]
-        self.ok("project-agents", "close", a)
+        self.ok("project-agents", "close", a, *self.stop_check(a))
         check = self.forget_check(a)    # asked while the worktree is clean; a dirty one makes the check a clash
         with open(os.path.join(self.rec(a)["cwd"], "new.txt"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("x")
@@ -869,7 +869,7 @@ class TestFirstTask(Env):
         a = self.open(self.proj, "--for", "t")["id"]
         self.take(self.rec(a)["session_id"])
         self.assertTrue(os.path.isfile(store.task_path(a)))
-        self.ok("project-agents", "close", a)
+        self.ok("project-agents", "close", a, *self.stop_check(a))
         self.assertFalse(os.path.lexists(store.task_path(a)))
 
 

@@ -2054,8 +2054,11 @@ class TestClashCheck(GitBase):
 
     def test_on_without_an_id_is_refused_with_the_command_to_run(self):
         err = self.refuse_merge("FAIL 11 clash check: pass --clash-check <id> from: orch project-agents check ask %s "
-                                "--for merge --branch orch/add-login" % self.repo)
+                                "--for merge --branch orch/add-login --json" % self.repo)
         self.assertNotIn("Traceback", err)
+        cmd = err.split("from: ", 1)[1].split("\n")[0].strip()    # F1: the printed command parses and runs
+        out, _ = self.ok(*shlex.split(cmd)[1:], "--caller", self.ASKER)
+        self.assertRegex(json.loads(out)["id"], r"^ck-[0-9a-f]{12}$")
 
     def test_check_shows_the_row_in_both_states(self):
         rc, out, err = self.merge("--check", "--recheck-ok")

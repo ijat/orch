@@ -5,6 +5,7 @@ is patched, so every time the code reads is the test's."""
 import datetime
 import json
 import os
+import shlex
 import subprocess
 import sys
 import unittest
@@ -330,6 +331,17 @@ class VerbBase(CheckBase):
         self.assertEqual(rc, code, "%r: %s%s" % (argv, out, err))
         return out + err
 
+    def run_hint(self, out):
+        """F1/S2: the `check ask` command a refusal prints runs as printed (through shlex.split) and prints a check."""
+        cmd = out.split("run `", 1)[1].split("`", 1)[0] if "run `" in out else out.split("`")[1]
+        argv = shlex.split(cmd)
+        self.assertEqual(argv[:3], ["orch", "project-agents", "check"], cmd)
+        rc, text, err = self.run_orch(*argv[1:], env={"CLAUDE_CODE_SESSION_ID": PANE})
+        self.assertEqual(rc, 0, "%s: %s%s" % (cmd, text, err))
+        got = json.loads(text)
+        self.assertRegex(got["id"], r"^ck-[0-9a-f]{12}$")
+        return got
+
     def ask_for(self, action, flag, value, caller=PANE, repo=None):
         rc, out, err = self.run_orch("project-agents", "check", "ask", repo or self.repo, "--for", action, flag, value,
                                      "--caller", caller, "--json")
@@ -352,6 +364,8 @@ class VerbBase(CheckBase):
                 out = self.verb(argv + extra, code=2)
                 self.assertIn(why, out)
                 self.assertIn("check ask", out)
+                got = self.run_hint(out)
+                self.assertEqual((got["action"], got["target"]), (action, {flag[2:]: value}))
                 self.assertEqual(same(), before)
         self.t = T0 + 601
         out = self.verb(argv + ["--check", keep["id"]], code=2)
@@ -536,9 +550,37 @@ class CloseChecks(VerbBase):
         self.verb(["close", aid(1), "--force"], env={"LUNETERM_INSTANCE": "bad"})
         self.assertEqual(self.same(), ("closed", "force"))
 
-    def test_plain_close_and_self_close_need_no_check(self):
+    def test_plain_close_of_an_idle_record_needs_no_check(self):
+        self.put_record(record(1, repo_root=self.repo, state="idle"))
         self.verb(["close", aid(1)])
-        self.assertEqual(self.same(), ("closed", "user"))
+        self.assertEqual(self.same()[0], "closed")
+
+    def busy_one(self):
+        self.put_record(record(1, repo_root=self.repo, state="working"))
+        self.assertTrue(store.busy(store.load_record(aid(1))))
+
+    def test_s1_plain_close_of_a_busy_record_is_a_stop_and_needs_a_check(self):
+        self.busy_one()
+        out = self.verb(["close", aid(1)], code=2)
+        self.assertIn("needs a clear clash check", out)
+        self.assertEqual(self.run_hint(out)["action"], "stop")
+        self.assertEqual(self.same(), ("working", None))
+        self.assertIn("is for forget, not stop", self.verb(
+            ["close", aid(1), "--check", self.ask_for("forget", "--agent", aid(1))["id"]], code=2))
+        self.assertEqual(self.same(), ("working", None))
+
+    def test_s1_a_clear_stop_check_lets_a_plain_close_of_a_busy_record_go(self):
+        self.busy_one()
+        got = self.ask_for("stop", "--agent", aid(1))
+        self.assertEqual(got["state"], "clear")    # no live session of agent 1: nobody to ask
+        self.verb(["close", aid(1), "--check", got["id"]])
+        self.assertEqual(self.same()[0], "closed")
+
+    def test_s1_gate_off_a_plain_close_of_a_busy_record_runs_as_built(self):
+        self.busy_one()
+        self.ok("setting", "set", "project_agents", "off")
+        self.verb(["close", aid(1)])
+        self.assertEqual(self.same()[0], "closed")
 
     def test_a_clear_check_lifts_neither_the_tab_missing_nor_the_last_tab_refusal(self):
         # tab-missing: the session may be live, its tab is not in the terminal
@@ -590,7 +632,9 @@ class AdoptChecks(VerbBase):
         for check_id, why in ((None, "needs a clear clash check"), ("ck-000000000000", "not a readable check"),
                               (other, "is for")):
             with self.subTest(check=check_id):
-                self.assertIn(why, self.adopt(check_id, code=2))
+                out = self.adopt(check_id, code=2)
+                self.assertIn(why, out)
+                self.assertEqual(self.run_hint(out)["target"], {"session": S1})    # F1: the hint runs as printed
                 self.assertEqual(self.records(), [])
         self.assertEqual(store.pending_messages(S1), [m for m in store.pending_messages(S1) if m["kind"] == "check"])
         self.t = T0 + 601
@@ -645,6 +689,17 @@ class PaneRoute(VerbBase):
         self.verb(["close", aid(1), "--force", "--check", got["id"]])
         rec = store.load_record(aid(1))
         self.assertEqual((rec["state"], rec["closed_reason"]), ("closed", "force"))
+
+
+class HintQuoting(VerbBase):
+    def test_f1_a_repo_with_a_space_and_a_quote_makes_a_hint_that_splits_back(self):
+        from orchlib import project_agents
+        repo = "/tmp/a b/it's"
+        with self.assertRaises(OrchError) as ctx:
+            project_agents._need_check(True, None, repo, "forget", "--agent", aid(1))
+        cmd = str(ctx.exception).split("run `", 1)[1].split("`", 1)[0]
+        self.assertEqual(shlex.split(cmd), ["orch", "project-agents", "check", "ask", repo, "--for", "forget",
+                                            "--agent", aid(1), "--json"])
 
 
 class Reader(CheckBase):

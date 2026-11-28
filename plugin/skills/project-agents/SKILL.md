@@ -67,7 +67,7 @@ with, so a changed role file reaches it only after a compaction. The text tells 
 
 ## Clash checks
 
-While project agents are on, `forget`, a forced stop (`close --force`) and adopting a session (`adopt <session-id>`)
+While project agents are on, `forget`, a stop (`close --force`, or a plain `close` of an agent that is working or starting) and adopting a session (`adopt <session-id>`)
 each need a clear clash check, and still happen only on your user's own request. First run
 `orch project-agents check ask <repo> --for forget|stop|adopt --agent <agent-id> --json` (`--session <session-id>`
 for `adopt`), then read the state:

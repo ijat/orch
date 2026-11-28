@@ -49,6 +49,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import signal
 import sys
 import uuid
@@ -158,7 +159,8 @@ def _need_check(on, check_id, repo, action, flag, value):
     before the first write; off, it does nothing and a given check is ignored."""
     if not on:
         return
-    ask = "orch project-agents check ask %s --for %s %s %s" % (repo, action, flag, value)
+    ask = "orch project-agents check ask %s --for %s %s %s --json" % (
+        shlex.quote(repo), action, flag, shlex.quote(value))
     if check_id is None:
         raise OrchError("this needs a clear clash check: run `%s`, then pass --check <id>" % ask, 2)
     try:
@@ -807,7 +809,7 @@ def cmd_close(ns):
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
     facts = sessionfacts.read()    # outside the lock: it runs `ps`
     drv = terminal.driver(os.environ)
-    on = ns.force and _gate_on()    # D10: only --force needs a check
+    gate = _gate_on()    # D10: --force, or a plain close of a busy record, is a stop and needs a check
     with pa_store.lock():
         records = pa_store.load_records()[0]
         rec = records.get(ns.id) if pa_store.is_agent_id(ns.id) else None
@@ -818,6 +820,7 @@ def cmd_close(ns):
         busy = [d["id"] for d in pa_store.descendants(records, rec) if pa_store.busy(d)]
         if busy and not ns.force:
             raise OrchError("%s has busy agents below it: %s" % (rec["id"], ", ".join(busy)), 2)
+        on = gate and (ns.force or (not ns.self and pa_store.busy(rec)))
         _need_check(on, ns.check, rec["repo_root"], "stop", "--agent", rec["id"])
         term = rec["terminal"]
         if ns.self:
@@ -1217,8 +1220,8 @@ def register(add):
     how.add_argument("--self", action="store_true")
     how.add_argument("--force", action="store_true")
     p.add_argument("--check", default=None, metavar="CHECK_ID",
-                   help="a clear clash check (check ask --for stop --agent ID); needed for --force while project "
-                        "agents are on, ignored while off")
+                   help="a clear clash check (check ask --for stop --agent ID); needed for --force, or a close of a busy agent, while "
+                        "project agents are on, ignored while off")
 
     p = verb("adopt", cmd_adopt, "manage a session the user opened")
     p.add_argument("session_id", nargs="?", default=None, metavar="SESSION_ID")
