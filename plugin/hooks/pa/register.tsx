@@ -590,6 +590,13 @@ export function noteTurnEnd($: EngineInterface) {
   }, () => undefined)
 }
 
+// A main-thread tool call of the tool whose permission dialog is open has ended: back to working.
+function permissionEnded($: EngineInterface, e: Record<string, unknown>) {
+  if (e.agent_id !== undefined || permTool === null || permTool !== e.tool_name) return
+  permTool = null
+  report($, ['--state=working'])
+}
+
 export const registerProjectAgents: Register = on => {
   // A prompt the user typed at the terminal: the record's `user_input_at` (a plugin's or a peer's prompt is none).
   on('prompt.submit', async ($, e, next) => {
@@ -597,26 +604,18 @@ export const registerProjectAgents: Register = on => {
     return next(e)
   })
 
-  // A question to the user: AskUserQuestion's whole call, and a permission dialog until its tool call ends.
-  on('tool.call', async ($, e, next) => {
+  // A question to the user: AskUserQuestion's whole call. Matched to that one tool: a `tool.call` hook that may match a tool
+  // turns off, for that tool, what carries its output past the hook (the move to the background, live output), so an
+  // unmatched one would take that from every tool of every session (types: tool.run remarks, 2.1.332).
+  on('tool.call', { tool: 'AskUserQuestion' }, async ($, e, next) => {
     if (e.agentId !== undefined) return next(e)
-    if (e.tool === 'AskUserQuestion') {
-      askOpen = true
-      report($, ['--state=question', '--question=ask', `--text=${askText((e as unknown as Record<string, unknown>).questions)}`])
-      try {
-        return await next(e)
-      } finally {
-        askOpen = false
-        report($, ['--state=working'])
-      }
-    }
+    askOpen = true
+    report($, ['--state=question', '--question=ask', `--text=${askText((e as unknown as Record<string, unknown>).questions)}`])
     try {
       return await next(e)
     } finally {
-      if (permTool !== null && permTool === e.tool) {
-        permTool = null
-        report($, ['--state=working'])
-      }
+      askOpen = false
+      report($, ['--state=working'])
     }
   })
 
@@ -626,6 +625,21 @@ export const registerProjectAgents: Register = on => {
       permTool = typeof e.tool_name === 'string' ? e.tool_name : ''
       report($, ['--state=question', '--question=permission', `--text=${permissionText(e.tool_name, e.tool_input)}`])
     }
+    return next(e)
+  })
+
+  // A permission dialog ends with its tool call: the call ran (PostToolUse), failed (PostToolUseFailure) or was refused
+  // (PermissionDenied). Classic listeners, after the call: nothing holds the tool's own output. The turn's end clears it too.
+  on('classic.PostToolUse', async ($, e, next) => {
+    permissionEnded($, e as unknown as Record<string, unknown>)
+    return next(e)
+  })
+  on('classic.PostToolUseFailure', async ($, e, next) => {
+    permissionEnded($, e as unknown as Record<string, unknown>)
+    return next(e)
+  })
+  on('classic.PermissionDenied', async ($, e, next) => {
+    permissionEnded($, e as unknown as Record<string, unknown>)
     return next(e)
   })
 

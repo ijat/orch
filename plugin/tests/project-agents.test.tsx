@@ -140,6 +140,7 @@ function world(on: On): World & { clock: MockClock } {
     return f === undefined ? { deny: 'ENOENT: no such file' } : { value: f }
   })
   on('classic.PermissionRequest', () => ({}))
+  for (const name of ['PostToolUse', 'PostToolUseFailure', 'PermissionDenied'] as const) on(`classic.${name}`, () => ({}))
   on('classic.UserPromptSubmit', (_, e) => {
     w.seen.push(e)
     return {}
@@ -635,6 +636,7 @@ const ROLE_LEAD = `[orch] This session is now a project agent that orch manages 
 const composer = (text = 'typed') => ({ text, origin: { kind: 'composer' } }) as never
 const ask = (...questions: string[]) => ({ tool: 'AskUserQuestion', questions: questions.map(question => ({ question, header: 'h', options: [] })) }) as never
 const permission = (tool: string, input: object = {}, extra: object = {}) => ({ tool_name: tool, tool_input: input, agent_id: undefined, ...extra }) as never
+const ended = (tool: string, extra: object = {}) => ({ tool_name: tool, tool_input: {}, tool_use_id: 'u1', agent_id: undefined, ...extra }) as never
 const end = (reason = 'other') => ({ reason, sessionId: SID, resume: {} }) as never
 
 // A main-thread turn that started and ended: its idle period begins now.
@@ -752,7 +754,7 @@ test('a permission dialog: question permission with the tool (Bash: its command)
   await $.classic.PermissionRequest(permission('Bash', { command: `git push ${'x'.repeat(200)}` }))
   await w.clock.settle()
   expect(reported(w)).toEqual([`--state=question --question=permission --text=Bash: git push ${'x'.repeat(111)}`])
-  await $.tool.call({ tool: 'Bash', command: 'git push' } as never)
+  await $.classic.PostToolUse(ended('Bash')) // the call ran
   await w.clock.settle()
   expect(reported(w).at(-1)).toBe('--state=working')
   await $.classic.PermissionRequest(permission('mcp__orch__orch_open'))
@@ -763,6 +765,34 @@ test('a permission dialog: question permission with the tool (Bash: its command)
   await $.turn.complete(turnDone('t1')) // the turn's end closes it too
   await w.clock.settle()
   expect(reported(w).slice(-2)).toEqual(['--state=working', '--state=idle'])
+})
+
+test('a permission dialog ends with its tool call: it ran, failed or was refused; another tool or a task agent does not end it', async ($, on) => {
+  const w = agent(on)
+  await start($, w)
+  await tick(w)
+  const dialog = async (tool: string) => {
+    await $.classic.PermissionRequest(permission(tool))
+    await w.clock.settle()
+    expect(reported(w).at(-1)).toBe(`--state=question --question=permission --text=${tool}`)
+  }
+  await dialog('Edit')
+  const before = reported(w).length
+  await $.classic.PostToolUse(ended('Bash')) // another tool's call
+  await $.classic.PostToolUse(ended('Edit', { agent_id: 'sub' })) // a task agent's call
+  await w.clock.settle()
+  expect(reported(w)).toHaveLength(before)
+  await $.classic.PostToolUseFailure(ended('Edit'))
+  await w.clock.settle()
+  expect(reported(w).at(-1)).toBe('--state=working')
+  await dialog('Write')
+  await $.classic.PermissionDenied(ended('Write'))
+  await w.clock.settle()
+  expect(reported(w).at(-1)).toBe('--state=working')
+  const n = reported(w).length
+  await $.classic.PostToolUse(ended('Write')) // nothing open: no second report
+  await w.clock.settle()
+  expect(reported(w)).toHaveLength(n)
 })
 
 test('the session end reports closed --reason=user', async ($, on) => {
