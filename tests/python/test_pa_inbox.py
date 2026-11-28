@@ -491,7 +491,7 @@ class TestReopen(Inbox, Env):
         a = self.open(self.proj)["id"]
         sid = self.rec(a)["session_id"]
         self.modes(MAIN, sid)
-        self.ok("project-agents", "close", a)
+        self.ok("project-agents", "close", a, *self.stop_check(a))    # a starting agent: a plain close is a stop (S1)
         self.assertEqual(self.send(a, MAIN, "later"), {"queued": True, "seq": 1, "state": "closed"})
         self.assertEqual(self.poll(sid)["inbox"], [])
         self.assertEqual(self.open(self.proj)["opened"], "reopened")
