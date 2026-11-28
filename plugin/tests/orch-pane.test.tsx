@@ -105,6 +105,9 @@ type World = {
   // `--session <id>` apart, the mod's `--session=<id>`). `gitRuns`: the repo read; `gitOut` null: git fails.
   pa?: { gate: Ran; list: Ran; poll: Ran; checks: Ran; settings: Record<string, string> }
   paRuns: string[][]; paFull: string[][]; gitRuns: string[][]; gitOut: string | null
+  // The verbs of the actions (close, focus, release, adopt, open, check ask|override), answered by this when set; it may return a
+  // promise (a call that waits) or throw (a call that times out). Recorded in `paRuns` like the reads.
+  paDo?: (args: string[]) => Ran | Promise<Ran>
 }
 
 const INDEX: IndexStatus = {
@@ -174,6 +177,10 @@ function world(on: On, result: Ran = { exitCode: 0, stdout: OUTPUT, stderr: '' }
       if (args[1] === 'check' && args[2] === 'list') return out(w.pa.checks)
       // the project-agents mod's own poll (`--session=<id>`) has nothing to say; the pane's is `--session <id>`
       if (args[1] === 'poll') return out(args.some(a => a.startsWith('--session=')) ? { exitCode: 0, stdout: '{"inbox":[],"notices":[],"held":[]}', stderr: '' } : w.pa.poll)
+      if (w.paDo) {
+        const done = w.paDo(args)
+        return done instanceof Promise ? done.then(out) : out(done)
+      }
       return out({ exitCode: 1, stdout: '', stderr: `orch: no answer for ${args.join(' ')}` })
     }
     if (w.pa && e.argv.includes('setting') && /^project_agent/.test(e.argv[e.argv.indexOf('setting') + 2] ?? '')) {
@@ -977,6 +984,436 @@ test('the card: its spinner turns while an agent works, and stops when none does
   const still = await glyph()
   await clock.advance(360)
   expect(await glyph()).toBe(still)
+  await ui.unmount()
+})
+
+// -- the Project agents card: its actions and C5's route (M5 step 4) ------------------------------------------------
+
+const CK = 'ck-0000000000a1'
+const MY_REPO_ROOT = '/home/u/luneui-rs'
+const OK: Ran = { exitCode: 0, stdout: '', stderr: '' }
+const refused = (stderr: string, exitCode = 2): Ran => ({ exitCode, stdout: '', stderr })
+// The CLI's own refusals (project_agents.py `_need_check`, close; pa_store.UNKNOWN_MODE_MESSAGE).
+const NEED = (repo: string, action: string, flag: string, value: string) =>
+  refused(`orch: this needs a clear clash check: run \`orch project-agents check ask ${repo} --for ${action} ${flag} ${value} --json\`, then pass --check <id>\n`)
+const BUSY = (id: string, below: string) => refused(`orch: ${id} has busy agents below it: ${below}\n`)
+const UNKNOWN_MODE = refused("orch: this session's permission mode is not known to orch yet (orch learns it from its hooked tool calls); nothing was sent\n")
+
+function ckRec(state: 'open' | 'clear' | 'clash', fields: PaRaw = {}): PaRaw {
+  return {
+    v: 1, id: CK, by: PA_ME, repo: MY_REPO_ROOT, action: 'stop', target: { agent: paAid(3) }, asked: [{ session_id: paUid(55), reply: null }],
+    affected: [{ kind: 'session', id: paUid(55), name: 'lunestats', why: 'edits the same files', ask: paUid(55) }], unknown: [], blockers: [],
+    state, created: paAgo(0), decided_at: state === 'open' ? null : paAgo(0), overridden_at: null, overridden_by: null, ...fields,
+  }
+}
+const setChecks = (w: World, ...recs: PaRaw[]) => { w.pa!.checks = paOk({ v: 1, unreadable: [], checks: recs }) }
+
+const READ_VERBS = ['gate', 'list', 'poll']
+// What the pane ran besides its reads, as `<verb> <args…>` (after `project-agents`).
+const acts = (w: World) => paneRuns(w).filter(a => a[0] === 'project-agents' && !READ_VERBS.includes(a[1]!) && !(a[1] === 'check' && a[2] === 'list')).map(a => a.slice(1))
+const hasOverride = (w: World) => w.paRuns.some(a => a.includes('override'))
+const askStop = (n: number, repo: string) => ['check', 'ask', repo, '--for', 'stop', '--agent', paAid(n), '--caller', PA_ME, '--json']
+
+// The mockup's world with an empty check list and a session whose permission mode is known; the pane is mounted and the runs cleared.
+async function actPane($: Engine, on: On) {
+  const { w, clock } = cardWorld(on)
+  setChecks(w)
+  w.pa!.poll = paOk({ ...JSON.parse(w.pa!.poll.stdout), mode: 'default' })
+  await start($, clock)
+  const h = { ui: await $.ui.mount({ ...PANE, surface: 'terminal' }) }
+  w.paRuns.length = 0
+  const press = async (key: string) => { await h.ui.press({ key }); await clock.settle() }
+  const tick = async () => { await clock.advance(8000); await clock.settle() }
+  const texts = () => textsOf(h.ui)
+  return { w, clock, h, press, tick, texts }
+}
+
+test('actions: a stop of an idle agent runs only close, and clears its line', async ($, on) => {
+  const { w, h, press, texts } = await actPane($, on)
+  w.paDo = a => (a[1] === 'close' ? OK : refused('orch: no answer'))
+  await press(`pa:stop:${paAid(3)}`)
+  expect(acts(w)).toEqual([['close', paAid(3)]])
+  expect(await texts()).not.toContain('working…')
+  await h.ui.unmount()
+})
+
+test('actions: open runs focus, release runs release --all (adopted only), start runs open with the task', async ($, on) => {
+  const { w, h, press } = await actPane($, on)
+  w.paDo = () => OK
+  await press(`pa:open:${paAid(3)}`)
+  await press(`pa:release:${paAid(4)}`)
+  await press(`pa:start:${paAid(5)}`)
+  expect(acts(w)).toEqual([
+    ['focus', paAid(3)], ['release', paAid(4), '--all'], ['open', '/home/u/lune-rs', '--task', 'glyph-cache', '--caller', PA_ME],
+  ])
+  await h.ui.unmount()
+})
+
+test('actions: a busy stop is refused, asks a check, and runs close with it when the check is clear', async ($, on) => {
+  const { w, h, press, texts } = await actPane($, on)
+  w.paDo = a => {
+    if (a[1] === 'close' && !a.includes('--check')) return NEED(MY_REPO_ROOT, 'stop', '--agent', paAid(3))
+    if (a[1] === 'check' && a[2] === 'ask') {
+      setChecks(w, ckRec('clear'))
+      return paOk(ckRec('clear'))
+    }
+    return a[1] === 'close' ? OK : refused('orch: no answer')
+  }
+  await press(`pa:stop:${paAid(3)}`)
+  expect(acts(w)).toEqual([['close', paAid(3)], askStop(3, MY_REPO_ROOT), ['close', paAid(3), '--check', CK]])
+  expect(hasOverride(w)).toBe(false)
+  expect(await texts()).not.toContain('working…')
+  await h.ui.unmount()
+})
+
+test('actions: busy agents below -> confirm -> a forced stop -> its check waits, then runs once when clear', async ($, on) => {
+  const { w, h, press, tick, texts } = await actPane($, on)
+  const tab = paAid(1)
+  w.paDo = a => {
+    const verb = a.slice(1)
+    if (verb[0] === 'close' && !verb.includes('--force')) return BUSY(tab, paAid(2))
+    if (verb[0] === 'close' && !verb.includes('--check')) return NEED(MY_REPO_ROOT, 'stop', '--agent', tab)
+    if (verb[0] === 'check' && verb[1] === 'ask') {
+      setChecks(w, ckRec('open', { target: { agent: tab } }))
+      return paOk(ckRec('open', { target: { agent: tab } }))
+    }
+    return verb[0] === 'close' ? OK : refused('orch: no answer')
+  }
+  await press(`pa:stop:${tab}`)
+  expect(acts(w)).toEqual([['close', tab]])
+  expect(await texts()).toContain('publish-fix, opened by it, is still busy and keeps running. Stop tab-labels anyway?')
+  expect((await h.ui.find({ type: 'Button', key: 'pa:force' }))?.text).toBe('Stop tab-labels')
+  expect((await h.ui.find({ type: 'Button', key: 'pa:keep' }))?.text).toBe('Keep running')
+  await press('pa:force')
+  expect(acts(w)).toEqual([['close', tab], ['close', tab, '--force'], askStop(1, MY_REPO_ROOT)])
+  expect((await texts()).some(l => /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Waiting: stop tab-labels$/.test(l))).toBe(true)
+  expect((await h.ui.find({ type: 'Button', key: `pa:go:${CK}` }))?.text).toBe('Go ahead anyway')
+  // ticks with the check still open run nothing
+  for (let i = 0; i < 3; i++) await tick()
+  expect(acts(w)).toHaveLength(3)
+  // the check turns clear: the next tick runs the verb with it, once
+  setChecks(w, ckRec('clear', { target: { agent: tab } }))
+  await tick()
+  expect(acts(w)).toEqual([['close', tab], ['close', tab, '--force'], askStop(1, MY_REPO_ROOT), ['close', tab, '--force', '--check', CK]])
+  await tick()
+  await tick()
+  expect(acts(w)).toHaveLength(4)
+  expect(hasOverride(w)).toBe(false)
+  await h.ui.unmount()
+})
+
+test('actions: Keep running drops the confirm and runs nothing', async ($, on) => {
+  const { w, h, press, texts } = await actPane($, on)
+  w.paDo = a => (a[1] === 'close' ? BUSY(paAid(1), paAid(2)) : OK)
+  await press(`pa:stop:${paAid(1)}`)
+  await press('pa:keep')
+  expect(acts(w)).toEqual([['close', paAid(1)]])
+  expect((await texts()).some(l => l.includes('anyway?'))).toBe(false)
+  // and the next press runs
+  await press(`pa:open:${paAid(3)}`)
+  expect(acts(w)).toHaveLength(2)
+  await h.ui.unmount()
+})
+
+// A pending stop of the dark-glass agent whose check came back `clash`: the world for the override tests.
+async function clashPane($: Engine, on: On, reply: 'ok' | 'wait' | null = null) {
+  const r = await actPane($, on)
+  const { w } = r
+  const rec = () => ckRec('clash', { asked: [{ session_id: paUid(55), reply }] })
+  w.paDo = a => {
+    const verb = a.slice(1)
+    if (verb[0] === 'close' && !verb.includes('--check')) return NEED(MY_REPO_ROOT, 'stop', '--agent', paAid(3))
+    if (verb[0] === 'check' && verb[1] === 'ask') {
+      setChecks(w, rec())
+      return paOk(rec())
+    }
+    if (verb[0] === 'check' && verb[1] === 'override') return paOk({ id: CK, state: 'clash', overridden_at: paAgo(0) })
+    return verb[0] === 'close' ? OK : refused('orch: no answer')
+  }
+  await r.press(`pa:stop:${paAid(3)}`)
+  return { ...r, rec }
+}
+
+test('actions: a clash shows its facts, and Cancel drops the action and runs nothing', async ($, on) => {
+  const { w, h, press, tick, texts } = await clashPane($, on, 'wait')
+  expect(acts(w)).toEqual([['close', paAid(3)], askStop(3, MY_REPO_ROOT)])
+  const lines = await texts()
+  expect(lines).toContain('Clash: stop dark-glass')
+  expect(lines).toContain('affected: lunestats — edits the same files')
+  expect(lines).toContain('lunestats said wait')
+  expect(lines).toContain('clash found (see Clash checks)')
+  expect((await h.ui.find({ type: 'Button', key: `pa:cancel:${CK}` }))?.text).toBe('Cancel')
+  await press(`pa:cancel:${CK}`)
+  await tick()
+  expect(acts(w)).toHaveLength(2)
+  expect(hasOverride(w)).toBe(false)
+  expect(await h.ui.find({ type: 'Button', key: `pa:go:${CK}` })).toBeUndefined()
+  await press(`pa:open:${paAid(3)}`) // not held off by the dropped action
+  expect(acts(w)).toHaveLength(3)
+  await h.ui.unmount()
+})
+
+test('actions: only the press overrides (R1): nothing else runs `check override`; the press runs one, then the verb', async ($, on) => {
+  const { w, clock, h, press, tick } = await clashPane($, on, null)
+  const quiet = async (what: string) => {
+    await clock.settle()
+    expect(hasOverride(w), what).toBe(false)
+    expect(acts(w).map(a => a.join(' ')), what).toEqual([`close ${paAid(3)}`, askStop(3, MY_REPO_ROOT).join(' ')])
+  }
+  // 10 poll ticks
+  for (let i = 0; i < 10; i++) await tick()
+  await quiet('ticks')
+  // a redraw
+  await h.ui.unmount()
+  h.ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await quiet('redraw')
+  expect((await h.ui.find({ type: 'Button', key: `pa:go:${CK}` }))?.text).toBe('Go ahead anyway')
+  // a finished turn
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
+  await quiet('turn end')
+  // /orch:pane again
+  await $.command.run({ command: 'orch:pane' })
+  await quiet('/orch:pane')
+  // a check-result message, a check notice and a held entry in the poll
+  w.pa!.poll = paOk({
+    mode: 'default',
+    inbox: [{ seq: 1, kind: 'check-result', text: `check ${CK} is clear`, from: { session_id: paUid(55), agent_id: null, name: 'lunestats' } }],
+    notices: [{ seq: 5, name: 'lunestats', text: `check ${CK} was answered`, kind: 'check', at: paAgo(0) }],
+    held: [{ seq: 2, from: { name: 'lunestats' }, reason: 'class-unknown' }],
+  })
+  await tick()
+  await quiet('poll with a check-result, a notice and a held entry')
+  // the asked session's reply changes to ok, the check stays clash
+  setChecks(w, ckRec('clash', { asked: [{ session_id: paUid(55), reply: 'ok' }] }))
+  await tick()
+  await quiet('a reply of ok')
+  // the model's own tool
+  await $.tool.call({ tool: COMPACT_TOOL_FULL })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't2', reason: 'answer' })
+  await quiet('compact_when_idle')
+  // the press: one override, then the verb with the check
+  await press(`pa:go:${CK}`)
+  expect(acts(w)).toEqual([['close', paAid(3)], askStop(3, MY_REPO_ROOT), ['check', 'override', CK, '--caller', PA_ME], ['close', paAid(3), '--check', CK]])
+  expect(w.paRuns.filter(a => a.includes('override'))).toHaveLength(1)
+  expect(await h.ui.find({ type: 'Button', key: `pa:go:${CK}` })).toBeUndefined()
+  await tick()
+  expect(w.paRuns.filter(a => a.includes('override'))).toHaveLength(1)
+  await h.ui.unmount()
+})
+
+test('actions: a check another session overrode counts as clear: the verb runs with it, and no override of the pane', async ($, on) => {
+  const { w, h, tick } = await clashPane($, on, null)
+  setChecks(w, ckRec('clash', { overridden_at: paAgo(0), overridden_by: PA_OTHER }))
+  await tick()
+  expect(acts(w)).toEqual([['close', paAid(3)], askStop(3, MY_REPO_ROOT), ['close', paAid(3), '--check', CK]])
+  expect(hasOverride(w)).toBe(false)
+  await h.ui.unmount()
+})
+
+test('actions: an override answered `is clear: nothing to override` goes on to the verb', async ($, on) => {
+  const { w, h, press } = await clashPane($, on, null)
+  const base = w.paDo!
+  w.paDo = a => (a[2] === 'override' ? refused(`orch: check ${CK} is clear: nothing to override\n`) : base(a))
+  await press(`pa:go:${CK}`)
+  expect(acts(w).map(a => a.join(' '))).toEqual([
+    `close ${paAid(3)}`, askStop(3, MY_REPO_ROOT).join(' '), `check override ${CK} --caller ${PA_ME}`, `close ${paAid(3)} --check ${CK}`,
+  ])
+  await h.ui.unmount()
+})
+
+test('actions: another refusal of the override shows its line and the verb does not run', async ($, on) => {
+  const { w, h, press, texts } = await clashPane($, on, null)
+  const base = w.paDo!
+  w.paDo = a => (a[2] === 'override' ? refused(`orch: check ${CK} is not a readable check\n`) : base(a))
+  await press(`pa:go:${CK}`)
+  expect(acts(w).at(-1)).toEqual(['check', 'override', CK, '--caller', PA_ME])
+  expect(await texts()).toContain(`check ${CK} is not a readable check`)
+  await h.ui.unmount()
+})
+
+test('actions: a check that is gone from `check list` ends the action', async ($, on) => {
+  const { w, h, tick, texts } = await clashPane($, on, null)
+  setChecks(w)
+  await tick()
+  expect(await texts()).toContain('the check is gone; ask again')
+  expect(acts(w)).toHaveLength(2)
+  expect(await h.ui.find({ type: 'Button', key: `pa:go:${CK}` })).toBeUndefined()
+  await h.ui.unmount()
+})
+
+test('actions: two ticks that see a clear check run the verb once, also while it is slow', async ($, on) => {
+  const { w, h, tick } = await actPane($, on)
+  let release: (r: Ran) => void = () => {}
+  const slow = new Promise<Ran>(resolve => { release = resolve })
+  w.paDo = a => {
+    const verb = a.slice(1)
+    if (verb[0] === 'close' && verb.includes('--check')) return slow
+    if (verb[0] === 'close') return NEED(MY_REPO_ROOT, 'stop', '--agent', paAid(3))
+    setChecks(w, ckRec('open'))
+    return paOk(ckRec('open'))
+  }
+  await h.ui.press({ key: `pa:stop:${paAid(3)}` })
+  setChecks(w, ckRec('clear'))
+  await tick()
+  await tick()
+  await tick()
+  expect(acts(w).filter(a => a[0] === 'close' && a.includes('--check'))).toHaveLength(1)
+  release(OK)
+  await tick()
+  expect(acts(w).filter(a => a[0] === 'close' && a.includes('--check'))).toHaveLength(1)
+  await h.ui.unmount()
+})
+
+test('actions: a double press runs one close', async ($, on) => {
+  const { w, clock, h } = await actPane($, on)
+  let release: (r: Ran) => void = () => {}
+  w.paDo = () => new Promise<Ran>(resolve => { release = resolve })
+  const first = h.ui.press({ key: `pa:stop:${paAid(3)}` })
+  await clock.settle()
+  const second = h.ui.press({ key: `pa:stop:${paAid(3)}` })
+  await clock.settle()
+  release(OK)
+  await Promise.all([first, second])
+  await clock.settle()
+  expect(acts(w)).toEqual([['close', paAid(3)]])
+  await h.ui.unmount()
+})
+
+test('actions: adopt with no known permission mode says why and runs nothing', async ($, on) => {
+  const { w, clock, h, texts } = await actPane($, on)
+  w.pa!.poll = paOk({ inbox: [], notices: [], held: [] })
+  await clock.advance(8000)
+  await clock.settle()
+  w.paDo = () => OK
+  await h.ui.press({ key: `pa:adopt:${paUid(77)}` })
+  await clock.settle()
+  expect(await texts()).toContain("this session's permission mode is not known to orch yet (it learns it from your first tool call here); adopt it after that")
+  expect(acts(w)).toEqual([])
+  await h.ui.unmount()
+})
+
+test('actions: adopt -> refused for a check -> ask -> adopt with the check; a refusal after the check is shown', async ($, on) => {
+  const { w, h, press, texts } = await actPane($, on)
+  const sid = paUid(77)
+  w.paDo = a => {
+    const verb = a.slice(1)
+    if (verb[0] === 'adopt' && !verb.includes('--check')) return NEED('/home/u/lunecrypto', 'adopt', '--session', sid)
+    if (verb[0] === 'check' && verb[1] === 'ask') return paOk(ckRec('clear', { action: 'adopt', target: { session: sid }, repo: '/home/u/lunecrypto' }))
+    return UNKNOWN_MODE
+  }
+  await press(`pa:adopt:${sid}`)
+  expect(acts(w)).toEqual([
+    ['adopt', sid, '--caller', PA_ME],
+    ['check', 'ask', '/home/u/lunecrypto', '--for', 'adopt', '--session', sid, '--caller', PA_ME, '--json'],
+    ['adopt', sid, '--caller', PA_ME, '--check', CK],
+  ])
+  expect(await texts()).toContain("this session's permission mode is not known to orch yet (orch learns it from its hooked tool calls); nothing was sent")
+  await h.ui.unmount()
+})
+
+test('actions: an adopt that goes through runs once and the row line is gone', async ($, on) => {
+  const { w, h, press, texts } = await actPane($, on)
+  w.paDo = () => OK
+  await press(`pa:adopt:${paUid(77)}`)
+  expect(acts(w)).toEqual([['adopt', paUid(77), '--caller', PA_ME]])
+  expect(await texts()).not.toContain('working…')
+  await h.ui.unmount()
+})
+
+test('actions: the limit (exit 3) shows the CLI\'s own line under the row', async ($, on) => {
+  const { w, h, press, texts } = await actPane($, on)
+  w.paDo = () => refused('orch: project agent limit reached (6/6): pa-000000000001, pa-000000000002\n', 3)
+  await press(`pa:start:${paAid(5)}`)
+  expect(await texts()).toContain('project agent limit reached (6/6): pa-000000000001, pa-000000000002')
+  expect(acts(w)).toEqual([['open', '/home/u/lune-rs', '--task', 'glyph-cache', '--caller', PA_ME]])
+  await h.ui.unmount()
+})
+
+const UNMANAGED_HERE = JSON.stringify({ unmanaged: [{ session_id: paUid(90), name: 'old session', cwd: '/home/u/lune-rs' }] })
+
+test('actions: exit 4 offers Use it, Open a separate one and Not now', async ($, on) => {
+  const { w, h, press, texts } = await actPane($, on)
+  w.paDo = a => (a[1] === 'open' && !a.includes('--new') ? { exitCode: 4, stdout: UNMANAGED_HERE, stderr: '' } : OK)
+  await press(`pa:start:${paAid(5)}`)
+  expect(await texts()).toContain('You already have a session open in lune-rs')
+  expect((await h.ui.find({ type: 'Button', key: 'pa:use' }))?.text).toBe('Use it')
+  expect((await h.ui.find({ type: 'Button', key: 'pa:new' }))?.text).toBe('Open a separate one')
+  expect((await h.ui.find({ type: 'Button', key: 'pa:notnow' }))?.text).toBe('Not now')
+  // a separate one: the same open with --new
+  await press('pa:new')
+  expect(acts(w)).toEqual([
+    ['open', '/home/u/lune-rs', '--task', 'glyph-cache', '--caller', PA_ME],
+    ['open', '/home/u/lune-rs', '--task', 'glyph-cache', '--caller', PA_ME, '--new'],
+  ])
+  await h.ui.unmount()
+})
+
+test('actions: exit 4 -> Use it adopts that session with the task; Not now runs nothing', async ($, on) => {
+  const { w, h, press } = await actPane($, on)
+  w.paDo = a => (a[1] === 'open' ? { exitCode: 4, stdout: UNMANAGED_HERE, stderr: '' } : OK)
+  await press(`pa:start:${paAid(5)}`)
+  await press('pa:use')
+  expect(acts(w)).toEqual([
+    ['open', '/home/u/lune-rs', '--task', 'glyph-cache', '--caller', PA_ME],
+    ['adopt', paUid(90), '--caller', PA_ME, '--task', 'glyph-cache'],
+  ])
+  w.paRuns.length = 0
+  await press(`pa:start:${paAid(5)}`)
+  await press('pa:notnow')
+  expect(acts(w)).toEqual([['open', '/home/u/lune-rs', '--task', 'glyph-cache', '--caller', PA_ME]])
+  expect(await h.ui.find({ type: 'Button', key: 'pa:use' })).toBeUndefined()
+  await h.ui.unmount()
+})
+
+test('actions: an open that times out says it may still be opening', async ($, on) => {
+  const { w, h, press, texts } = await actPane($, on)
+  w.paDo = () => { throw new Error('timed out') }
+  await press(`pa:start:${paAid(5)}`)
+  expect(await texts()).toContain('may still be opening; it shows here once it does')
+  expect(acts(w)).toHaveLength(1)
+  await h.ui.unmount()
+})
+
+test('actions: a driver refusal sets the banner, the next success through ctl clears it', async ($, on) => {
+  const { w, h, press, texts } = await actPane($, on)
+  w.paDo = () => refused("orch: Luneterm's tab control is off: turn it on in Luneterm's settings\n")
+  await press(`pa:open:${paAid(3)}`)
+  expect(await texts()).toContain("Luneterm's tab control is off: nothing will be opened.")
+  w.paDo = () => refused('orch: ctl tab focus: connection refused\n')
+  await press(`pa:open:${paAid(3)}`)
+  expect(await texts()).toContain('Luneterm is not answering: ctl tab focus: connection refused')
+  w.paDo = () => OK
+  await press(`pa:open:${paAid(3)}`)
+  expect((await texts()).some(l => l.startsWith('Luneterm'))).toBe(false)
+  await h.ui.unmount()
+})
+
+test('actions: Add runs open for a suggestion and for a typed path; a bad path runs nothing', async ($, on) => {
+  const { w, h, press, texts } = await actPane($, on)
+  w.paDo = () => OK
+  await press('pa:add')
+  await press('pa:add:0')
+  for (const bad of ['-x', 'relative/path', '--new', '', '~x']) {
+    await h.ui.input({ key: 'pa:path', text: bad })
+    expect(await texts(), bad).toContain('Type an absolute folder path, or one that starts with ~/')
+  }
+  expect(acts(w)).toEqual([['open', '/home/u/browser-app', '--caller', PA_ME]])
+  await h.ui.input({ key: 'pa:path', text: '/work/new-project' })
+  await h.ui.input({ key: 'pa:path', text: '~/code/x' })
+  expect(acts(w).slice(1)).toEqual([['open', '/work/new-project', '--caller', PA_ME], ['open', '/home/u/code/x', '--caller', PA_ME]])
+  await h.ui.unmount()
+})
+
+test('actions: a forged id in list has no button and nothing runs for it', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.pa!.list = paList([paRec(1, { id: '--force', task: 'forged' }), paRec(2, { task: 'real' })])
+  w.paDo = () => OK
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key ?? '')
+  expect(keys.some(k => k.includes('--force'))).toBe(false)
+  expect(keys).toContain(`pa:stop:${paAid(2)}`)
+  expect(acts(w)).toEqual([])
   await ui.unmount()
 })
 

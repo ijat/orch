@@ -661,6 +661,25 @@ class PaneRefusals(VerbBase):
         self.assertTrue(str(TerminalError("exit", "tab focus", "no such tab")).startswith("ctl tab focus: "))
 
 
+class PaneOverrideSource(unittest.TestCase):
+    """M5 R1: `check override` is the user's own press. The pane builds its argv in one place (agents.ts `overrideArgv`) and calls
+    it from one function (`paGoAhead`), whose one caller is the `Go ahead anyway` button's onPress; it never runs the verbs
+    that would speak or forget for the user."""
+
+    def setUp(self):
+        with open(PANE_TS.replace("agents.ts", "register.tsx"), encoding="utf-8") as fh:
+            self.src = fh.read()
+
+    def test_overrideargv_is_called_once_and_paGoAhead_has_one_caller(self):
+        self.assertEqual(len(re.findall(r"\boverrideArgv\(", self.src)), 1)
+        self.assertEqual(len(re.findall(r"\bpaGoAhead\(", self.src)), 2)    # its definition and the button
+        self.assertIn("paChoice(`pa:go:${c.id}`, 'Go ahead anyway', () => paGoAhead($))", self.src)
+
+    def test_the_pane_builds_no_reply_forget_send_or_ack(self):
+        for word in ("'reply'", "'forget'", "'send'", "'--ack'", "'override'"):
+            self.assertNotIn(word, self.src)
+
+
 class AdoptChecks(VerbBase):
     def setUp(self):
         super().setUp()

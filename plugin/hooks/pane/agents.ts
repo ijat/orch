@@ -108,21 +108,29 @@ function parseAgent(raw: unknown): PaAgent | null {
   }
 }
 
+function unmanagedOf(raw: unknown[]): PaUnmanaged[] {
+  const out: PaUnmanaged[] = []
+  for (const u of raw) {
+    if (isRecord(u) && isStr(u.session_id) && u.session_id !== '') {
+      out.push({ sessionId: u.session_id, name: isStr(u.name) ? u.name : '', cwd: isStr(u.cwd) ? u.cwd : '', adoptable: u.adoptable !== false })
+    }
+  }
+  return out
+}
+
+// `open`'s exit 4: stdout is `{"unmanaged":[…]}`, the live sessions already open in that folder; null when it is not that.
+export function parseOpenUnmanaged(stdout: string): PaUnmanaged[] | null {
+  const data = parseObject(stdout)
+  return data && Array.isArray(data.unmanaged) ? unmanagedOf(data.unmanaged) : null
+}
+
 // `list --json`: one object with `agents`, `unmanaged` (an array, or null when the sessions are unknown) and `unreadable`
 // (the unreadable files' names, or a count). An agent without its shape is left out; so is an unmanaged entry.
 export function parseList(stdout: string): PaList | null {
   const data = parseObject(stdout)
   if (!data || data.v !== 1 || !Array.isArray(data.agents)) return null
   const agents = data.agents.map(parseAgent).filter((a): a is PaAgent => a !== null)
-  let unmanaged: PaUnmanaged[] | null = null
-  if (Array.isArray(data.unmanaged)) {
-    unmanaged = []
-    for (const u of data.unmanaged) {
-      if (isRecord(u) && isStr(u.session_id) && u.session_id !== '') {
-        unmanaged.push({ sessionId: u.session_id, name: isStr(u.name) ? u.name : '', cwd: isStr(u.cwd) ? u.cwd : '', adoptable: u.adoptable !== false })
-      }
-    }
-  }
+  const unmanaged = Array.isArray(data.unmanaged) ? unmanagedOf(data.unmanaged) : null
   const unreadable = Array.isArray(data.unreadable) ? data.unreadable.length : typeof data.unreadable === 'number' && data.unreadable > 0 ? Math.floor(data.unreadable) : 0
   return { agents, sessions: isStr(data.sessions) ? data.sessions : '', unmanaged, unreadable }
 }
@@ -168,6 +176,12 @@ function parseCheck(raw: unknown): PaCheck | null {
     unknown, state: raw.state, created: raw.created, decidedAt: isStr(raw.decided_at) ? raw.decided_at : null,
     overriddenAt: isStr(raw.overridden_at) ? raw.overridden_at : null, overriddenBy: isUuid(raw.overridden_by) ? raw.overridden_by : null,
   }
+}
+
+// `check ask --json`: the one check record it made.
+export function parseCheckRecord(stdout: string): PaCheck | null {
+  const data = parseObject(stdout)
+  return data ? parseCheck(data) : null
 }
 
 // `check list --json`: `checks` as the CLI prints them (newest first). A check without its shape is left out.
@@ -631,6 +645,77 @@ export function checkLines(c: CheckRow): string[] {
 // What a button press asks of the pane (step 4 runs it). Every id in it has passed its pattern.
 export type PaPress =
   | { kind: 'focus' | 'stop' | 'release' | 'start'; id: string }
-  | { kind: 'adopt'; sessionId: string; cwd: string }
+  | { kind: 'adopt'; sessionId: string; cwd: string; task?: string }
   | { kind: 'add'; path: string }
   | { kind: 'typed'; text: string }
+
+// -- the actions (step 4) ---------------------------------------------------------------------------------
+// What a press runs and the route it may take. Pure: register.tsx runs the CLI, keeps the one action and draws it.
+
+export const ADOPT_NO_MODE = "this session's permission mode is not known to orch yet (it learns it from your first tool call here); adopt it after that"
+export const CHECK_GONE = 'the check is gone; ask again'
+export const OPEN_TIMEOUT = 'may still be opening; it shows here once it does'
+export const ASK_FAILED = 'could not ask for a clash check'
+
+// The verb a press runs, without its `--check`.
+export type VerbSpec =
+  | { v: 'focus' | 'release'; id: string }
+  | { v: 'close'; id: string; force: boolean }
+  | { v: 'adopt'; sessionId: string; task: string | null }
+  | { v: 'open'; path: string; task: string | null; fresh: boolean }
+
+// The argv (after `orch`) of a verb, with `check` when one is given; null when a value failed its pattern.
+export function verbArgv(spec: VerbSpec, me: string, windows: boolean, check: string | null): string[] | null {
+  switch (spec.v) {
+    case 'focus': return focusArgv(spec.id)
+    case 'release': return releaseArgv(spec.id)
+    case 'close': return closeArgv(spec.id, { force: spec.force, check })
+    case 'adopt': return adoptArgv(spec.sessionId, me, { task: spec.task, check })
+    case 'open': return openArgv(spec.path, me, windows, { task: spec.task, fresh: spec.fresh })
+  }
+}
+
+export type PaPhase = 'running' | 'confirm' | 'waiting' | 'clash' | 'unmanaged'
+// The one action in flight. Plain data (it is kept in an atom for the drawing); `checkId` is set once a check was asked.
+export type PaAction = {
+  rowKey: string // the row its lines appear under: an agent id, a session id, or `add`
+  spec: VerbSpec
+  route: { repo: string; target: CheckTarget } | null
+  phase: PaPhase
+  checkId: string | null
+  askedRead: number // the number of the last read that began before the check was asked: it does not judge the check
+  text: string | null // the question of `confirm` and `unmanaged`
+  forceLabel: string // the label of the forced stop's button
+  unmanaged: PaUnmanaged[]
+}
+export type PaResult = { key: string; line: string; tone: 'error' | 'warning' }
+
+// The ids after `has busy agents below it: ` in the CLI's refusal of a plain stop.
+export function busyIds(stderr: string): string[] {
+  const text = unOrch(stderr.trimStart()).split('\n')[0] ?? ''
+  const at = text.indexOf(`${BUSY_BELOW}: `)
+  return at < 0 ? [] : text.slice(at + BUSY_BELOW.length + 2).split(',').map(s => s.trim()).filter(isAgentId)
+}
+
+// Mockup 8's question: `<child>, opened by it, is still busy and keeps running. Stop <task> anyway?`
+export function forceConfirm(task: string, children: string[]): string {
+  const names = children.map(c => sanitize(c, 48)).filter(c => c !== '')
+  const who = names.length === 0 ? 'An agent it opened' : names.length === 1 ? names[0]! : `${names[0]} and ${names.length - 1} more`
+  return `${who}, opened by it, ${names.length > 1 ? 'are still busy and keep' : 'is still busy and keeps'} running. Stop ${sanitize(task, 48)} anyway?`
+}
+
+// A check the verb accepts: clear, or overridden (by anyone: C5).
+export const checkAccepted = (c: PaCheck) => c.state === 'clear' || c.overriddenAt !== null
+
+// The CLI's answer to an override of a check that turned clear: nothing to override, so the verb goes on.
+export const nothingToOverride = (stderr: string, checkId: string) => refusalLine(stderr) === `check ${checkId} is clear: nothing to override`
+
+// What a pending action does with the check list a read just returned (`readAt` is that read's number).
+export type Advance = 'none' | 'gone' | 'run' | 'waiting' | 'clash'
+export function advance(a: PaAction, checks: PaCheck[] | null, readAt: number): Advance {
+  if ((a.phase !== 'waiting' && a.phase !== 'clash') || a.checkId === null || checks === null || readAt <= a.askedRead) return 'none'
+  const rec = checks.find(c => c.id === a.checkId)
+  if (!rec) return 'gone'
+  if (checkAccepted(rec)) return 'run'
+  return rec.state === 'clash' ? 'clash' : 'waiting'
+}
