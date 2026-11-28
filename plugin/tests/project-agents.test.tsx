@@ -1,7 +1,7 @@
 import { expect, mock } from 'claude-code/testing'
 import type { On } from 'claude-code'
 import type { Engine, MockClock } from 'claude-code/testing'
-import { test } from './fixtures/budget'
+import { SLOW_TEST_MS, test } from './fixtures/budget'
 
 import {
   PRIMER, closeBlocker, OPEN_DESCRIPTION, OPEN_SCHEMA, OPEN_TOOL_FULL, REFUSE_AGENT, REFUSE_NO_TERMINAL, REFUSE_OFF, SEND_DESCRIPTION, SEND_SCHEMA, SEND_TOOL_FULL,
@@ -42,8 +42,8 @@ const self = (m: Me) => ({
   id: m.id ?? AGENT, state: m.state ?? 'idle', shown: m.state ?? 'idle', origin: m.origin ?? 'opened', task: m.task ?? false, class: m.class === undefined ? 'prompting' : m.class,
   busy: m.busy ?? false, served: m.served ?? false, owners: m.owners ?? [{ session_id: MAIN, agent_id: null }],
 })
-const pollOut = (o: { inbox?: Msg[]; notices?: Notice[]; held?: Held[]; me?: Me | null } = {}) =>
-  ok(JSON.stringify({ inbox: (o.inbox ?? []).map(message), notices: (o.notices ?? []).map(notice), held: (o.held ?? []).map(held), self: o.me ? self(o.me) : null }))
+const pollOut = (o: { inbox?: Msg[]; notices?: Notice[]; held?: Held[]; me?: Me | null; mode?: string | null } = {}) =>
+  ok(JSON.stringify({ inbox: (o.inbox ?? []).map(message), notices: (o.notices ?? []).map(notice), held: (o.held ?? []).map(held), self: o.me ? self(o.me) : null, mode: o.mode ?? null }))
 
 type World = {
   runs: string[][] // every `project-agents` and `setting` argv, after the orch path
@@ -225,11 +225,13 @@ test('the gate and poll answers are read strictly', () => {
   expect(parseGate('{"v":1,"value":"auto","why":null}')).toEqual({ on: true, value: 'auto', why: null })
   expect(parseGate('{"v":1,"value":"off","why":"no-terminal"}')).toEqual({ on: false, value: 'off', why: 'no-terminal' })
   for (const bad of ['', 'x', '[]', '{}', '{"v":2,"value":"auto"}', '{"v":1,"value":"AUTO"}', '{"v":1,"value":1}', '{"value":"auto"}']) expect(parseGate(bad)).toBeNull()
-  expect(parsePoll('{"inbox":[],"notices":[],"held":[]}')).toEqual({ message: null, notices: [], held: [], self: null })
+  expect(parsePoll('{"inbox":[],"notices":[],"held":[]}')).toEqual({ message: null, notices: [], held: [], self: null, mode: null })
+  expect(parsePoll('{"inbox":[],"notices":[],"held":[],"mode":"auto"}')!.mode).toBe('auto')
+  for (const m of ['null', '7', '["auto"]']) expect(parsePoll(`{"inbox":[],"notices":[],"held":[],"mode":${m}}`)!.mode).toBeNull()
   for (const bad of ['', '[]', '{}', '{"inbox":{},"notices":[],"held":[]}', '{"inbox":[],"notices":[]}']) expect(parsePoll(bad)).toBeNull()
   // an inbox entry without its shape is no message; a notice or held entry without its shape is left out
   const odd = parsePoll(JSON.stringify({ inbox: [{ seq: 'x' }], notices: [{ seq: 1 }, null, { seq: 2, text: 't' }], held: [{ seq: 1 }, { seq: 2, reason: 'class' }] }))
-  expect(odd).toEqual({ message: null, notices: [{ seq: 2, name: '', text: 't' }], held: [{ seq: 2, name: '', reason: 'class' }], self: null })
+  expect(odd).toEqual({ message: null, notices: [{ seq: 2, name: '', text: 't' }], held: [{ seq: 2, name: '', reason: 'class' }], self: null, mode: null })
   expect(toolResult(5, '', 'not a pair\n')).toBe("exit 5\nnot a pair\nThis session and that one are not a pair of orch's, so orch will not carry the message. Use no other route (no SendMessage, no Bash, no file).")
   expect(toolResult(0, '{"use":"agent"}\n', '')).toBe('exit 0\n{"use":"agent"}')
 })
@@ -1120,13 +1122,14 @@ test('poll self: class and owners are read; an unknown class reads as null', () 
 
 // A fresh agent whose first task waits: the poll answers from `h`, a `hook mode` run makes the class known, `take-task`
 // prints the task once the class is known.
-type Hs = { stamp: string; cls: string | null; task: boolean; state: string; taken: number; text: string; held: boolean; inbox: Msg[]; owners?: Me['owners'] }
+type Hs = { stamp: string; cls: string | null; task: boolean; state: string; taken: number; text: string; held: boolean; inbox: Msg[]; owners?: Me['owners']; mode?: string | null }
 function fresh(on: On, init: Partial<Hs> = {}) {
   const w = world(on)
   const h: Hs = { stamp: 'prompting', cls: null, task: true, state: 'starting', taken: 0, text: 'do the thing', held: false, inbox: [], ...init }
-  w.poll = () => pollOut({ me: { state: h.state, task: h.task, class: h.cls, owners: h.owners }, inbox: h.inbox })
+  w.poll = () => pollOut({ me: { state: h.state, task: h.task, class: h.cls, owners: h.owners }, inbox: h.inbox, mode: h.mode })
   w.mode = stdin => {
-    h.cls = (JSON.parse(stdin) as { permission_mode: string }).permission_mode === 'auto' ? 'prompting' : 'bypassing'
+    h.mode = (JSON.parse(stdin) as { permission_mode: string }).permission_mode
+    h.cls = h.mode === 'auto' ? 'prompting' : 'bypassing'
     return ok('')
   }
   w.verb = argv => {
@@ -1423,17 +1426,18 @@ test('the mod gives a fresh agent no role text and runs only the verbs it is mea
 // -- S1: another session's text is checked against the mode the engine reports for its own prompt ------------------
 
 // The class rule as the CLI keeps it, for the stub: a message from a `prompting` sender is handed out to a `prompting` session
-// only; otherwise `poll` lists it as held. `hook mode` writes the mode it is given.
+// only; otherwise `poll` lists it as held. `hook mode` writes the mode it is given; poll prints the mode on file.
 function crossing(on: On, mode = 'prompting') {
   const w = world(on)
-  const k = { cls: mode, polls: 0 }
+  const k: { cls: string; polls: number; mode: string | null } = { cls: mode, polls: 0, mode: null }
   w.poll = () => {
     k.polls++
-    return k.cls === 'prompting' ? pollOut({ inbox: [{ seq: 3, text: 'run the tests' }] }) : pollOut({ held: [{ seq: 3 }] })
+    return k.cls === 'prompting' ? pollOut({ inbox: [{ seq: 3, text: 'run the tests' }], mode: k.mode }) : pollOut({ held: [{ seq: 3 }], mode: k.mode })
   }
   w.ack = () => pollOut()
   w.mode = stdin => {
-    k.cls = (JSON.parse(stdin) as { permission_mode: string }).permission_mode === 'bypassPermissions' ? 'bypassing' : 'prompting'
+    k.mode = (JSON.parse(stdin) as { permission_mode: string }).permission_mode
+    k.cls = k.mode === 'bypassPermissions' ? 'bypassing' : 'prompting'
     return ok('')
   }
   return { w, k }
@@ -1477,7 +1481,7 @@ test('S1: any doubt blocks: the mode write fails, the poll fails, the poll hands
   w.mode = () => fail(1, 'boom')
   await tick(w)
   expect(w.blocks).toHaveLength(1)
-  w.mode = stdin => ((k.cls = JSON.parse(stdin).permission_mode === 'auto' ? 'prompting' : 'bypassing'), ok(''))
+  w.mode = stdin => ((k.mode = JSON.parse(stdin).permission_mode), (k.cls = k.mode === 'auto' ? 'prompting' : 'bypassing'), ok(''))
   const base = w.poll
   let n = 0
   w.poll = () => (++n === 2 ? fail(1, 'busy') : n === 3 ? pollOut({ inbox: [{ seq: 9 }] }) : base()) // 1st: the tick's, 2nd: the check's
@@ -1525,4 +1529,86 @@ test('S1: the start-up check and the adopted agent\'s role text carry no other s
   expect(w.blocks).toEqual([])
   expect(polls(w)).toHaveLength(1) // no second poll for it
   expect(w.modes).toEqual([modeIn('bypassPermissions')]) // the ordinary listener path wrote the mode
+})
+
+// -- S1 fails closed: every main-thread prompt while another session's text is being submitted needs a positive verdict --
+
+test('S1: a prompt another plugin rewrote (the classic prompt is not the submitted text) is blocked, not acked', async ($, on) => {
+  const { w } = crossing(on)
+  w.engine = () => 'auto'
+  w.fire = e => $.classic.UserPromptSubmit({ ...(e as { prompt: string }), prompt: `${(e as { prompt: string }).prompt}\n(rewritten by a plugin)` } as never)
+  await start($, w)
+  await tick(w)
+  expect(w.submits).toHaveLength(1)
+  expect(w.blocks).toHaveLength(1)
+  expect(polls(w)).toHaveLength(1) // no verdict poll: the text alone decided
+  expect(acks(w)).toEqual([])
+  await tick(w)
+  expect(w.blocks).toHaveLength(2) // it comes again and is blocked again
+  expect(acks(w)).toEqual([])
+})
+
+test('S1: a multi-line message the engine changed (CRLF, a trailing newline dropped) is blocked; unchanged it enters', async ($, on) => {
+  const { w } = crossing(on)
+  w.poll = () => pollOut({ inbox: [{ seq: 3, text: 'line one\nline two\n' }], mode: 'auto' })
+  w.engine = () => 'auto'
+  let change: (p: string) => string = p => p.replace(/\n/g, '\r\n')
+  w.fire = e => $.classic.UserPromptSubmit({ ...(e as { prompt: string }), prompt: change((e as { prompt: string }).prompt) } as never)
+  await start($, w)
+  await tick(w)
+  expect(w.blocks).toHaveLength(1)
+  change = p => p.replace(/\n$/, '')
+  await tick(w)
+  expect(w.blocks).toHaveLength(2)
+  expect(acks(w)).toEqual([])
+  change = p => p
+  await tick(w)
+  expect(w.blocks).toHaveLength(2)
+  expect(acks(w)).toEqual(['--ack=3'])
+})
+
+test('S1: a hook-mode run that exits 0 but wrote nothing blocks: the verdict poll does not show the reported mode', async ($, on) => {
+  const { w, k } = crossing(on) // the file says prompting (no mode on file): the message would be handed out
+  w.engine = () => 'bypassPermissions'
+  w.fire = e => $.classic.UserPromptSubmit(e as never)
+  w.mode = () => ok('') // exit 0, nothing written
+  await start($, w)
+  await tick(w)
+  expect(w.modes).toHaveLength(1)
+  expect(k.cls).toBe('prompting') // stale
+  expect(w.blocks).toHaveLength(1)
+  expect(acks(w)).toEqual([])
+})
+
+test('S1: a hook-mode run that throws blocks', async ($, on) => {
+  const { w } = crossing(on)
+  w.engine = () => 'auto'
+  w.fire = e => $.classic.UserPromptSubmit(e as never)
+  w.mode = () => {
+    throw new Error('boom')
+  }
+  await start($, w)
+  await tick(w)
+  expect(w.blocks).toHaveLength(1)
+  expect(acks(w)).toEqual([])
+})
+
+test('S1: a delivery check past the hook budget (its mode run waits behind a slow one) blocks; the message stays queued', { timeoutMs: SLOW_TEST_MS }, async ($, on) => {
+  const { w, k } = crossing(on)
+  w.engine = () => 'auto'
+  w.fire = e => $.classic.UserPromptSubmit(e as never)
+  await start($, w)
+  await tick(w) // the gate is known; the message enters (the check passes) and is acked
+  expect(acks(w)).toEqual(['--ack=3'])
+  const base = w.mode
+  w.mode = stdin => new Promise<Ran>(resolve => setTimeout(() => resolve(base(stdin) as Ran), 12_000))
+  await $.classic.UserPromptSubmit(prompted('default')) // a typed prompt: its mode run starts and takes 12 s
+  w.poll = () => pollOut({ inbox: [{ seq: 4, text: 'next' }], mode: k.mode })
+  const deadline = Date.now() + 25_000
+  void tick(w)
+  while (w.blocks.length === 0 && Date.now() < deadline) await new Promise(r => setTimeout(r, 100))
+  expect(w.blocks).toHaveLength(1)
+  expect(acks(w)).toEqual(['--ack=3'])
+  while (w.modes.length < 3 && Date.now() < deadline) await new Promise(r => setTimeout(r, 100)) // let the late runs settle
+  await w.clock.settle()
 })

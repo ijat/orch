@@ -55,7 +55,8 @@ export type Self = {
   class: 'prompting' | 'bypassing' | null // the session's own permission class (null: not known to orch yet)
   owners: Owner[]
 }
-export type Poll = { message: PollMessage | null; notices: PollNotice[]; held: PollHeld[]; self: Self | null }
+// `mode`: the session's mode as orch has it on file, read once with the judgement (null: unknown or absent).
+export type Poll = { message: PollMessage | null; notices: PollNotice[]; held: PollHeld[]; self: Self | null; mode: string | null }
 
 const isSeq = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 1
 
@@ -81,7 +82,7 @@ export function parsePoll(stdout: string): Poll | null {
       held.push({ seq: h.seq, name: isRecord(h.from) && typeof h.from.name === 'string' ? h.from.name : '', reason: h.reason })
     }
   }
-  return { message, notices, held, self: parseSelf(data.self) }
+  return { message, notices, held, self: parseSelf(data.self), mode: typeof data.mode === 'string' ? data.mode : null }
 }
 
 const AGENT_ID = /^pa-[0-9a-f]{12}$/

@@ -49,9 +49,10 @@ class Inbox(object):
         return json.loads(out) if rc == 0 else err
 
     def poll(self, session_id, *args):
-        """`poll --json` without `self` (the field has its own tests)."""
+        """`poll --json` without `self` and `mode` (the fields have their own tests)."""
         out = json.loads(self.ok("project-agents", "poll", "--session", session_id, "--json", *args)[0])
         out.pop("self")
+        out.pop("mode")
         return out
 
     def stamp(self, receiver, seq, cls):
@@ -174,7 +175,22 @@ class TestPollSelf(Hand):
     def test_a_main_session_has_no_self(self):
         self.tree()
         self.assertIsNone(self.poll_all(MAIN)["self"])
-        self.assertEqual(sorted(self.poll_all(A)), ["held", "inbox", "notices", "self"])
+        self.assertEqual(sorted(self.poll_all(A)), ["held", "inbox", "mode", "notices", "self"])
+
+    def test_mode_is_the_mode_file_as_poll_read_it(self):
+        """S1: the mod lets another session's text in only when `mode` is what the engine reported; a name outside the
+        class map, or no file, reads null."""
+        self.tree()
+        self.assertIsNone(self.poll_all(A)["mode"])
+        self.mode(A, "bypassPermissions")
+        got = self.poll_all(A)
+        self.assertEqual((got["mode"], got["self"]["class"]), ("bypassPermissions", "bypassing"))
+        self.mode(A, "auto")
+        self.assertEqual(self.poll_all(A)["mode"], "auto")
+        with open(store.mode_path(A), "w") as fh:
+            fh.write("dontAsk\n")
+        got = self.poll_all(A)
+        self.assertEqual((got["mode"], got["self"]["class"]), (None, None))
 
     def test_the_own_record_as_registry_facts(self):
         self.put(record(1, owners=[owner(MAIN), owner(OTHER_MAIN)]),

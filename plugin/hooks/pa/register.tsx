@@ -70,9 +70,11 @@ let primerTurnSeen = false
 let primerTicks = 0 // ticks spent waiting for a primer whose turn never started
 let nullTaken = false // take-task ran once with the class still unknown (so the roots get the held notice)
 let pendingTask: { text: string; owner: Owner | null; cls: 'prompting' | 'bypassing' } | null = null // a printed task whose submit has not resolved
-// The prompt of another session's text that the mod is submitting now (S1): the engine's own UserPromptSubmit event for exactly
-// this text is the check, made on the mode the engine reports for it. `seq` for an inbox message, `cls` for a first task.
+// The prompt of another session's text that the mod is submitting now (S1): while it is set, every main-thread
+// UserPromptSubmit event is that prompt's check, made on the mode the engine reports for it. `seq` for an inbox message,
+// `cls` for a first task.
 let delivering: { text: string; seq: number | null; cls: 'prompting' | 'bypassing' | null } | null = null
+let checking = 0 // delivery checks begun and not yet settled (one the engine gave up on still counts until it settles)
 
 function debug($: EngineInterface, text: string) {
   $.ui.log(`orch-project-agents: ${text}`, { to: 'debug' })
@@ -371,14 +373,23 @@ async function noteMode($: EngineInterface, e: Record<string, unknown>) {
 }
 
 // The mode this prompt's own UserPromptSubmit event reports is what counts (S1): a Shift-Tab fires no event, so the class
-// orch has on file can be stale. For a prompt the mod submits with another session's text, the listener below writes that mode
-// through `orch hook mode` (waiting for it), asks `poll` again and lets the prompt in only if orch still hands out this message
-// (or, for a first task, the session's class now equals the opener's stamp). Anything else, and any doubt, blocks the prompt:
-// the engine then answers the submit with a drop, the message stays queued and a task stays in memory.
+// orch has on file can be stale. While the mod submits a prompt with another session's text, every main-thread
+// UserPromptSubmit is checked: its text must be exactly the submitted one (a prompt another plugin rewrote, or the engine
+// changed, is not the one the mod judged), the listener writes the reported mode through `orch hook mode` (waiting for it),
+// asks `poll` again and lets the prompt in only if that poll read this very mode from the file (so the write landed and the
+// judgement was made on it) and still hands out this message (or, for a first task, the session's class now equals the
+// opener's stamp). Anything else blocks the prompt: a mismatch, a failure, a throw, and an overrun of the hook's budget
+// (the registration's `.catch`). The engine then answers the submit with a drop, the message stays queued and a task stays
+// in memory.
 const NOT_DELIVERED = "orch: a message from another session was not delivered: orch could not show that it fits this session's permission mode now; it stays queued"
 
 async function deliveryVerdict($: EngineInterface, e: Record<string, unknown>, d: NonNullable<typeof delivering>): Promise<string | null> {
   if (e.agent_id !== undefined || typeof e.session_id !== 'string' || typeof e.permission_mode !== 'string' || !gateOn()) return NOT_DELIVERED
+  if (e.prompt !== d.text) {
+    debug($, 'a prompt while another session\'s text was being submitted is not that text: blocked')
+    await noteMode($, e) // the reported mode still reaches orch's file
+    return NOT_DELIVERED
+  }
   const id = await $.session.id()
   if (id !== e.session_id) return NOT_DELIVERED
   const written = await new Promise<boolean>(resolve => {
@@ -387,7 +398,7 @@ async function deliveryVerdict($: EngineInterface, e: Record<string, unknown>, d
   })
   if (!written) return NOT_DELIVERED
   const poll = await readPoll($, id)
-  if (poll === null) return NOT_DELIVERED
+  if (poll === null || poll.mode !== e.permission_mode) return NOT_DELIVERED // exit 0 alone does not show the write landed
   if (d.seq !== null) return poll.message !== null && poll.message.seq === d.seq ? null : NOT_DELIVERED
   return poll.self !== null && poll.self.class !== null && poll.self.class === d.cls ? null : NOT_DELIVERED
 }
@@ -699,17 +710,21 @@ export const registerProjectAgents: Register = on => {
 
   // The mode the engine reports for this session's own main thread, the handshake's one source (step 5). It queues the run
   // and lets the prompt through at once; nothing of the prompt is read.
-  // For a prompt carrying another session's text that the mod itself is submitting, this is also the class check (S1).
+  // While the mod itself submits a prompt carrying another session's text, every main-thread event is that prompt's class
+  // check (S1); one from a subagent is not this prompt and goes the ordinary way.
   on('classic.UserPromptSubmit', async ($, e, next) => {
     const event = e as unknown as Record<string, unknown>
     const d = delivering
-    if (d !== null && event.prompt === d.text) {
+    if (d !== null && event.agent_id === undefined) {
+      checking++
       let reason: string | null
       try {
         reason = await deliveryVerdict($, event, d)
       } catch (err) {
         debug($, `delivery check failed: ${String(err)}`)
         reason = NOT_DELIVERED // a hook that fails is skipped by the engine: this one answers for itself
+      } finally {
+        checking--
       }
       return reason === null ? next(e) : { block: reason }
     }
@@ -719,6 +734,15 @@ export const registerProjectAgents: Register = on => {
       debug($, `mode note failed: ${String(err)}`)
     }
     return next(e)
+  }).catch(($, e, next) => {
+    // The engine skips a hook that throws or overruns its budget (10 s of its own time, which a wait on a queued mode run
+    // accrues): a delivery check that did not answer blocks, any other run of this listener is absent as if it let through.
+    if (next.called) return next(e)
+    if ((delivering !== null && (e as unknown as Record<string, unknown>).agent_id === undefined) || checking > 0) {
+      debug($, 'a delivery check did not answer: blocked')
+      return { block: NOT_DELIVERED }
+    }
+    return undefined
   })
 
   on('session.end', async ($, e, next) => {

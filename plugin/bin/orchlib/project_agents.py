@@ -998,13 +998,15 @@ def cmd_send(ns):
     return 0
 
 
-def _sorted(session_id, rec, facts, pending):
-    """(the messages poll may hand out now, in seq order; [(message, reason)] for the ones it holds)."""
+def _sorted(session_id, rec, facts, pending, mine=False):
+    """(the messages poll may hand out now, in seq order; [(message, reason)] for the ones it holds). `mine`: the
+    session's class as the caller read it (None when unknown); read here when not given."""
     if facts.state == sessionfacts.OK and session_id in facts.twins:
         return [], [(m, "twin") for m in pending]
     if rec and rec["state"] == "closed":    # a closed agent's messages wait for its reopen
         return [], []
-    mine = pa_store.session_class(session_id)
+    if mine is False:
+        mine = pa_store.session_class(session_id)
     deliverable, held = [], []
     for msg in pending:
         reason = _hold_reason(mine, msg)
@@ -1077,12 +1079,13 @@ def _notify_held(records, session_id, rec, held):
                                   "held", rec["id"] if rec else None, receiver if rec else "", text, dedupe=True)
 
 
-def _self_facts(records, rec):
-    """D6: the polling session's own record as registry facts only, or None when no record names it."""
+def _self_facts(records, rec, cls):
+    """D6: the polling session's own record as registry facts only, or None when no record names it. `cls`: its class as
+    poll read it."""
     if rec is None:
         return None
     return {"id": rec["id"], "state": rec["state"], "shown": pa_store.shown_state(rec), "origin": rec["origin"],
-            "task": os.path.lexists(pa_store.task_path(rec["id"])), "class": pa_store.session_class(rec["session_id"]),
+            "task": os.path.lexists(pa_store.task_path(rec["id"])), "class": cls,
             "busy": any(pa_store.busy(d) for d in pa_store.descendants(records, rec)),
             "served": rec["served_at"] is not None,
             "owners": [{"session_id": o["session_id"], "agent_id": o["agent_id"]} for o in rec["owners"]]}
@@ -1098,14 +1101,19 @@ def cmd_poll(ns):
     records = pa_store.load_records()[0]
     rec = _by_session(records, session_id)
     pending = pa_store.pending_messages(session_id)
-    deliverable, held = _sorted(session_id, rec, facts, pending)
+    # One read of the mode file serves the judgement, `self.class` and `mode`: the mod's delivery check (S1) lets a prompt in
+    # only when `mode` is the one the engine reported for it, so the answer it gets was judged on that very mode.
+    mode = pa_store.session_mode(session_id)
+    mine = pa_store.CLASSES.get(mode)
+    deliverable, held = _sorted(session_id, rec, facts, pending, mine)
     if facts.state == sessionfacts.OK and session_id in facts.twins:    # said even with nothing queued, as before
         _notify(_roots_of(records, session_id), "twin", rec,
                 "two live processes use session %s; orch delivers nothing to it" % session_id)
     elif held:
         _notify_held(records, session_id, rec, held)
     out = {"inbox": deliverable[:1], "notices": pa_store.read_notices(session_id),
-           "held": [_held(m, reason) for m, reason in held], "self": _self_facts(records, rec)}
+           "held": [_held(m, reason) for m, reason in held], "self": _self_facts(records, rec, mine),
+           "mode": mode}
     if facts.state != sessionfacts.OK:
         out["sessions"] = facts.state    # no twin check was possible
     print(json.dumps(out, separators=(",", ":")))

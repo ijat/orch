@@ -517,8 +517,8 @@ def remove_inbox(session_id):
     os.rmdir(path)
 
 
-def session_class(session_id):
-    """`prompting` or `bypassing` from the session's mode file (pa_gate.note_mode), None when unknown."""
+def session_mode(session_id):
+    """The mode in the session's mode file (pa_gate.note_mode) when it is one of CLASSES' names, else None."""
     try:
         path = mode_path(session_id)
         if not stat.S_ISREG(os.stat(path).st_mode):    # a FIFO would block
@@ -527,7 +527,12 @@ def session_class(session_id):
             mode = fh.read(64).decode("ascii").strip()
     except (OSError, UnicodeError, OrchError):
         return None
-    return CLASSES.get(mode)
+    return mode if mode in CLASSES else None
+
+
+def session_class(session_id):
+    """`prompting` or `bypassing` from the session's mode file (pa_gate.note_mode), None when unknown."""
+    return CLASSES.get(session_mode(session_id))
 
 
 def _next_seq(folder):
