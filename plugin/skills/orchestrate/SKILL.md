@@ -923,10 +923,15 @@ When review passes (no routed finding still open):
    repo's `merge` policy, the gate and reviews pinned to the tip's sha (the gate and the security pass may sit at an ancestor across docs-only commits), the security rule, a roadmap `you`
    cell, a clean main checkout on the base branch, base contained in the tip), then runs `git merge
    --no-ff`, cleans up (step 11) and journals `auto_merge` with a revert command. **It never pushes.**
+   While `orch project-agents gate --json` reads `auto` or `offer`, `orch merge` also needs a clear clash check: run
+   `orch project-agents check ask <repo> --for merge --branch orch/<slug> --json`; on `clear` pass `--clash-check <id>`; on
+   `open` end your turn until its `check-result` arrives; on `clash` ask the user with the facts, and override only on
+   their word (`check override <id>` shows them a dialog). The same holds for the hand `git merge --no-ff` after an exit 2:
+   when the failed row is `clash check`, the hand merge also needs that clear or overridden check.
    - exit 0: merged. Notify (sha and revert command); nits and `origin: pre-existing` findings go in the digest as follow-ups, beside the should-fix findings parked in `follow-ups.md` (`orch end` lists them).
    - exit 2: a condition failed (all listed), nothing changed. Summarize for the user: files touched, what
      changed, what reviewers found and how it was resolved, nits and pre-existing findings
-     separately. **Ask explicitly before merging**; nits the user wants fixed go to step 9 (`orch brief fix --user-asked`). On confirmation: `git merge --no-ff orch/<task-slug>` —
+     separately. **Ask explicitly before merging**; nits the user wants fixed go to step 9 (`orch brief fix --user-asked`). On confirmation: (when `clash check` failed, the rule above first) `git merge --no-ff orch/<task-slug>` —
      never fast-forward, even on "just merge" — verify it landed, then step 11 by hand.
    - exit 3: a merge commit exists — read the message (sha, revert command); don't merge again.
    - exit 1: nothing was written (repo or status problem): fix it and rerun.

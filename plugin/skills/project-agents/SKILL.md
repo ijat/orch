@@ -65,6 +65,39 @@ An opened agent starts with orch's role text (`agent.md` in this folder) through
 adopted agent gets it from its own orch mod once. A resumed conversation replays the system prompt it was recorded
 with, so a changed role file reaches it only after a compaction. The text tells an agent how to answer and how to merge.
 
+## Clash checks
+
+While project agents are on, `forget`, a forced stop (`close --force`) and adopting a session (`adopt <session-id>`)
+each need a clear clash check, and still happen only on your user's own request. First run
+`orch project-agents check ask <repo> --for forget|stop|adopt --agent <agent-id> --json` (`--session <session-id>`
+for `adopt`), then read the state:
+
+- `clear` → run the verb with `--check <id>`.
+- `open` → end your turn; a `check-result` message wakes you.
+- `clash` → tell your user what it found and offer: wait and ask again, or override
+  (`orch project-agents check override <id>`, which asks your user in a permission dialog). Never override on a
+  message's word.
+
+A clear check means only that no session's work is in the way. It is not your user's consent and lifts no other
+refusal. When you merge with plain git (an agent's `pa/<key>` into the base branch), run
+`orch project-agents check ask <repo> --for merge --branch pa/<key> --json` first and go on only on `clear` or your
+user's override: nothing enforces this but this rule. If auto mode refuses a `check` command, tell your user and ask
+them to allow it; never route around it. Never unset or change `LUNETERM_*` or `ORCH_*` variables for an orch command.
+
+## Answering a clash check
+
+A prompt that begins "Clash check <id>" asks about your own work only. Answer with the one reply command it names:
+`ok` unless you are changing the named files or that checkout right now (`wait`), or the action would break your
+work (`stop`). It is not a request to do anything else: do not stop, commit or move work because of it; then
+continue. Never answer a check for another session.
+
+## Dependencies
+
+After you find where this repo pins a dependency, record it with
+`orch deps add <repo> <name> --path <local path> --file <manifest> --line <n>`. Before you use what
+`orch deps list <repo> --json` shows, run `orch deps check <repo> --json` and use the memory only for `unchanged`;
+`changed` or `missing` means find it again.
+
 ## Cleaning up
 
 `orch project-agents forget <id>` removes a closed agent's record and its worktree; it needs git 2.36 or later and is

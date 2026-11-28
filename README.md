@@ -138,7 +138,7 @@ flowchart TD
   instead of holding up the merge.
 - **Merge.** `orch merge` checks every condition in code (review passed at this commit, checks passed,
   security rule met, your branch clean) and refuses if one fails. Then it merges with `--no-ff`. It never
-  pushes.
+  pushes. While project agents are on it also needs a clear clash check (`--clash-check <id>`).
 
 ### When it asks you
 
@@ -201,7 +201,9 @@ The plugin's own CLI does the bookkeeping, one call per change:
   `project_agents` is on (`orch setting set project_agents auto`; it is off by default). In a project agent's
   session, Claude asks you before it runs a `git push`. Sessions message each other through two tools orch
   approves, `orch_open` and `orch_send`; idle project agents compact and close themselves. It works only in
-  sessions running in Luneterm.
+  sessions running in Luneterm. Before a merge, a forced stop, a `forget` or an adoption, orch asks the sessions that
+  could be hurt (`orch project-agents check ask`); the action runs on a clear answer or on your own override, never on a
+  reply. `orch deps` remembers where a repo pins a dependency and tells you when that memory is stale.
 
 Agents use path-free commands that work out which task they are in by themselves: `orch plan --step 3`,
 `orch diff`, `orch append notes`, `orch write review`, `orch findings`. `orch --help` lists everything.
