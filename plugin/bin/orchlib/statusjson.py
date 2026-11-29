@@ -255,8 +255,9 @@ def steps_block(task_dir, program, ms_no, rows, spawn, state=None, impl=(), by_r
     if plan is None:
         return out
     out["plan"] = tilde(path)
-    steps = step_order(plan.current_steps())
+    steps = step_order(plan.real_steps())
     if not steps:
+        out["drafting"] = True   # a plan with no real step: still the template, or empty
         return out
     ids = [s.id for s in steps]
     all_done = state in ALL_DONE_STATES or (state == "awaiting_approval" and implemented_to_end(impl, ids, program, ms_no))
@@ -280,7 +281,7 @@ def dashboard_done(task_dir, program, ms_no, rows, jtext, done):
     try:
         path = plan_path(task_dir, program, ms_no)
         plan = parse(db.read_text(path, db.MAX_PLAN)) if path else None
-        steps = step_order(plan.current_steps()) if plan is not None else []
+        steps = step_order(plan.real_steps()) if plan is not None else []
         if not steps or not done:
             return done
         ids = [s.id for s in steps]

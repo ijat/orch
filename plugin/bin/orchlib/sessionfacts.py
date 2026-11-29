@@ -23,7 +23,8 @@ Facts = collections.namedtuple("Facts", "state live twins")    # live: Entry tup
 
 
 def _entry(path):
-    """(Entry, its startedAt in epoch seconds or None) for one registry file, None when it holds no usable entry."""
+    """(Entry, its startedAt in epoch seconds or None, its `kind` or None, its `entrypoint` or None) for one registry
+    file, None when it holds no usable entry."""
     try:
         if not stat.S_ISREG(os.stat(path).st_mode):    # a FIFO would block
             return None
@@ -38,26 +39,49 @@ def _entry(path):
         cwd.encode("utf-8") if os.name == "nt" else os.fsencode(cwd)
         name = data.get("name")
         name = clean_text(name, NAME_LIMIT) if isinstance(name, str) else ""
-        return Entry(pid, session_id, cwd, name), usage._registry_epoch(data)
+        kind, entrypoint = data.get("kind"), data.get("entrypoint")
+        return (Entry(pid, session_id, cwd, name), usage._registry_epoch(data),
+                kind if isinstance(kind, str) else None, entrypoint if isinstance(entrypoint, str) else None)
     except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
         return None
 
 
+NO_TTY = ("??", "?", "-")    # `ps`'s tty column for a process with no controlling terminal (macOS, Linux, other)
+
+
+def gone(fact, kind, entrypoint=None):
+    """Whether `ps` positively shows the process is no session any more: it is exiting (STAT has `E`, the state of a
+    process whose terminal went away under it) or a zombie or dead one (STAT starts `Z` or `X`), or it is a terminal
+    session (`kind` interactive and `entrypoint` cli: a claude run in a terminal) with no controlling terminal. Claude
+    Code writes `kind: interactive` for every session that is not a background or daemon one, so a `claude -p` run from
+    a script, an SDK app or an IDE host has it too, with another `entrypoint` (sdk-cli) and no terminal while working:
+    only the entrypoint tells a terminal session from those. A fact that was not read (None, no STAT or TTY) and a
+    kind or entrypoint that is not known say nothing: False, so an unsure reading never turns a live pid dead."""
+    if fact is None:
+        return False
+    stat = fact.stat
+    if stat and ("E" in stat or stat[0] in "ZX"):
+        return True
+    return kind == "interactive" and entrypoint == "cli" and fact.tty in NO_TTY
+
+
 def read(timeout=None):
-    """The live sessions. An entry with `startedAt` is live only while its pid's process started by then (pid reuse);
-    one without it, while its pid is. `timeout` (seconds) bounds the one `ps` run; None keeps usage.proc_starts's own
-    limit. A `ps` that times out reads as unusable, so the pids are judged as alive as they are."""
+    """The live sessions. An entry with `startedAt` is live only while its pid's process started by then (pid reuse)
+    and `ps` does not show it as gone (see `gone`); one without it, while its pid is. `timeout` (seconds) bounds the
+    one `ps` run; None keeps usage.proc_facts's own limit. A `ps` that times out reads as unusable, so the pids are
+    judged as alive as they are."""
     folder = os.path.join(usage.home_dir(), "sessions")
     paths = sorted(glob.glob(os.path.join(glob.escape(folder), "*.json")))
     found = [e for e in map(_entry, paths) if e is not None]
     if not found:
         return Facts(UNKNOWN, (), frozenset())
-    pids = [entry.pid for entry, started in found if started is not None]
-    starts = usage.proc_starts(pids) if timeout is None else usage.proc_starts(pids, timeout=timeout)
+    pids = [entry.pid for entry, started, _, _ in found if started is not None]
+    facts = usage.proc_facts(pids) if timeout is None else usage.proc_facts(pids, timeout=timeout)
     live = []
-    for entry, started in found:
-        if started is not None and starts is not None:
-            alive = usage.started_by(starts.get(entry.pid), started)
+    for entry, started, kind, entrypoint in found:
+        if started is not None and facts is not None:
+            fact = facts.get(entry.pid)
+            alive = usage.started_by(fact.start if fact is not None else None, started) and not gone(fact, kind, entrypoint)
         else:
             alive = usage.pid_alive(entry.pid)
         if alive:

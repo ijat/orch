@@ -24,8 +24,9 @@ class Facts(PABase):
         shutil.rmtree(self.sessions)
         os.makedirs(self.sessions)
         self.pids = {}
+        self.rows = {}    # pid -> the (STAT, TTY) of its `ps` row; none: a row of only the start
         for name, value in (("pid_alive", lambda pid: pid in self.pids),
-                            ("proc_starts", lambda asked, timeout=5: {p: 0.0 for p in asked if p in self.pids})):
+                            ("proc_facts", lambda asked, timeout=5: {p: usage.ProcFact(0.0, *self.rows.get(p, (None, None))) for p in asked if p in self.pids})):
             patcher = mock.patch.object(usage, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -34,11 +35,15 @@ class Facts(PABase):
 
     # -- fixtures -------------------------------------------------------------------------------------------------
 
-    def session(self, session_id, cwd, name="probe"):
-        """A live session in `cwd` (one registry file, its pid live)."""
+    def session(self, session_id, cwd, name="probe", ps=None):
+        """A live session in `cwd` (one registry file, its pid live). `ps`: the (STAT, TTY) of its `ps` row; with it the
+        entry is a terminal one (kind interactive, entrypoint cli), as Claude Code writes them."""
         self.nextpid += 1
         self.pids[self.nextpid] = True
         entry = {"pid": self.nextpid, "sessionId": session_id, "cwd": cwd, "startedAt": 1767225600000, "name": name}
+        if ps is not None:
+            entry.update(kind="interactive", entrypoint="cli")
+            self.rows[self.nextpid] = ps
         with open(os.path.join(self.sessions, "%d.json" % self.nextpid), "w", encoding="utf-8", newline="\n") as fh:
             json.dump(entry, fh)
 
@@ -228,6 +233,37 @@ class Forget(Facts):
         self.assertEqual(self.ids(got), sorted([path, "proj/t-in", S_MAIN]))
         self.assertEqual(self.entry(got, path)["kind"], "repo")
         self.assertIn("uncommitted or untracked", self.entry(got, path)["why"])
+
+    def test_a_closed_agents_stuck_process_is_asked_about_no_one(self):
+        """L5: the closed tab's claude (`?Es ??`) can never answer; a session of it with a usable process still is asked
+        (D9: the user may have resumed it by hand in another tab)."""
+        rec, path = self.agent(state="closed")
+        self.session(rec["session_id"], path, ps=("?Es", "??"))
+        self.assertEqual(self.facts("forget", {"agent": rec["id"]})["affected"], [])
+        self.session(rec["session_id"], path, ps=("S+", "ttys004"))
+        got = self.facts("forget", {"agent": rec["id"]})
+        self.assertEqual(self.ids(got), [rec["session_id"]])
+        self.assertIn("works in", self.entry(got, rec["session_id"])["why"])
+
+    def test_a_headless_session_in_the_worktree_is_still_asked(self):
+        """S1: a `claude -p` run (kind interactive, entrypoint sdk-cli, `Ss ??`) works in the worktree forget removes: asked."""
+        rec, path = self.agent()
+        self.session(S_MAIN, path)
+        pid = self.nextpid
+        entry_file = os.path.join(self.sessions, "%d.json" % pid)
+        with open(entry_file, encoding="utf-8") as fh:
+            entry = json.load(fh)
+        entry.update(kind="interactive", entrypoint="sdk-cli")
+        with open(entry_file, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(entry, fh)
+        self.rows[pid] = ("Ss", "??")
+        self.assertEqual(self.ids(self.facts("forget", {"agent": rec["id"]})), [S_MAIN])
+
+    def test_a_row_ps_could_not_read_still_asks(self):
+        """A live session whose `ps` row carried no STAT or TTY is asked, as before."""
+        rec, path = self.agent()
+        self.session(S_MAIN, path)
+        self.assertEqual(self.ids(self.facts("forget", {"agent": rec["id"]})), [S_MAIN])
 
     def test_a_clean_worktree_nobody_is_in(self):
         rec, path = self.agent()

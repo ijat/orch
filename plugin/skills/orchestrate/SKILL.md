@@ -604,6 +604,8 @@ not apply to this one). Never pick for the user, even if a memory says to skip t
 and just do the work. If the user didn't say standard, lite or interactive, recommend one against the lite eligibility
 rules and let them pick. Choosing a mode *is* the request to orchestrate, so the task runs in a git worktree by default
 (step 6), even if the user otherwise avoids worktrees.
+In a managed project agent (its prompt carries `agent.md` of the project-agents skill) the mode is the one its first task names,
+else standard: ask no mode question.
 
 ### 2. Resume check — always first
 

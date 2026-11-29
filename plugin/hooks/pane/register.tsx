@@ -3,6 +3,7 @@ import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
 import type { About, AboutPart, AskState, ChangeDraft, DoctorState, Draft, Drafts, IndexStatus, PaData, PlainEntry, QState, Snapshot, StatusJson, StatusMilestone, StatusQuestion, StatusStep, StatusTask, Tab } from '../../types'
 import {
+  agentPalette, agentPct, agentPctTail, nestedBarW, shimmer,
   ago, askContext, barCells, barLayout, clip, dividerLine, elapsed, fold, headingLine, goalLine, hhmm, idleMinutes, indexCandidates, indexDetails, indexHeadline, indexTarget,
   doctorAutoCount, doctorCouldNot, doctorProblems, doctorUnfixed, parseDoctor,
   indexLook, indexNeedsAnswerWarning, isRunning, isStale, lastActivity, mdLite, overallTail, parseIndex, placeText, plainInput,
@@ -1707,6 +1708,17 @@ function bars(t: StatusTask): Bar[] {
   return out
 }
 
+// Adjacent cells of one colour drawn as one run.
+function colourRuns(colours: string[]) {
+  const runs: { color: string; n: number }[] = []
+  for (const c of colours) {
+    const last = runs[runs.length - 1]
+    if (last && last.color === c) last.n += 1
+    else runs.push({ color: c, n: 1 })
+  }
+  return runs
+}
+
 // Minutes as elapsed() writes them ("12m", "2h 5m", "3d").
 const minutesText = (min: number, now: number) => elapsed(new Date(now - min * 60000).toISOString(), now)
 
@@ -1989,14 +2001,17 @@ export const registerPane: Register = on => {
       })
     }
 
-    // One block per running role: the name and tier, and its facts.
-    const agentBlocks = (t: StatusTask) =>
+    // One block per running role: the name and tier, the agent's own bar when it reports one (`barW` cells, drawn at 0% as
+    // an empty track), and its facts.
+    const agentBlocks = (t: StatusTask, barW: number) =>
       t.running.roles.map((r, i) => {
         const mine = spawnOf(t, r.role)
         const since = mine && !mine.returned ? elapsed(mine.ts, now) : null
         // The spawn's own step list is current; a status file's `step` may be an older one.
         const last = r.step && !mine?.steps?.length ? `last: ${r.step}` : null
         const tail = [mine?.steps?.length ? `steps ${mine.steps.join(',')}` : null, since ? `running ${since}` : null, last].filter(Boolean)
+        const pct = agentPct(r)
+        const filled = pct === null ? 0 : barCells(pct, barW)
         return (
           <Box flexDirection="column" marginTop={i === 0 ? 0 : 1}>
             {head(
@@ -2006,15 +2021,25 @@ export const registerPane: Register = on => {
               </Text>,
               mine?.tier ? <Text color="permission">{mine.tier}</Text> : null,
             )}
+            {pct !== null && (
+              <Text>
+                {'  '}
+                {filled > 0
+                  ? colourRuns(shimmer(filled, tick, agentPalette(r.role))).map(c => <Text color={c.color}>{'█'.repeat(c.n)}</Text>)
+                  : null}
+                <Text dimColor>{'░'.repeat(barW - filled)}</Text>
+                <Text dimColor>{`  ${agentPctTail(pct)}`}</Text>
+              </Text>
+            )}
             {tail.length > 0 && <Text dimColor>{clip(`  ${tail.join(' · ')}`, inner)}</Text>}
           </Box>
         )
       })
 
     // The Task agents section: three agents, then a fold row; or the last spawn when no role runs.
-    const agentsSection = (t: StatusTask) => {
+    const agentsSection = (t: StatusTask, barW: number) => {
       const spawn = t.running.last_spawn
-      const blocks = agentBlocks(t)
+      const blocks = agentBlocks(t, barW)
       const foldKey = `agents:${t.id}`
       const isOpenAgents = isExpanded(foldKey)
       const act = lastActivity(t)
@@ -2095,7 +2120,7 @@ export const registerPane: Register = on => {
         ...(intro.length > 0 ? [blank, ...intro] : []),
         ...(progress.length > 0 ? [blank, indented(progress.map(b => barRow(b, layout)))] : []),
         ...needsYou(t),
-        ...agentsSection(t),
+        ...agentsSection(t, layout.barW),
         ...workSections(t),
       ])
     }
@@ -2410,7 +2435,9 @@ export const registerPane: Register = on => {
       return [
         ...dividerSection('Milestones', count(milestones.map(m => ({ done: m.state === 'done' }))),
           foldedList(t, 'ms', milestones, m => m.state, m => `M${m.n}`, m => milestoneRow(t, m))),
-        ...dividerSection(stepsTitle, count(steps), foldedList(t, 'steps', steps, stepState, s => s.id, s => stepRow(t, s))),
+        ...(t.steps.drafting
+          ? dividerSection(stepsTitle, undefined, [<Text dimColor>Plan being written.</Text>])
+          : dividerSection(stepsTitle, count(steps), foldedList(t, 'steps', steps, stepState, s => s.id, s => stepRow(t, s)))),
       ]
     }
 
@@ -2786,7 +2813,9 @@ export const registerPane: Register = on => {
                 </Box>,
               )}
               {paLines(r.id)}
-              {r.taskAgents.length > 0 ? <Box flexDirection="column" paddingLeft={2}>{r.taskAgents.flatMap(agentBlocks)}</Box> : null}
+              {r.taskAgents.length > 0
+                ? <Box flexDirection="column" paddingLeft={2}>{r.taskAgents.flatMap(t => agentBlocks(t, nestedBarW(Math.max(10, inner - pad - detail - 2))))}</Box>
+                : null}
             </Box>
           </Box>
           {r.children.map(c => paRow(c, depth + 1, false))}

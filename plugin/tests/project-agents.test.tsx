@@ -73,6 +73,8 @@ type World = {
   preDeny: string | null // what the permission check (classic.PreToolUse, beneath the plugins) answers: a deny, or nothing
 }
 
+const STEP_RESULT = { turnId: 't1', index: 0, answer: 'hi', toolUses: [], stopReason: 'end_turn', usage: null }
+
 const count = (w: World, verb: string) => w.runs.filter(r => r[1] === verb).length
 const polls = (w: World) => w.runs.filter(r => r[1] === 'poll' && !r.some(a => a.startsWith('--ack=')))
 const acks = (w: World) => w.runs.filter(r => r[1] === 'poll' && r.some(a => a.startsWith('--ack='))).map(r => r.find(a => a.startsWith('--ack='))!)
@@ -150,6 +152,11 @@ function world(on: On): World & { clock: MockClock } {
     return f === undefined ? { deny: 'ENOENT: no such file' } : { value: f }
   })
   on('classic.PermissionRequest', () => ({}))
+  on('classic.Stop', () => ({ systemMessage: 'base' }) as never) // what the hook's result must equal
+  on('turn.step', async function* () { // the model's request beneath the mod: one text chunk, then the result
+    yield { kind: 'text' as const, index: 0, text: 'hi' }
+    return STEP_RESULT as never
+  })
   for (const name of ['PostToolUse', 'PostToolUseFailure', 'PermissionDenied'] as const) on(`classic.${name}`, () => ({}))
   on('classic.UserPromptSubmit', (_, e) => {
     w.seen.push(e)
@@ -532,6 +539,83 @@ async function ready($: Engine, on: On) {
   await tick(w)
   return w
 }
+
+// -- the opener's model and effort (D12)
+
+const stepIn = (model: string, effort: unknown, extra: object = {}) => ({ turnId: 't1', index: 0, model, effort, messageCount: 3, ...extra }) as never
+
+// A `turn.step` through the whole chain (world() puts one text chunk and STEP_RESULT beneath the mod).
+async function runStep($: Engine, input: object) {
+  const chunks: unknown[] = []
+  const stream = ($.turn as unknown as { step: (i: object) => AsyncGenerator<unknown, unknown> }).step(input)
+  let next = await stream.next()
+  while (!next.done) {
+    chunks.push(next.value)
+    next = await stream.next()
+  }
+  return { chunks, result: next.value }
+}
+
+const openRun = (w: World) => w.runs.filter(r => r[1] === 'open').at(-1)
+
+test('orch_open passes the live model and effort of the last main-loop step; explicit fields win per field', async ($, on) => {
+  const w = await ready($, on)
+  w.verb = () => ok('{"use":"agent","id":"pa-0123456789ab","opened":"new"}')
+  await runStep($, stepIn('claude-opus-5-5', 'high'))
+  await call($, OPEN_TOOL_FULL, { repo: '/p' })
+  expect(openRun(w)).toEqual(['project-agents', 'open', `--caller=${SID}`, '--model=claude-opus-5-5', '--effort=high', '--', '/p'])
+  await call($, OPEN_TOOL_FULL, { repo: '/p', model: 'sonnet' })
+  expect(openRun(w)).toEqual(['project-agents', 'open', `--caller=${SID}`, '--model=sonnet', '--effort=high', '--', '/p'])
+  await call($, OPEN_TOOL_FULL, { repo: '/p', effort: 'max' })
+  expect(openRun(w)).toEqual(['project-agents', 'open', `--caller=${SID}`, '--model=claude-opus-5-5', '--effort=max', '--', '/p'])
+})
+
+test('orch_open refuses an explicit model or effort of another form, and runs nothing', async ($, on) => {
+  const w = await ready($, on)
+  await runStep($, stepIn('claude-opus-5-5', 'high'))
+  const before = w.runs.length
+  for (const [input, text] of [
+    [{ model: '-x' }, /`model` must be/], [{ model: 'a b' }, /`model` must be/], [{ model: 'm'.repeat(81) }, /`model` must be/],
+    [{ model: '' }, /`model` must be/], [{ model: 7 }, /`model` must be/], [{ model: '--model=x\nb' }, /`model` must be/],
+    [{ effort: 'ultra' }, /`effort` must be/], [{ effort: 7 }, /`effort` must be/], [{ effort: '' }, /`effort` must be/],
+  ] as const) {
+    const got = (await call($, OPEN_TOOL_FULL, { repo: '/p', ...input })) as { isError?: boolean; text?: string }
+    expect([JSON.stringify(input), got.isError]).toEqual([JSON.stringify(input), true])
+    expect(got.text).toMatch(text)
+  }
+  expect(w.runs.slice(before).filter(r => r[1] === 'open')).toEqual([])
+  await call($, OPEN_TOOL_FULL, { repo: '/p', model: 'm'.repeat(80) }) // 80 is the longest
+  expect(openRun(w)?.includes(`--model=${'m'.repeat(80)}`)).toBe(true)
+})
+
+test('a live effort that is a number, or a model of another form, is left out', async ($, on) => {
+  const w = await ready($, on)
+  await runStep($, stepIn('claude-opus-5-5', 7))
+  await call($, OPEN_TOOL_FULL, { repo: '/p' })
+  expect(openRun(w)).toEqual(['project-agents', 'open', `--caller=${SID}`, '--model=claude-opus-5-5', '--', '/p'])
+  await runStep($, stepIn('-weird model', undefined))
+  await call($, OPEN_TOOL_FULL, { repo: '/p' })
+  expect(openRun(w)).toEqual(['project-agents', 'open', `--caller=${SID}`, '--', '/p'])
+})
+
+test('before any step the session\'s own model goes, and no effort', async ($, on) => {
+  const w = world(on)
+  on('session.model', () => ({ value: 'claude-sonnet-5-5' }))
+  await start($, w)
+  await tick(w)
+  await call($, OPEN_TOOL_FULL, { repo: '/p' })
+  expect(openRun(w)).toEqual(['project-agents', 'open', `--caller=${SID}`, '--model=claude-sonnet-5-5', '--', '/p'])
+})
+
+test('the turn.step hook rewrites nothing: chunks and result pass through; a subagent\'s step is not recorded', async ($, on) => {
+  const w = await ready($, on)
+  const seen = await runStep($, stepIn('claude-opus-5-5', 'high'))
+  expect(seen).toEqual({ chunks: [{ kind: 'text', index: 0, text: 'hi' }], result: STEP_RESULT })
+  const sub = await runStep($, stepIn('haiku', 'low', { agentId: 'sub1' }))
+  expect(sub).toEqual(seen)
+  await call($, OPEN_TOOL_FULL, { repo: '/p' })
+  expect(openRun(w)).toEqual(['project-agents', 'open', `--caller=${SID}`, '--model=claude-opus-5-5', '--effort=high', '--', '/p'])
+})
 
 test('orch_open runs `open` with --name=value options and `--` before the repo', async ($, on) => {
   const w = await ready($, on)
@@ -1026,16 +1110,68 @@ test('no self-close with an AskUserQuestion open (its own flag, apart from the p
 // pure check carries each condition, one test per condition false.
 test('closeBlocker: every condition false stops the close, and only then', () => {
   const me = { id: AGENT, state: 'idle', origin: 'opened', task: false, busy: false, served: false, class: 'prompting', owners: [] } as const
-  const ok: CloseFacts = { idle: true, turnRunning: false, questionOpen: false, submitting: false, message: false, taskWaiting: false, self: { ...me } }
+  const ok: CloseFacts = { idle: true, turnRunning: false, backgroundWork: false, questionOpen: false, submitting: false, message: false, taskWaiting: false, self: { ...me } }
   expect(closeBlocker(ok)).toBeNull()
   const cases: [string, Partial<CloseFacts>][] = [
-    ['not idle', { idle: false }], ['a turn runs', { turnRunning: true }], ['a question open', { questionOpen: true }],
+    ['not idle', { idle: false }], ['a turn runs', { turnRunning: true }], ['background work', { backgroundWork: true }], ['a question open', { questionOpen: true }],
     ['a submit pending', { submitting: true }], ['a message handed', { message: true }], ['a first task waits', { taskWaiting: true }],
     ['the record working', { self: { ...me, state: 'working' } }], ['a busy descendant', { self: { ...me, busy: true } }],
     ['adopted and unserved', { self: { ...me, origin: 'adopted', served: false } }],
   ]
   for (const [name, change] of cases) expect([name, closeBlocker({ ...ok, ...change })]).not.toEqual([name, null])
   expect(closeBlocker({ ...ok, self: { ...me, origin: 'adopted', served: true } })).toBeNull()
+})
+
+// -- the session's own background work (D10)
+
+const stop = (extra: object = {}) => ({ hook_event_name: 'Stop', stop_hook_active: false, agent_id: undefined, ...extra }) as never
+const shell = { id: 'b1', type: 'shell', status: 'running', description: 'gate' }
+
+test('closeBlocker: background work blocks, after "not idle", before every other blocker', () => {
+  const me = { id: AGENT, state: 'idle', origin: 'opened', task: false, busy: false, served: false, class: 'prompting', owners: [] } as const
+  const f: CloseFacts = { idle: true, turnRunning: false, backgroundWork: true, questionOpen: true, submitting: false, message: false, taskWaiting: false, self: { ...me } }
+  expect(closeBlocker(f)).toBe('it waits on its own background work')
+  expect(closeBlocker({ ...f, idle: false })).toBe('not idle')
+})
+
+// What the idle work does in this agent: the self-close (the setting is 5 min), or the compaction (the close is made impossible).
+async function idleActs($: Engine, on: On, what: 'close' | 'compact') {
+  const w = await closeCase($, on, { origin: 'opened' }, v => { v.tokens = 50_000; if (what === 'compact') v.setting = () => fail(1) })
+  return { w, acted: () => (what === 'close' ? closes(w).length : w.compacts) }
+}
+
+for (const what of ['close', 'compact'] as const) {
+  test(`D10: a Stop with a running background task holds the ${what}; the next empty Stop frees it`, async ($, on) => {
+    const { w, acted } = await idleActs($, on, what)
+    const r = await $.classic.Stop(stop({ background_tasks: [shell], session_crons: [] }))
+    expect(r).toEqual({ systemMessage: 'base' }) // the hook's result is next(e)'s
+    await idleFor(w, 10 * 60_000)
+    expect(acted()).toBe(0)
+    expect(reported(w).includes('--compacted')).toBe(false)
+    await $.classic.Stop(stop({ background_tasks: [], session_crons: [] }))
+    await idleFor(w, 8_000)
+    expect(acted()).toBe(1) // the idle period is long past: the held work acts on the next tick
+  })
+
+  test(`D10: a session_crons entry alone holds the ${what}; a Stop with neither field holds nothing; a subagent's Stop changes nothing`, async ($, on) => {
+    const { w, acted } = await idleActs($, on, what)
+    await $.classic.Stop(stop({ session_crons: [{ id: 'c1' }] }))
+    await idleFor(w, 10 * 60_000)
+    expect(acted()).toBe(0)
+    await $.classic.Stop(stop({ agent_id: 'sub1', background_tasks: [] })) // a subagent's Stop does not clear it
+    await idleFor(w, 60_000)
+    expect(acted()).toBe(0)
+    await $.classic.Stop(stop()) // neither field: nothing in flight
+    await idleFor(w, 16_000)
+    expect(acted()).toBe(1)
+  })
+}
+
+test('D10: a subagent\'s Stop with work in flight holds nothing', async ($, on) => {
+  const w = await closeCase($, on, { origin: 'opened' })
+  await $.classic.Stop(stop({ agent_id: 'sub1', background_tasks: [shell] }))
+  await idleFor(w, 6 * 60_000)
+  expect(closes(w)).toHaveLength(1)
 })
 
 test('no self-close while a turn runs', async ($, on) => {

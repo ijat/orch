@@ -568,7 +568,7 @@ class Deadline(HookBase):
         def fake(pids, timeout=5):
             seen.append(timeout)
             return None
-        with mock.patch.object(usage, "proc_starts", fake):
+        with mock.patch.object(usage, "proc_facts", fake):
             sessionfacts.read()
             sessionfacts.read(timeout=1.5)
         self.assertEqual(seen, [5, 1.5])
@@ -577,7 +577,7 @@ class Deadline(HookBase):
         with open(os.path.join(self.sessions, "a.json"), "w", encoding="utf-8", newline="\n") as fh:
             json.dump({"pid": os.getpid(), "sessionId": ME, "cwd": self.repo, "startedAt": 1767225600000}, fh)
         calls = []
-        with mock.patch.object(usage, "proc_starts", lambda asked: calls.append(asked) or {}):    # a one-argument mock
+        with mock.patch.object(usage, "proc_facts", lambda asked: calls.append(asked) or {}):    # a one-argument mock
             sessionfacts.read()
         self.assertEqual(calls, [[os.getpid()]])
         with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("ps", 1)):

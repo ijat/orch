@@ -18,11 +18,15 @@ PIDS = (99990001, 99990002, 99990003, 99990004)
 
 
 @contextlib.contextmanager
-def alive(*pids, started=0.0, ps=True):
-    """Only `pids` are live, each process started at `started`; with ps=False their start times cannot be read."""
+def alive(*pids, started=0.0, ps=True, rows=None):
+    """Only `pids` are live, each process started at `started`; with ps=False their start times cannot be read. `rows`
+    maps a pid to the (STAT, TTY) its `ps` row shows; a pid not in it has a row of only the start (an old `ps`)."""
+    rows = rows or {}
+
+    def facts(asked, timeout=5):
+        return {p: usage.ProcFact(started, *rows.get(p, (None, None))) for p in asked if p in pids}
     with mock.patch.object(usage, "pid_alive", lambda pid: pid in pids), \
-            mock.patch.object(usage, "proc_starts",
-                              lambda asked: {p: started for p in asked if p in pids} if ps else None):
+            mock.patch.object(usage, "proc_facts", facts if ps else lambda asked, timeout=5: None):
         yield
 
 
@@ -160,6 +164,109 @@ class Read(Registry):
             self.assertEqual(self.ids(sessionfacts.read()), [MAIN])
 
 
+class Liveness(Registry):
+    """D8: `ps` shows a process gone (exiting, dead) or an interactive session with no terminal. The rows are the ones
+    the live run read (live-run.md L1, L4, notes.md): `?Es ??` and `?E ??` for a closed tab's stuck claude, `R+ ttys001` for
+    a session in a terminal, `Ss ??` for the tool shell. Each case is one pid in one registry file."""
+    ROWS = [
+        # (STAT, TTY, kind, live)
+        ("?Es", "??", "interactive", False), ("?E", "??", "interactive", False), ("SEs", "ttys003", "interactive", False),
+        ("?Es", "??", None, False), ("Z", "??", "interactive", False), ("Z+", "ttys001", None, False),
+        ("X", "ttys001", None, False),
+        ("S", "??", "interactive", False), ("S", "?", "interactive", False), ("S", "-", "interactive", False),
+        ("R+", "ttys001", "interactive", True), ("S", "ttys003", "interactive", True), ("S", "pts/0", "interactive", True),
+        ("S", "??", "headless", True), ("Ss", "??", None, True), ("R+", "ttys001", None, True),
+        # a session with no terminal that is not a terminal one: the measured `claude -p` row (S1), kind interactive,
+        # entrypoint sdk-cli, `ps` `Ss ??`; it is live whatever its tty, and gone when it is exiting
+        ("Ss", "??", "interactive", True, "sdk-cli"), ("S", "?", "interactive", True, "sdk-cli"),
+        ("Ss", "??", "interactive", True, None), ("Ss", "??", "interactive", True, "cli-ide"),
+        ("?Es", "??", "interactive", False, "sdk-cli"),
+    ]
+
+    def one(self, stat, tty, kind, entrypoint="cli", **alive_kw):
+        """Each pid's file is written as Claude Code writes it: a `kind`, and for an interactive one the entrypoint."""
+        self.clear()
+        fields = {} if kind is None else {"kind": kind}
+        if entrypoint is not None and kind is not None:
+            fields["entrypoint"] = entrypoint
+        self.put(101, **fields)
+        with alive(101, rows={101: (stat, tty)} if stat is not None else None, **alive_kw):
+            return len(sessionfacts.read().live) == 1
+
+    def test_each_row(self):
+        for stat, tty, kind, live, *entry in self.ROWS:
+            self.assertEqual(self.one(stat, tty, kind, *entry), live, (stat, tty, kind, entry))
+
+    def test_a_headless_claude_run_without_a_terminal_stays_live_and_asked(self):
+        """S1: `claude -p` (no terminal, kind interactive, entrypoint sdk-cli, `ps` `Ss ??`) is a live session: the asked
+        set keeps it, the unmanaged list shows it, and a second process of its id is a twin."""
+        repo = self.make_repo()
+        self.clear()
+        self.put(101, cwd=repo, kind="interactive", entrypoint="sdk-cli")
+        self.put(102, cwd=repo, kind="interactive", entrypoint="sdk-cli")
+        with alive(101, 102, rows={101: ("Ss", "??"), 102: ("Ss", "??")}):
+            facts = sessionfacts.read()
+            self.assertEqual(([e.pid for e in facts.live], facts.twins), ([101, 102], frozenset([MAIN])))
+            self.assertEqual([s["session_id"] for s in sessionfacts.unmanaged_in_main_checkout(repo, {})], [MAIN])
+
+    def test_a_row_without_stat_and_tty_or_no_ps_reads_as_before(self):
+        for kind in ("interactive", None):
+            self.assertTrue(self.one(None, None, kind), kind)    # a row of only the start (an old `ps`)
+            self.assertTrue(self.one("?Es", "??", kind, ps=False), kind)    # `ps` unusable: the pid decides
+        self.assertTrue(self.one("S", "??", "interactive", ps=False))
+
+    def test_gone_reads_nothing_it_was_not_told(self):
+        self.assertFalse(sessionfacts.gone(None, "interactive"))
+        self.assertFalse(sessionfacts.gone(usage.ProcFact(0.0, None, None), "interactive", "cli"))
+        self.assertFalse(sessionfacts.gone(usage.ProcFact(0.0, "", ""), "interactive", "cli"))
+        self.assertFalse(sessionfacts.gone(usage.ProcFact(0.0, "S", "??"), "Interactive", "cli"))    # a kind it does not know
+        self.assertFalse(sessionfacts.gone(usage.ProcFact(0.0, "S", "??"), 3, "cli"))
+        self.assertFalse(sessionfacts.gone(usage.ProcFact(0.0, "S", "??"), "interactive"))    # no entrypoint: not a terminal one
+        self.assertFalse(sessionfacts.gone(usage.ProcFact(0.0, "S", "??"), "interactive", "sdk-cli"))
+        self.assertFalse(sessionfacts.gone(usage.ProcFact(0.0, "S", "??"), "interactive", "CLI"))
+        self.assertTrue(sessionfacts.gone(usage.ProcFact(0.0, "S", "??"), "interactive", "cli"))
+
+    def test_a_kind_that_is_not_text_is_no_kind(self):
+        self.clear()
+        self.put(101, kind=["interactive"], entrypoint="cli")
+        with alive(101, rows={101: ("S", "??")}):
+            self.assertEqual(len(sessionfacts.read().live), 1)
+
+    def test_a_live_pid_and_a_stuck_one_of_one_session_are_no_twins(self):
+        """L4: a resumed agent and the stuck process of its closed tab."""
+        self.clear()
+        self.put(101, kind="interactive", entrypoint="cli")
+        self.put(102, kind="interactive", entrypoint="cli")
+        with alive(101, 102, rows={101: ("?Es", "??"), 102: ("S+", "ttys004")}):
+            facts = sessionfacts.read()
+        self.assertEqual(([e.pid for e in facts.live], facts.twins), ([102], frozenset()))
+        with alive(101, 102, rows={101: ("S+", "ttys003"), 102: ("S+", "ttys004")}):
+            self.assertEqual(sessionfacts.read().twins, frozenset([MAIN]))    # two real ones still are
+
+    def test_the_listing_leaves_out_a_stuck_session(self):
+        """L1: the closed tab's claude is in the repo and is not listed as unmanaged."""
+        repo = self.make_repo()
+        self.clear()
+        self.put(101, cwd=repo, kind="interactive", entrypoint="cli")
+        self.put(102, cwd=repo, kind="interactive", entrypoint="cli", sessionId=OTHER)
+        with alive(101, 102, rows={101: ("?Es", "??"), 102: ("S+", "ttys004")}):
+            self.assertEqual([s["session_id"] for s in sessionfacts.unmanaged_in_main_checkout(repo, {})], [OTHER])
+            self.assertEqual([s["session_id"] for s in sessionfacts.unmanaged(sessionfacts.read(), {})], [OTHER])
+
+    def test_one_ps_run_and_an_entry_without_startedAt_is_not_asked_about(self):
+        self.clear()
+        self.put(101, kind="interactive", entrypoint="cli")
+        self.put(102, kind="interactive", entrypoint="cli", drop=("startedAt",))
+        seen = []
+
+        def facts(asked, timeout=5):
+            seen.append(list(asked))
+            return {p: usage.ProcFact(0.0, "?Es", "??") for p in asked}
+        with mock.patch.object(usage, "pid_alive", lambda pid: True), mock.patch.object(usage, "proc_facts", facts):
+            live = sessionfacts.read().live
+        self.assertEqual((seen, [e.pid for e in live]), ([[101]], [102]))    # the one without startedAt: the pid rule
+
+
 class Unmanaged(Registry):
     def setUp(self):
         super().setUp()
@@ -253,6 +360,14 @@ class Listing(Registry):
         got = self.list()
         self.assertEqual((got["sessions"], got["unmanaged"]), ("unknown", None))
         self.assertEqual([(a["derived"]["live"], a["derived"]["twin"]) for a in got["agents"]], [(None, False)] * 3)
+
+    def test_list_leaves_out_a_stuck_unmanaged_session(self):
+        """L1: the closed tab's claude (`?Es ??`) is no unmanaged session in `list --json` and the pane."""
+        self.put_records()
+        with alive(*PIDS, rows={99990002: ("?Es", "??")}):
+            self.put(99990002, kind="interactive", entrypoint="cli", sessionId=OTHER, cwd=base.XDIR + "/other")
+            got = self.list()
+        self.assertEqual(got["unmanaged"], [])
 
     def test_nothing_live_is_not_unknown(self):
         got = self.list()    # unmocked: the fixtures' pids belong to no process
