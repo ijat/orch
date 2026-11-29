@@ -3,7 +3,7 @@ import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
 import type { About, AboutPart, AskState, ChangeDraft, DoctorState, Draft, Drafts, IndexStatus, PaData, PlainEntry, QState, Snapshot, StatusJson, StatusMilestone, StatusQuestion, StatusStep, StatusTask, Tab } from '../../types'
 import {
-  agentPalette, agentPct, agentPctTail, nestedBarW, shimmer,
+  GREY, agentPalette, agentPct, agentPctTail, nestedBarW, shimmer,
   ago, askContext, barCells, barLayout, clip, dividerLine, elapsed, fold, headingLine, goalLine, hhmm, idleMinutes, indexCandidates, indexDetails, indexHeadline, indexTarget,
   doctorAutoCount, doctorCouldNot, doctorProblems, doctorUnfixed, parseDoctor,
   indexLook, indexNeedsAnswerWarning, isRunning, isStale, lastActivity, mdLite, overallTail, parseIndex, placeText, plainInput,
@@ -2011,7 +2011,9 @@ export const registerPane: Register = on => {
         const last = r.step && !mine?.steps?.length ? `last: ${r.step}` : null
         const tail = [mine?.steps?.length ? `steps ${mine.steps.join(',')}` : null, since ? `running ${since}` : null, last].filter(Boolean)
         const pct = agentPct(r)
-        const filled = pct === null ? 0 : barCells(pct, barW)
+        // 0% draws the full track shimmering in grey (the running animation), any other pct its share in the role's colour.
+        const filled = pct === null ? 0 : pct === 0 ? barW : barCells(pct, barW)
+        const palette = pct === 0 ? GREY : agentPalette(r.role)
         return (
           <Box flexDirection="column" marginTop={i === 0 ? 0 : 1}>
             {head(
@@ -2025,7 +2027,7 @@ export const registerPane: Register = on => {
               <Text>
                 {'  '}
                 {filled > 0
-                  ? colourRuns(shimmer(filled, tick, agentPalette(r.role))).map(c => <Text color={c.color}>{'█'.repeat(c.n)}</Text>)
+                  ? colourRuns(shimmer(filled, tick, palette)).map(c => <Text color={c.color}>{'█'.repeat(c.n)}</Text>)
                   : null}
                 <Text dimColor>{'░'.repeat(barW - filled)}</Text>
                 <Text dimColor>{`  ${agentPctTail(pct)}`}</Text>

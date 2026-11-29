@@ -581,6 +581,9 @@ export const agentPctTail = (p: number) => `${p}%`.padStart(4)
 type Palette = { dark: number[]; light: number[]; glow: number[] }
 const GREEN: Palette = { dark: [0x16, 0xa3, 0x4a], light: [0x4a, 0xde, 0x80], glow: [0xe0, 0xff, 0xec] } // #16a34a #4ade80 #e0ffec
 // By role base name; the colours of the `color:` in each plugin/agents/<role>.md.
+// A running agent at 0% (or a fresh spawn): the whole track shimmers in grey, as before 2026-11-27.
+export const GREY: Palette = { dark: [0x3a, 0x3a, 0x3a], light: [0x55, 0x55, 0x55], glow: [0x8a, 0x8a, 0x8a] }
+
 const PALETTES: Record<string, Palette> = {
   implementer: GREEN,
   planner: { dark: [0x93, 0x33, 0xea], light: [0xc0, 0x84, 0xfc], glow: [0xf3, 0xe8, 0xff] }, // #9333ea #c084fc #f3e8ff
