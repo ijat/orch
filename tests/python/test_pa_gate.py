@@ -101,9 +101,10 @@ class GateBase(Env):
 
 
 SPOILS = ("unset", "relative", "not-executable", "directory", "missing", "no-instance", "bad-instance")
-STORED = ((None, "off", False), ("off", "off", True), ("offer", "offer", True), ("auto", "auto", True),
-          ("AUTO", "off", False), (1, "off", False), (None, "off", False), (["auto"], "off", False),
-          (True, "off", False))
+# (the stored value, the value that reads from it, whether it counts as stored): a missing or invalid one reads as the default
+STORED = ((None, "auto", False), ("off", "off", True), ("offer", "offer", True), ("auto", "auto", True),
+          ("AUTO", "auto", False), (1, "auto", False), (None, "auto", False), (["auto"], "auto", False),
+          (True, "auto", False))
 
 
 class TestEffective(GateBase):
@@ -117,7 +118,7 @@ class TestEffective(GateBase):
 
     def test_a_key_that_is_no_object_or_is_missing_reads_as_the_default(self):
         for obj in ({}, {"agent_docs": "on"}, [], None, "auto"):
-            self.assertEqual(pa_gate.effective(obj, os.environ), ("off", "setting", None), obj)
+            self.assertEqual(pa_gate.effective(obj, os.environ), ("auto", None, None), obj)    # detected terminal
 
     def test_an_on_value_without_a_supported_terminal_is_off(self):
         for how in SPOILS:
@@ -254,10 +255,10 @@ class TestVerbsFollowTheGate(GateBase):
 class TestGateVerb(GateBase):
     def test_shape_for_each_case(self):
         base_keys = ["detail", "setting", "stored", "terminal", "v", "value", "why"]
-        cases = ((None, "off", "off", False), ('{"project_agents": "off"}', "off", "off", True),
+        cases = ((None, "auto", "auto", False), ('{"project_agents": "off"}', "off", "off", True),
                  ('{"project_agents": "offer"}', "offer", "offer", True),
                  ('{"project_agents": "auto"}', "auto", "auto", True),
-                 ('{"project_agents": "AUTO"}', "off", "off", False), ('{"project_agents": 1}', "off", "off", False))
+                 ('{"project_agents": "AUTO"}', "auto", "auto", False), ('{"project_agents": 1}', "auto", "auto", False))
         for text, value, setting, stored in cases:
             with self.subTest(text=text):
                 self.write_settings(text)
@@ -281,12 +282,23 @@ class TestGateVerb(GateBase):
         self.assertFalse(os.path.exists(self.log))
 
     def test_it_works_while_off_without_a_terminal_and_reads_no_registry(self):
-        self.write_settings(None)
+        self.write_settings('{"project_agents": "off"}')    # stored off: nothing stored is auto now (D28)
         self.spoil("unset")
         with mock.patch.object(store, "load_records", side_effect=AssertionError("registry read")), \
                 mock.patch("orchlib.sessionfacts.read", side_effect=AssertionError("ps")):
             got = self.gate()
         self.assertEqual((got["value"], got["why"], got["terminal"], got["detail"]), ("off", "setting", None, None))
+
+    def test_nothing_stored_and_no_terminal_is_off_and_says_why(self):
+        """D26 R1 with the default `auto`: the setting's value stays auto, the effective one is off, no registry read."""
+        self.write_settings(None)
+        self.spoil("unset")
+        with mock.patch.object(store, "load_records", side_effect=AssertionError("registry read")), \
+                mock.patch("orchlib.sessionfacts.read", side_effect=AssertionError("ps")):
+            got = self.gate()
+        self.assertEqual((got["value"], got["setting"], got["stored"], got["why"], got["terminal"]),
+                         ("off", "auto", False, "no-terminal", None))
+        self.assertEqual(got["detail"], terminal.driver(os.environ).reason)
 
     def test_json_is_required(self):
         rc, _out, _err = self.pa("gate")

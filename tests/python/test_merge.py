@@ -49,6 +49,10 @@ def is_write(argv):
 class GitBase(core.Base):
     def setUp(self):
         core.Base.setUp(self)
+        # Row 11 (the clash check) follows project_agents, whose default is auto in a detected terminal (which this
+        # process may run in). The tests of the other rows mean the same either way with it off; TestClashCheck states
+        # its own gate.
+        self.ok("setting", "set", "project_agents", "off")
         self.calls = []
         self.hooks = []
         real = merge._exec

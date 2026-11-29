@@ -24,9 +24,10 @@ KEY_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
 MODE_RE = re.compile(r"[A-Za-z]{1,32}")
 STATES = ("starting", "adopting", "working", "idle", "question", "closed")
 SETTING_ON = ("auto", "offer")
-# The one definition of the setting's default and allowed values (settings.SETTINGS reads them from here; M6 changes the
-# default here only). The hooks load this module on every Bash call, so it stays free of the store and the CLI.
-DEFAULT = "off"
+# The one definition of the setting's default and allowed values (settings.SETTINGS reads them from here). The default is
+# `auto` (D28); `effective` still turns it off outside a supported terminal (D26 R1). The hooks load this module on every
+# Bash call, so it stays free of the store and the CLI.
+DEFAULT = "auto"
 VALUES = ("auto", "offer", "off")
 # What terminal.driver() needs of the environment, repeated here for the same reason as pa_store's rules (a test keeps
 # the two equal: the availability and the reason).

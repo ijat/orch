@@ -29,7 +29,7 @@ def bash(command=PUSH, session=SESSION, **fields):
 
 
 class GateBase(base.PABase):
-    PROJECT_AGENTS = None    # unset, which is off: the push answer reads no setting
+    PROJECT_AGENTS = "off"    # stored off (nothing stored is auto since D28): the push answer reads no setting
 
     def put(self, *records):
         with store.lock():
@@ -270,10 +270,13 @@ class ModeNotes(GateBase):
         self.ok("setting", "set", "project_agents", "off")
         self.note()
         self.assertFalse(os.path.exists(store.root()))
+
+    def test_no_value_of_the_setting_reads_as_the_default_auto(self):
+        """D28: a missing or invalid stored value is `auto`: the mode is noted (in a detected terminal)."""
         with open(gitguard.settings_file(), "w", encoding="utf-8", newline="\n") as fh:
             fh.write('{"project_agents": "yes"}')    # not a value of the setting
         self.note()
-        self.assertFalse(os.path.exists(store.root()))
+        self.assertIsNotNone(self.stat())
 
     def test_a_development_copy_without_orch_dir_writes_nothing(self):
         del os.environ["ORCH_DIR"]

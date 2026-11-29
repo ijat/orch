@@ -200,13 +200,14 @@ The plugin's own CLI does the bookkeeping, one call per change:
   skill walks a project's memory with you and asks before every change; the pane's More tab has two rows for it
   ("Move memory to orch lessons", "Auto-memory off for this project").
 - **Project agents:** `orch project-agents` runs Claude sessions in your other repos, each one it opens in its own
-  Luneterm tab and git worktree. Nothing opens until a Luneterm with the `ctl` command is installed and
-  `project_agents` is on (`orch setting set project_agents auto`; it is off by default). In a project agent's
-  session, Claude asks you before it runs a `git push`. Sessions message each other through two tools orch
+  Luneterm tab and git worktree. It is on by default (`project_agents` is `auto`) and acts only in a session running
+  in Luneterm with the `ctl` command installed; anywhere else it stays off. `orch setting set project_agents off`
+  turns it off, and `offer` asks before each open. In a project agent's session, Claude asks you before it runs a
+  `git push`. Sessions message each other through two tools orch
   approves, `orch_open` and `orch_send`; idle project agents compact and close themselves. It works only in
   sessions running in Luneterm. Before a merge, a forced stop, a `forget` or an adoption, orch asks the sessions that
   could be hurt (`orch project-agents check ask`); the action runs on a clear answer or on your own override, never on a
-  reply. `orch deps` remembers where a repo pins a dependency and tells you when that memory is stale.
+  reply. While it is on, `orch merge` needs such a check too (`--clash-check <id>`). `orch deps` remembers where a repo pins a dependency and tells you when that memory is stale.
 
 Agents use path-free commands that work out which task they are in by themselves: `orch plan --step 3`,
 `orch diff`, `orch append notes`, `orch write review`, `orch findings`. `orch --help` lists everything.
