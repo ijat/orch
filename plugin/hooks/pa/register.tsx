@@ -19,7 +19,7 @@ import type { EngineInterface, Register } from 'claude-code'
 import {
   COMPACT_AFTER_MS, COMPACT_MIN_TOKENS, IDLE_MIN_FLOOR, PRIMER, ROLE_PATH, askText, taskPrompt, closeBlocker, parseIdleMin, permissionText, roleKey, rolePrompt,
   OPEN_DESCRIPTION, OPEN_SCHEMA, OPEN_TOOL, OPEN_TOOL_FULL, REFUSE_AGENT, REFUSE_LONG_ARGV, SEND_DESCRIPTION, SEND_SCHEMA, SEND_TOOL,
-  SEND_TOOL_FULL, argvTooLongOnWindows, earlierNoticesLine, heldLine, noticeLine, openArgv, parseGate, parsePoll, parseTask, promptText, refusalFor, sendArgv,
+  SEND_TOOL_FULL, argvTooLongOnWindows, earlierNoticesLine, heldLine, messageId, noticeLine, openArgv, parseGate, parsePoll, parseTask, promptText, refusalFor, sendArgv,
   toolResult, DOUBT_TRIES, NO_TRIES, PRIMER_STOPPED, ROLE_STOPPED, afterRefusal, refusalOf, undeliveredLine, undeliveredTaskLine,
 } from './lib'
 import type { Gate, Live, Owner, Poll, Self, Tries, Verdict } from './lib'
@@ -39,9 +39,9 @@ let submitting = false // the mod's own submit is in flight
 // What belongs to one session id (a /clear changes the id): reset when it does.
 let sessionId: string | null = null
 let noticeMax: number | null = null // the highest notice seq seen; null before the first good poll
-const shownHeld = new Set<string>() // `${seq}:${reason}`
-const submitted = new Set<number>() // message seqs submitted in this mod's life
-const refused = new Map<number, Tries>() // message seqs whose submit did not enter, and what that counts toward (F5)
+const shownHeld = new Set<string>() // `${messageId}:${reason}`
+const submitted = new Set<string>() // identities (messageId) of the messages this mod submitted, in its life (D16: never a bare seq)
+const refused = new Map<string, Tries>() // identities of the messages whose submit did not enter, and what that counts toward (F5)
 
 // The managed session (step 4). `managed` is the last good poll's `self`: undefined before the first good poll of a
 // session id, null for a session that is no project agent.
@@ -80,7 +80,7 @@ let pendingTask: { text: string; owner: Owner | null; cls: 'prompting' | 'bypass
 // UserPromptSubmit event is that prompt's check, made on the mode the engine reports for it. `seq` for an inbox message,
 // `cls` for a first task. What the checks found stays on it for the submit's caller (F5): `verdict`, the first check of an
 // event with exactly this text; `rewritten`, an event with other text was checked meanwhile.
-type Delivering = { text: string; seq: number | null; cls: 'prompting' | 'bypassing' | null; verdict?: Verdict; rewritten: boolean }
+type Delivering = { text: string; seq: number | null; id: string | null; cls: 'prompting' | 'bypassing' | null; verdict?: Verdict; rewritten: boolean }
 let delivering: Delivering | null = null
 let checking = 0 // delivery checks begun and not yet settled (one the engine gave up on still counts until it settles)
 
@@ -93,7 +93,7 @@ function resetSession(id: string) {
   noticeMax = null
   shownHeld.clear()
   submitted.clear()
-  refused.clear() // seqs number one session id's inbox
+  refused.clear() // identities of one session id's inbox
   managed = undefined // events from here to the new id's first good poll are remembered (`early`) for it
   periodCompacted = false
   closeTried = false
@@ -187,7 +187,7 @@ async function showNotices($: EngineInterface, poll: Poll) {
 
 async function showHeld($: EngineInterface, poll: Poll) {
   for (const h of poll.held) {
-    const key = `${h.seq}:${h.reason}`
+    const key = `${messageId(h)}:${h.reason}`
     if (shownHeld.has(key)) continue
     shownHeld.add(key)
     await notify($, heldLine(h)) // shown to the user only: never submitted, never given to the model
@@ -213,29 +213,30 @@ async function submit($: EngineInterface, text: string): Promise<boolean> {
 async function deliver($: EngineInterface, id: string, poll: Poll) {
   const m = poll.message
   if (m === null) return
-  if (submitted.has(m.seq)) {
-    await ack($, id, m.seq) // submitted already: only its ack is retried
+  const ident = messageId(m)
+  if (submitted.has(ident)) {
+    await ack($, id, m.seq) // this very message was submitted already: only its ack is retried
     return
   }
-  const before = refused.get(m.seq) ?? NO_TRIES
+  const before = refused.get(ident) ?? NO_TRIES
   if (before.stopped) return // not submitted again in this mod's life (F5): it stays queued and unacked
   if (turnRunning || submitting) return // it comes again on a later tick
   submitting = true
-  const d: Delivering = { text: promptText(m), seq: m.seq, cls: null, rewritten: false }
+  const d: Delivering = { text: promptText(m), seq: m.seq, id: ident, cls: null, rewritten: false }
   delivering = d
   let sent = false
   try {
     sent = await submit($, d.text)
-    if (sent) submitted.add(m.seq)
+    if (sent) submitted.add(ident)
   } finally {
     delivering = null
     submitting = false
   }
   if (!sent) {
-    refused.set(m.seq, await noteRefused($, d, before, why => undeliveredLine(m.seq, m.fromName, why, poll.self !== null)))
+    refused.set(ident, await noteRefused($, d, before, why => undeliveredLine(m.seq, m.fromName, why, poll.self !== null)))
     return
   }
-  refused.delete(m.seq)
+  refused.delete(ident)
   await ack($, id, m.seq)
 }
 
@@ -283,7 +284,7 @@ async function tick($: EngineInterface) {
     if (step === 'go') await deliver($, id, poll)
     // A stopped item keeps the inbox waiting but not the idle work (F7): compaction goes on, and closeBlocker still refuses
     // the close while the poll hands a message or a task waits on disk (step 4's conditions).
-    const stopped = poll.message !== null && refused.get(poll.message.seq)?.stopped === true
+    const stopped = poll.message !== null && refused.get(messageId(poll.message))?.stopped === true
     if (self !== null && (step === 'stuck' || poll.message === null || stopped)) await idleWork($, self, poll)
   } catch (err) {
     debug($, `tick failed: ${String(err)}`)
@@ -438,7 +439,7 @@ async function deliveryVerdict($: EngineInterface, e: Record<string, unknown>, d
   const poll = await readPoll($, id)
   if (poll === null) return 'doubt'
   const handed = d.seq !== null
-    ? poll.message !== null && poll.message.seq === d.seq
+    ? poll.message !== null && messageId(poll.message) === d.id
     : poll.self !== null && poll.self.class !== null && poll.self.class === d.cls
   if (!handed) return 'held' // the next tick's poll reads this same file, so it holds it too
   return poll.mode === e.permission_mode ? 'pass' : 'doubt' // exit 0 alone does not show the write landed
@@ -462,7 +463,7 @@ async function submitTask($: EngineInterface, self: Self): Promise<boolean> {
     return false
   }
   submitting = true
-  const d: Delivering = { text: taskPrompt(t.owner, t.text), seq: null, cls: t.cls, rewritten: false }
+  const d: Delivering = { text: taskPrompt(t.owner, t.text), seq: null, id: null, cls: t.cls, rewritten: false }
   delivering = d
   let sent = false
   try {

@@ -786,7 +786,8 @@ class TestForgetReportTask(Env):
         self.ok("project-agents", "forget", a, *self.forget_check(a))
         self.assertIsNone(self.rec(a))
         self.assertFalse(os.path.lexists(store.record_path(a)))
-        self.assertFalse(os.path.lexists(store.inbox_dir(ra["session_id"])))
+        self.assertEqual(store.pending_messages(ra["session_id"]), [])    # D15: the seq counter stays
+        self.assertEqual(os.listdir(store.inbox_dir(ra["session_id"])), [".next"])
         self.assertEqual(self.branches(self.proj), [])
         self.assertFalse(os.path.lexists(ra["cwd"]))
 

@@ -1100,7 +1100,9 @@ def _hold_reason(receiver_class, msg):
 
 
 def _held(msg, reason):
-    return {"seq": msg["seq"], "from": {"name": msg["from"]["name"]}, "reason": reason}
+    # `at` and the sender's session id with the seq make the message's identity: the mod keys what it shows by it (D16)
+    return {"seq": msg["seq"], "at": msg["at"], "from": {"name": msg["from"]["name"], "session_id": msg["from"]["session_id"]},
+            "reason": reason}
 
 
 def _roots_of(records, session_id):

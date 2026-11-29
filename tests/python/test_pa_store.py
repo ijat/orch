@@ -9,6 +9,7 @@ from unittest import mock
 import pa_testbase as base
 from pa_testbase import aid, owner, record, uid
 
+from orchlib import pa_gate
 from orchlib import pa_store as store
 from orchlib.paths import OrchError
 
@@ -428,6 +429,55 @@ class RemoveInbox(StoreBase):
             store.remove_inbox(uid(1))
         self.assertFalse(os.path.lexists(inbox))
         self.assertEqual(os.listdir(target), ["keep.json"])
+
+    def queue(self, session_id=None):
+        with store.lock():
+            return store.queue_message(session_id or uid(1), {"session_id": uid(2), "agent_id": None, "name": "m"},
+                                       "message", "x")
+
+    def test_the_seq_counter_stays_and_the_next_message_does_not_reuse_a_seq(self):
+        pa_gate.note_mode({"session_id": uid(2), "permission_mode": "default"})
+        for _ in range(3):
+            self.queue()
+        for seq in (1, 2, 3):
+            with store.lock():
+                store.remove_message(uid(1), seq)
+        with store.lock():
+            store.remove_inbox(uid(1))
+        self.assertEqual(os.listdir(store.inbox_dir(uid(1))), [".next"])
+        self.assertEqual(store.pending_messages(uid(1)), [])
+        self.assertEqual(self.queue()["seq"], 4)    # the old code: 1
+
+    def test_without_a_counter_the_highest_file_decides(self):
+        inbox = store.inbox_dir(uid(1))
+        os.makedirs(inbox)
+        for seq in (5, 6):
+            with open(os.path.join(inbox, "%d.json" % seq), "w", encoding="utf-8", newline="\n") as fh:
+                fh.write("{}")
+        with store.lock():
+            store.remove_inbox(uid(1))
+        self.assertEqual(os.listdir(inbox), [".next"])
+        with open(os.path.join(inbox, ".next"), encoding="ascii") as fh:
+            self.assertEqual(fh.read(), "7\n")
+
+    def test_a_counter_below_the_highest_file_is_raised(self):
+        inbox = store.inbox_dir(uid(1))
+        os.makedirs(inbox)
+        with open(os.path.join(inbox, ".next"), "w", encoding="ascii", newline="\n") as fh:
+            fh.write("2\n")
+        with open(os.path.join(inbox, "9.json"), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("{}")
+        with store.lock():
+            store.remove_inbox(uid(1))
+        with open(os.path.join(inbox, ".next"), encoding="ascii") as fh:
+            self.assertEqual(fh.read(), "10\n")
+
+    def test_an_inbox_that_never_held_a_message_is_removed(self):
+        inbox = store.inbox_dir(uid(1))
+        os.makedirs(inbox)
+        with store.lock():
+            store.remove_inbox(uid(1))
+        self.assertFalse(os.path.lexists(inbox))
 
 
 if __name__ == "__main__":

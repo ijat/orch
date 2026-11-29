@@ -300,7 +300,11 @@ class TestPoll(Hand):
         for _ in range(2):
             got = self.poll(A)
             self.assertEqual([m["text"] for m in got["inbox"]], ["two"])
-            self.assertEqual(got["held"], [{"seq": 1, "from": {"name": "main session"}, "reason": "class"}])
+            held = got["held"]
+            self.assertEqual([(h["seq"], h["from"], h["reason"]) for h in held],
+                             [(1, {"name": "main session", "session_id": MAIN}, "class")])
+            with open(os.path.join(store.inbox_dir(A), "1.json"), encoding="utf-8") as fh:
+                self.assertEqual(held[0]["at"], json.load(fh)["at"])    # the identity the mod keys its held line by (D16)
         self.assertEqual(self.kinds(MAIN), ["held"])    # main is the root of both ends: once
         notice = store.read_notices(MAIN)[0]
         self.assertEqual((notice["agent"], notice["name"]), (aid(1), "repo1: general"))
@@ -411,7 +415,7 @@ class TestPoll(Hand):
         self.send(MAIN, A)
         got = self.poll(MAIN)
         self.assertEqual([n["kind"] for n in got["notices"]], ["held"])
-        self.assertEqual(got["held"][0]["from"], {"name": "repo1: general"})
+        self.assertEqual(got["held"][0]["from"], {"name": "repo1: general", "session_id": A})
 
     def test_a_closed_receiver_gets_nothing(self):
         self.put(record(1, state="closed"))
@@ -432,8 +436,9 @@ class TestPoll(Hand):
                 json.dump({"pid": pid, "sessionId": A, "cwd": self.tmp}, fh)
         for _ in range(2):
             got = self.poll(A)
-            self.assertEqual((got["inbox"], got["held"]),
-                             ([], [{"seq": 1, "from": {"name": "main session"}, "reason": "twin"}]))
+            self.assertEqual(got["inbox"], [])
+            self.assertEqual([(h["seq"], h["from"], h["reason"]) for h in got["held"]],
+                             [(1, {"name": "main session", "session_id": MAIN}, "twin")])
         self.assertEqual(self.kinds(MAIN), ["twin"])
         self.assertEqual(store.read_notices(MAIN)[0]["agent"], aid(1))
         self.assertEqual(self.kinds(A), [])
