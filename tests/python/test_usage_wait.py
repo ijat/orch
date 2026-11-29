@@ -1190,6 +1190,124 @@ class TestParkedRole(Base):
         os.utime(self.agent_path(), (BASE + 12, BASE + 12))                  # nothing written after: it counts
         self.assertEqual(self.state_of(), ('finished', BASE + 10))
 
+    # -- notices that carry only the task id (a Monitor's event or expiry), and a role that woke
+    MON = 'braxsd4l2'
+    STARTED = 'Monitor started (task braxsd4l2, expires in 30m unless the source ends first)'
+
+    def event_notice(self, task, t, event='[Monitor expired after 30m with no events delivered. Re-arm it if needed.]'):
+        return self.record(t, '<task-notification>\n<task-id>%s</task-id>\n<summary>Monitor event: "chain run"</summary>\n'
+                              '<event>%s</event>\n</task-notification>' % (task, event))
+
+    def append_records(self, path, records, mtime=None):
+        with open(path, 'a', encoding="utf-8", newline="\n") as fh:
+            fh.write(''.join(json.dumps(r) + '\n' for r in records))
+        mtime = self.T if mtime is None else mtime
+        os.utime(path, (mtime, mtime))
+
+    def said(self, kind, content):
+        return {'type': kind, 'timestamp': self.iso(self.T - 30), 'message': {'role': kind, 'content': content}}
+
+    def tool_result(self, content, path=None, mtime=None):
+        self.append_records(path or self.agent_path(), [self.said('user', [
+            {'type': 'tool_result', 'tool_use_id': 'toolu_S', 'content': content}])], mtime)
+
+    def pending_call(self, mtime):
+        self.append_records(self.agent_path(), [self.said('assistant', [
+            {'type': 'tool_use', 'id': 'toolu_P', 'name': 'Bash', 'input': {}}])], mtime)
+
+    def test_a_monitor_that_expired_under_a_parked_role_is_job_ended(self):
+        self.tool_result(self.STARTED)
+        end = self.T + 1800
+        code, line = self.wait_from(self.T, max_sec=3600,
+                                    hooks=[(end, lambda: self.add_driver(self.event_notice(self.MON, end)))])
+        self.assertEqual(code, 11, line)
+        self.assertEqual(self.clock.t - self.T, 1920)
+        self.assertIn('silent_min=2 interval=2 final=job-ended agent=%s ' % self.AID, line)
+
+    def test_a_monitor_event_for_an_own_task_after_the_park_is_job_ended(self):
+        self.tool_result([{'type': 'text', 'text': self.STARTED}])
+        self.add_driver(self.event_notice(self.MON, self.T + 440, 'step 3 of 9 done'))
+        self.assertEqual(self.state_of(), ('job-ended', self.T + 440))
+        self.assertIn('final=job-ended', self.wait_from(self.T + 600)[1])
+
+    def test_an_event_before_the_park_does_not_hide_a_later_one(self):
+        self.tool_result(self.STARTED)
+        self.write_driver([self.event_notice(self.MON, self.T - 100), self.agent_notice(self.T),
+                           self.event_notice(self.MON, self.T + 440)])
+        self.assertEqual(self.state_of(), ('job-ended', self.T + 440))
+
+    def test_a_task_id_in_assistant_text_or_a_prompt_is_not_own(self):
+        self.append_records(self.agent_path(), [self.said('assistant', [{'type': 'text', 'text': self.STARTED}]),
+                                                self.said('user', self.STARTED),
+                                                self.said('user', [{'type': 'text', 'text': self.STARTED}])])
+        self.add_driver(self.event_notice(self.MON, self.T + 440))
+        self.assertEqual(self.state_of(), ('waiting', self.T))
+        self.assertEqual(self.wait_from(self.T + 600)[0], 13)
+
+    def test_a_task_id_in_another_agents_tool_result_is_not_own(self):
+        other = self.agent(name='b00000000000000b')
+        self.tool_result(self.STARTED, path=other)
+        self.add_driver(self.event_notice(self.MON, self.T + 440))
+        self.assertEqual(self.state_of(), ('waiting', self.T))
+
+    def test_a_task_id_must_be_a_whole_word(self):
+        self.tool_result('see x%sy and %s9' % (self.MON, self.MON))
+        self.add_driver(self.event_notice(self.MON, self.T + 440))
+        self.assertEqual(self.state_of(), ('waiting', self.T))
+
+    def test_the_tool_result_words_are_read_from_the_last_offset(self):
+        cache = {}
+        self.assertEqual(usage._own_ids(self.agent_path(), cache)[1], set())
+        off = cache['own'][self.agent_path()][0]
+        self.tool_result('Command running in background with ID: bwktbhexu.')
+        self.assertIn('bwktbhexu', usage._own_ids(self.agent_path(), cache)[1])
+        self.assertGreater(cache['own'][self.agent_path()][0], off)
+
+    def test_a_woken_role_in_a_tool_call_is_busy_even_with_a_later_own_event(self):
+        self.tool_result(self.STARTED)
+        self.pending_call(self.T + 60)
+        self.add_driver(self.event_notice(self.MON, self.T + 440))
+        self.assertEqual(self.state_of(), ('busy', self.T + 60))
+
+    def test_a_woken_final_row_is_not_held(self):
+        os.utime(self.agent_path(), (self.T + 60, self.T + 60))
+        self.assertEqual(self.state_of(), ('running', self.T + 60))
+        self.assertIn('final=blocked', self.wait_from(self.T + 600)[1])
+
+    def parked_after_two_check_ins(self):
+        """An in_progress role with a worktree, two ordinary check-ins made (streak 1), then a `waiting` notice at the
+        returned time and a transcript written 60 s after it."""
+        wt = os.path.join(self.tmp, 'wt')
+        os.makedirs(wt)
+        env = dict(os.environ, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t', GIT_COMMITTER_NAME='t',
+                   GIT_COMMITTER_EMAIL='t@t')
+        for args in (('init', '-q'), ('commit', '-q', '--allow-empty', '-m', 'one')):
+            subprocess.run(('git', '-c', 'core.hooksPath=/dev/null', '-C', wt) + args, env=env, check=True)
+        self.park(row='in_progress', row_ts=ts(BASE))
+        TestCheckinProgress.set_worktree(self, wt)
+        self.write_driver([])
+        os.unlink(self.agent_path())
+        self.assertIn('progress=unknown none_streak=0 ', self.wait_from(BASE, max_sec=6 * 3600)[1])
+        self.assertIn('progress=none none_streak=1 ', self.wait_from(self.clock.t, max_sec=6 * 3600)[1])
+        now = self.clock.t
+        self.agent(mtime=now)
+        self.write_driver([self.agent_notice(now)])
+        os.utime(self.agent_path(), (now + 60, now + 60))
+        return now
+
+    def test_a_role_that_woke_and_is_busy_is_progress_none_not_waiting(self):
+        now = self.parked_after_two_check_ins()
+        self.pending_call(now + 60)
+        code, line = self.wait_from(now + 60, max_sec=6 * 3600)
+        self.assertEqual(code, 11, line)
+        self.assertIn('progress=none none_streak=2 ', line)
+
+    def test_a_role_that_woke_and_went_silent_is_hung(self):
+        now = self.parked_after_two_check_ins()
+        code, line = self.wait_from(now + 60, max_sec=6 * 3600)
+        self.assertEqual((code, self.clock.t - now), (11, 60 + usage.HUNG_MIN * 60), line)
+        self.assertIn('interval=20 progress=hung ', line)
+
     def test_the_agent_transcript_is_read_from_the_last_offset(self):
         cache = {}
         self.assertEqual(usage._own_tool_ids(self.agent_path(), cache), {'toolu_M'})

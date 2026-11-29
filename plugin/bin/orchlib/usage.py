@@ -1164,37 +1164,43 @@ def _log_activity(task_dir):
 # -- the harness's own record of a spawn (driver transcript notices, subagent files) -------------------------------
 # Claude Code writes a `queue-operation` `enqueue` line into the driver session's transcript for every task
 # notification: `Agent "..." finished` (or failed/stopped) or `... is waiting on its own background work`, with the
-# subagent's id (<task-id>) and, mostly, the tool-use id of the call that started or resumed it; and one for the end
-# of every task a subagent itself started (a Monitor, a background Bash), with that tool call's id. The subagent's own
-# files sit under <transcript dir>/<sid>/subagents: `agent-<id>.meta.json` (agentType, toolUseId) and
-# `agent-<id>.jsonl` (its transcript). A role can be left "waiting" for good (a harness-forced hand-back ends its run
-# while only a Monitor is live, and that Monitor's end wakes nobody): the end of its own job with the transcript
-# untouched is `job-ended`. Internal formats: every miss reads "no signal".
+# subagent's id (<task-id>) and, mostly, the tool-use id of the call that started or resumed it; and notices about the
+# tasks a subagent itself started (a Monitor, a background Bash): an end carries that tool call's id, a Monitor event
+# or expiry only the task's <task-id>, which the tool result that started it names. The subagent's own files sit under
+# <transcript dir>/<sid>/subagents: `agent-<id>.meta.json` (agentType, toolUseId) and `agent-<id>.jsonl` (its
+# transcript). A role can be left "waiting" for good (a harness-forced hand-back ends its run while only a Monitor is
+# live, and nothing the Monitor does wakes it): a notice about its own task with the transcript untouched since is
+# `job-ended`. A `waiting` notice whose transcript was written later reads as awake. Internal formats: every miss reads
+# "no signal".
 
 FINISHED_GRACE_MIN = 2   # a `finished` notice with no `orch return` this long after it -> CHECKIN final=finished
 HUNG_MIN = 20            # a running subagent whose transcript was not written for this long -> CHECKIN progress=hung
 JOB_GRACE_MIN = 2        # a waiting role whose own job ended this long ago and did not wake -> CHECKIN final=job-ended
 PARK_MAX_MIN = 360       # a final row is reported only after this long while the harness says `waiting`
-WAKE_SLACK = 5           # seconds: a transcript written this much later than the job's end means the role woke
+WAKE_SLACK = 5           # seconds: a transcript written this much later than a notice means the role woke
 AGENT_BEFORE, AGENT_AFTER = 120, 600   # a candidate's first record lies in [spawn - 120 s, spawn + 600 s]
 AGENT_ID_PAT = '[a-z0-9]+'
+TASK_WORD_PAT = r'\b[a-z0-9]{6,32}\b'   # a word of a tool result that may be a task id
 SID_RE = None
 TOOL_ID_RE = None
 TASK_ID_RE = None
 SUMMARY_RE = None
+TASK_WORD_RE = None
 
 
 class TranscriptTail(object):
     """The task notifications of one driver transcript: `latest` {tool-use id: (epoch, 'finished'|'waiting')} and
-    `by_task` {task id: same} hold the latest Agent notice per id; `ended` {tool-use id: epoch} holds the first end
-    notice of every other task. Read from the last offset on (only complete lines); the file shrinking starts over."""
+    `by_task` {task id: same} hold the latest Agent notice per id; `by_tool_other` and `by_task_other` {id: [epochs]}
+    hold every other notice (a task's end, event or expiry) under its tool-use id and its task id. Read from the last
+    offset on (only complete lines); the file shrinking starts over."""
 
     def __init__(self, path):
         self.path = path
         self._reset()
 
     def _reset(self):
-        self.off, self.latest, self.by_task, self.ended = 0, {}, {}, {}
+        self.off, self.latest, self.by_task = 0, {}, {}
+        self.by_tool_other, self.by_task_other = {}, {}
 
     def update(self):
         import re
@@ -1237,8 +1243,20 @@ class TranscriptTail(object):
                     self.latest[tid.group(1)] = note
                 if task:
                     self.by_task[task.group(1)] = note
-            elif tid:
-                self.ended.setdefault(tid.group(1), t)
+            else:
+                if tid:
+                    self.by_tool_other.setdefault(tid.group(1), []).append(t)
+                if task:
+                    self.by_task_other.setdefault(task.group(1), []).append(t)
+
+    def own_after(self, since, tool_ids, words):
+        """The epochs, later than `since`, of the non-Agent notices whose tool-use id is in `tool_ids` or whose task id
+        is in `words`."""
+        return [t for table, ids in ((self.by_tool_other, tool_ids), (self.by_task_other, words))
+                for key, times in table.items() if key in ids for t in times if t > since]
+
+    def any_other_after(self, since):
+        return any(times[-1] > since for table in (self.by_tool_other, self.by_task_other) for times in table.values())
 
 
 def _first_record_epoch(path):
@@ -1279,28 +1297,45 @@ def _pending_tool(path, tail=256 * 1024):
     return None
 
 
-def _own_tool_ids(path, cache):
-    """The ids of the `tool_use` blocks in a subagent transcript. Read from the last offset on (complete lines only);
-    the file shrinking starts over."""
-    off, ids = cache.setdefault('own', {}).get(path) or (0, set())
+def _own_ids(path, cache):
+    """-> (tool-use ids, words) of a subagent transcript: the ids of its `tool_use` blocks, and the task-id shaped words
+    in the texts of its `tool_result` blocks. Read from the last offset on (complete lines only); the file shrinking
+    starts over."""
+    import re
+    global TASK_WORD_RE
+    TASK_WORD_RE = TASK_WORD_RE or re.compile(TASK_WORD_PAT)
+    off, ids, words = cache.setdefault('own', {}).get(path) or (0, set(), set())
     with open(path, 'rb') as fh:
         if fh.seek(0, 2) < off:
-            off, ids = 0, set()
+            off, ids, words = 0, set(), set()
         fh.seek(off)
         data = fh.read()
     end = data.rfind(b'\n') + 1
     for line in data[:end].split(b'\n'):
-        if b'"tool_use"' not in line:
+        if b'"tool_use"' not in line and b'"tool_result"' not in line:
             continue
         try:
             d = json.loads(line.decode('utf-8', 'replace'))
-            c = d['message']['content'] if d.get('type') == 'assistant' else []
-            ids.update(x['id'] for x in c if isinstance(x, dict) and x.get('type') == 'tool_use'
-                       and isinstance(x.get('id'), str))
+            kind = d.get('type')
+            for x in d['message']['content'] if kind in ('assistant', 'user') else []:
+                if not isinstance(x, dict):
+                    continue
+                if kind == 'assistant' and x.get('type') == 'tool_use' and isinstance(x.get('id'), str):
+                    ids.add(x['id'])
+                elif kind == 'user' and x.get('type') == 'tool_result':
+                    c = x.get('content')
+                    for text in [c] if isinstance(c, str) else [p.get('text') for p in c or () if isinstance(p, dict)]:
+                        if isinstance(text, str):
+                            words.update(TASK_WORD_RE.findall(text))
         except (ValueError, AttributeError, KeyError, TypeError):
             continue
-    cache['own'][path] = (off + end, ids)
-    return ids
+    cache['own'][path] = (off + end, ids, words)
+    return ids, words
+
+
+def _own_tool_ids(path, cache):
+    """The tool-use ids of _own_ids."""
+    return _own_ids(path, cache)[0]
 
 
 def _find_agent(subdir, base, spawn_ts, cache, peers=(), agent_id=None):
@@ -1378,12 +1413,13 @@ def _harness_state(home, sid, role, spawn_ts, cache, peers=(), agent_id=None):
         if note[1] == 'finished':
             return note[1], note[0]
         cache['parked'][role] = (aid, note[0])
-        later = {i: t for i, t in tail.ended.items() if t > note[0]}
-        ends = [later[i] for i in _own_tool_ids(jl, cache) if i in later] if later else []
-        if not ends:
+        mtime = os.path.getmtime(jl)
+        woke = mtime > note[0] + WAKE_SLACK
+        own = tail.own_after(note[0], *_own_ids(jl, cache)) if tail.any_other_after(note[0]) else []
+        if own and mtime <= min(own) + WAKE_SLACK and not (woke and _pending_tool(jl)):
+            return 'job-ended', min(own)
+        if not own and not woke:
             return 'waiting', note[0]
-        if os.path.getmtime(jl) <= min(ends) + WAKE_SLACK:
-            return 'job-ended', min(ends)
     pending = _pending_tool(jl)
     if pending is None:
         return None, None
@@ -1396,14 +1432,15 @@ def _harness_state(home, sid, role, spawn_ts, cache, peers=(), agent_id=None):
 def harness_state(home, sid, role, spawn_ts, cache, peers=(), agent_id=None):
     """-> ('finished'|'waiting'|'job-ended'|'running'|'busy'|None, since_ts) for the spawn of `role` journaled at
     `spawn_ts`: what the newest task notice for its subagent says (since = the notice's time). A `waiting` notice with
-    a later end of one of the agent's own tasks, and its transcript not written since (WAKE_SLACK), is 'job-ended'
-    (since = that end). With no notice, or once the transcript was written after that end (the role woke): 'running'
-    (since = the transcript's last write) or 'busy' (the same, but its last record is a tool call still waiting for its
-    result: a long command or a permission prompt, never hung). (None, None) when it cannot tell, and when `peers` (the
-    journal times of other open spawns of the same base role) leave the subagent ambiguous. `agent_id` (the spawn line's)
-    names the subagent directly. `cache` (a dict the caller keeps) holds the incremental transcript reads and, in
-    cache['parked'][role], (agent id, waiting notice time) while the state is `waiting` or comes after it. Never
-    raises."""
+    a later notice about one of the agent's own tasks (TranscriptTail.own_after: an end, event or expiry), and its
+    transcript not written after that one (WAKE_SLACK), is 'job-ended' (since = the earliest such notice) unless the
+    role has woken and is in a tool call. Otherwise it is 'waiting' only while the transcript is not written after the
+    `waiting` notice. With no notice, or once the role woke: 'running' (since = the transcript's last write) or 'busy'
+    (the same, but its last record is a tool call still waiting for its result: a long command or a permission prompt,
+    never hung). (None, None) when it cannot tell, and when `peers` (the journal times of other open spawns of the same
+    base role) leave the subagent ambiguous. `agent_id` (the spawn line's) names the subagent directly. `cache` (a dict
+    the caller keeps) holds the incremental transcript reads and, in cache['parked'][role], (agent id, waiting notice
+    time) while the state is `waiting` or comes after it. Never raises."""
     try:
         return _harness_state(home, sid, role, spawn_ts, cache, peers, agent_id)
     except Exception:
