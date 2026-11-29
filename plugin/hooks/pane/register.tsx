@@ -2410,7 +2410,9 @@ export const registerPane: Register = on => {
       return [
         ...dividerSection('Milestones', count(milestones.map(m => ({ done: m.state === 'done' }))),
           foldedList(t, 'ms', milestones, m => m.state, m => `M${m.n}`, m => milestoneRow(t, m))),
-        ...dividerSection(stepsTitle, count(steps), foldedList(t, 'steps', steps, stepState, s => s.id, s => stepRow(t, s))),
+        ...(t.steps.drafting
+          ? dividerSection(stepsTitle, undefined, [<Text dimColor>Plan being written.</Text>])
+          : dividerSection(stepsTitle, count(steps), foldedList(t, 'steps', steps, stepState, s => s.id, s => stepRow(t, s)))),
       ]
     }
 

@@ -123,6 +123,19 @@ class TestData(Base):
         self.assertEqual(t["last_log"], "2026-03-01T11:00Z implementer: step 2 done")
         self.assertEqual(t["worktree"], "/home/u/Projects/myapp-wt")
 
+    def test_placeholder_steps_are_not_counted(self):
+        tpl = os.path.join(os.path.dirname(BIN), "skills", "orchestrate", "templates", "plan.md")
+        d = os.path.join(self.root, "myapp", "add-login")
+        plan = os.path.join(d, "plan.md")
+        shutil.copyfile(tpl, plan)                      # the unfilled template: one `<title>` step
+        self.assertIsNone(db.step_total(d, False, None))
+        t = self.task(self.dash().data(NOW), "myapp/add-login")
+        self.assertEqual((t["steps_total"], t["steps_done"], t["percent"]), (None, None, None))
+        with open(plan, "w", encoding="utf-8", newline="\n") as fh:   # one real step and one `<title>` step
+            fh.write("# Plan: t\n\n## Steps\n\n### Step 1 — real\n\n- size: S\n- do: x\n\n"
+                     "### Step 2 — <title>\n\n- size: S\n- do: <what>\n")
+        self.assertEqual(db.step_total(d, False, None), 1)
+
     def test_program(self):
         t = self.task(self.dash().data(NOW), "My App/fix-menu")
         # roadmap rows: the table under "## Milestones" only (a commented example and a later `| 9 |` row do not count)

@@ -348,7 +348,7 @@ def step_total(task_dir, program, milestone_no):
     if text is None:
         return None
     try:
-        n = pl.parse_plan(text).step_count()
+        n = len(pl.parse_plan(text).real_steps())
     except Exception:
         return None
     return n or None

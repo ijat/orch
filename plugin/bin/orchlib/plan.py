@@ -31,12 +31,18 @@ LITE_OMITTED_RE = re.compile(r"^\s*lite:\s*omitted\b", re.I)
 DECISION_RE = re.compile(r"decision|^questions \(decided|\bgate\b")
 PATH_TOKEN_RE = re.compile(r"[^\s,;`'\"()<>\[\]{}|]+")
 PLACEHOLDER_RE = re.compile(r"^<.*>$")
+PLACEHOLDER_TITLE_RE = re.compile(r"^<[^<>]*>$")
 WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
 
 
 def drive_path(tok):
     """True for a Windows absolute path token (`C:\\x`, `C:/x`) on Windows; never elsewhere (there it is a relative name)."""
     return os.name == "nt" and bool(WIN_DRIVE_RE.match(tok))
+
+
+def is_placeholder_title(title):
+    """True for a step title that is the template's unfilled `<title>`; `<…>` among other text is a real step."""
+    return bool(PLACEHOLDER_TITLE_RE.match((title or "").strip()))
 
 
 def norm_title(title):
@@ -241,6 +247,10 @@ class Plan(object):
     def current_steps(self):
         """Every step in plan order, each as its binding block."""
         return [self.step(s.id) for s in self.steps + self.extra_steps]
+
+    def real_steps(self):
+        """current_steps() without placeholder steps (an unfilled `<title>` block): what counts as progress."""
+        return [s for s in self.current_steps() if not is_placeholder_title(s.title)]
 
     def ids(self):
         return [s.id for s in self.steps + self.extra_steps]

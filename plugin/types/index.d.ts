@@ -113,6 +113,8 @@ export type StatusTask = {
     percent: number | null
     current: string[] | null
     items: StatusStep[]
+    // True when the plan has no real step yet (the template's `<title>` step does not count); absent otherwise.
+    drafting?: boolean
   }
   milestones: { done: number; total: number | null; items: StatusMilestone[] } | null
   overall: { percent: number | null; estimate: boolean; basis: string }

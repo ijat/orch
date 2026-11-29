@@ -2413,6 +2413,23 @@ test('a task without milestones shows no Milestones block, and a task without st
   await ui2.unmount()
 })
 
+test('a plan with no real step yet shows "Plan being written." and no step count', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  const w = world(on)
+  await start($, clock)
+  const drafting = { ...PROGRAM, steps: { plan: '~/x/m02-two/plan.md', total: null, done: null, percent: null, current: null, items: [], drafting: true } }
+  w.result = { exitCode: 0, stdout: output(drafting), stderr: '' }
+  await clock.advance(8000)
+  const ui = await $.ui.mount(PANE60('terminal'))
+  const text = await allText(ui)
+  expect(text).toContain('Plan being written.')
+  expect(text).toContain('Steps (M2)')
+  expect(text).not.toContain('0/1')
+  expect(text).not.toContain('0/0')
+  expect(await ui.find({ type: 'Button', key: 'step:other/fix:1' })).toBeUndefined()
+  await ui.unmount()
+})
+
 test('the tabs start folded, a click opens one and a second click folds it', async ($, on) => {
   const clock = mock.clock(on, { now: NOW })
   world(on)

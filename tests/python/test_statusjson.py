@@ -11,7 +11,8 @@ import unittest
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-BIN = os.path.join(os.path.dirname(os.path.dirname(HERE)), "plugin", "bin")
+REPO = os.path.dirname(os.path.dirname(HERE))
+BIN = os.path.join(REPO, "plugin", "bin")
 sys.path.insert(0, BIN)
 
 from orchlib import cli, dashboard as db, statusjson as sj  # noqa: E402
@@ -368,6 +369,33 @@ class TestTruthfulProgress(Base):
         self.assertEqual(tasks["dash"]["steps_done"], self.sj_done("dash"))
         self.assertEqual(tasks["dash-rest"]["steps_done"], 15)
         self.assertEqual(tasks["dash-pf"]["steps_done"], 14)
+
+    def test_placeholder_steps_are_not_steps(self):
+        with open(os.path.join(REPO, "plugin", "skills", "orchestrate", "templates", "plan.md"), encoding="utf-8") as fh:
+            template = fh.read()
+        self.task("tpl", files={"plan.md": template})
+        s = self.one()["steps"]
+        self.assertEqual(s, {"plan": s["plan"], "total": None, "done": None, "percent": None, "current": None,
+                             "items": [], "drafting": True})
+        self.assertIsNotNone(s["plan"])
+        shutil.rmtree(os.path.join(self.root, "app", "tpl"))
+        text = plan_text(["1"]) + "### Step 2 — <title>\n\n- size: S\n- do: <what>\n"
+        self.task("mix", rows=self.rows(("implementer", "done", "1")), files={"plan.md": text})
+        s = self.one()["steps"]
+        self.assertEqual((s["total"], s["done"], [i["id"] for i in s["items"]]), (1, 1, ["1"]))
+        self.assertNotIn("drafting", s)
+        shutil.rmtree(os.path.join(self.root, "app", "mix"))
+        # `<…>` among other text is a real step
+        self.task("part", files={"plan.md": plan_text(["1"]) + "### Step 2 — fix <thing>\n\n- size: S\n- do: x\n"})
+        self.assertEqual(self.one()["steps"]["total"], 2)
+
+    def test_dashboard_done_agrees_with_placeholder_steps(self):
+        text = plan_text(["1", "2", "3"]) + "### Step 4 — <title>\n\n- size: S\n- do: <what>\n"
+        self.task("dph", rows=self.rows(("implementer", "in_progress", "3")), files={"plan.md": text},
+                  journal=[self.spawn([2])])
+        t = {x["slug"]: x for x in db.compute(self.root)["tasks"]}["dph"]
+        self.assertEqual((t["steps_done"], t["steps_total"]), (2, 3))
+        self.assertEqual(t["steps_done"], self.sj_done("dph"))
 
     def sj_done(self, slug):
         return next(t for t in self.data()["tasks"] if t["slug"] == slug)["steps"]["done"]
