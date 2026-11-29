@@ -51,7 +51,7 @@ const rowsOf = (m: ReturnType<typeof model>) => m.groups.flatMap(g => g.rows)
 test('list: a good answer, a bad shape and a forged id', () => {
   const list = read([agent(1), agent(2, { id: '--all' }), agent(3, { session_id: 'nope' }), agent(4, { state: 'weird' }), { id: aid(5) }])
   expect(list.agents.map(a => a.id)).toEqual([aid(1)])
-  expect(list.agents[0]).toMatchObject({ task: 'general', origin: 'opened', byOrch: true, shown: 'idle', twin: false, live: true, closeBlocked: null })
+  expect(list.agents[0]).toMatchObject({ task: 'general', origin: 'opened', byOrch: true, shown: 'idle', twin: false, live: true, closeBlocked: null, background: false })
   for (const bad of ['', 'x', '[]', '{}', '{"v":2,"agents":[]}', '{"v":1}', '{"v":1,"agents":{}}']) expect(parseList(bad)).toBeNull()
   // an owner that has no shape drops its whole record; a forged owner agent id too
   expect(read([agent(1, { owners: [{ session_id: 'x', agent_id: null }] }), agent(2, { owners: [{ session_id: ME, agent_id: '--force' }] })]).agents).toEqual([])
@@ -265,6 +265,30 @@ test('row words: closes in, waiting on, and an adopted agent that has served not
   expect(rowsOf(model([parent, idleChild, grand]))[0]!.waiting).toBe('waiting on child')
   // a stalled child is not busy (as pa_store.busy)
   expect(rowsOf(model([parent, agent(2, { task: 'child', state: 'starting', owners: [{ session_id: ME, repo_root: REPO, agent_id: aid(1), since: ago(1) }] }, { shown: 'stalled' })]))[0]!.waiting).toBeNull()
+})
+
+test('D21: an idle child held by its own background work keeps its parent from closing; anything but true does not', () => {
+  const parent = agent(1, { task: 'parent' })
+  const owners = [{ session_id: ME, repo_root: REPO, agent_id: aid(1), since: ago(1) }]
+  const child = (extra: Raw) => agent(2, { task: 'child', state: 'idle', owners, ...extra })
+  const parentRow = (kids: Raw[]) => rowsOf(model([parent, ...kids]))[0]!
+  // the same child with no flag: the parent closes as at the test above
+  expect(parentRow([child({})]).closes).toBe('closes in 18m')
+  expect(parentRow([child({})]).waiting).toBeNull()
+  const held = parentRow([child({ background: true })])
+  expect(held.closes).toBeNull()
+  expect(held.waiting).toBe('waiting on child')
+  expect(held.second).toBe('opened by this session · waiting on child')
+  for (const value of [false, 'true', 1, 'yes', null]) {
+    const row = parentRow([child({ background: value })])
+    expect([value, row.closes, row.waiting]).toEqual([value, 'closes in 18m', null])
+  }
+  // only an idle child is held: a closed one with a stale flag, nothing
+  expect(parentRow([child({ state: 'closed', background: true })]).closes).toBe('closes in 18m')
+  // held at depth 2 counts too
+  const grand = agent(3, { task: 'grand', state: 'idle', background: true, owners: [{ session_id: ME, repo_root: REPO, agent_id: aid(2), since: ago(1) }] })
+  expect(parentRow([child({}), grand]).waiting).toBe('waiting on child')
+  expect(parentRow([child({}), grand]).closes).toBeNull()
 })
 
 test('closed reasons, in words', () => {

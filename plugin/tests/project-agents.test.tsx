@@ -1049,8 +1049,9 @@ test('an agent reports working at turn.start and idle at turn.complete; subagent
   await w.clock.settle()
   expect(reported(w)).toEqual(['--state=working'])
   await $.turn.complete(turnDone('t1'))
+  await $.classic.Stop(stop()) // D21: the idle report goes with its Stop's flag
   await w.clock.settle()
-  expect(reported(w)).toEqual(['--state=working', '--state=idle'])
+  expect(reported(w)).toEqual(['--state=working', '--state=idle --background=off'])
 })
 
 test('reports run one at a time, in event order, under a slow stub; a failed one is not retried', async ($, on) => {
@@ -1061,17 +1062,18 @@ test('reports run one at a time, in event order, under a slow stub; a failed one
   await tick(w)
   await $.turn.start(turnStart('t1'))
   await $.turn.complete(turnDone('t1'))
+  await $.classic.Stop(stop()) // D21: the idle report goes with its Stop's flag
   await $.turn.start(turnStart('t2'))
   await w.clock.settle()
   expect(reported(w)).toEqual(['--state=working']) // the next waits for this one
   pending.shift()!(fail(2, 'boom'))
   await w.clock.settle()
-  expect(reported(w)).toEqual(['--state=working', '--state=idle'])
+  expect(reported(w)).toEqual(['--state=working', '--state=idle --background=off'])
   pending.shift()!(ok(''))
   await w.clock.settle()
   pending.shift()!(ok(''))
   await w.clock.settle()
-  expect(reported(w)).toEqual(['--state=working', '--state=idle', '--state=working'])
+  expect(reported(w)).toEqual(['--state=working', '--state=idle --background=off', '--state=working'])
 })
 
 test('events before the first good poll are reported once the record is known', async ($, on) => {
@@ -1134,8 +1136,9 @@ test('a permission dialog: question permission with the tool (Bash: its command)
   expect(reported(w).at(-1)).toBe('--state=question --question=permission --text=mcp__orch__orch_open')
   await $.turn.start(turnStart('t1'))
   await $.turn.complete(turnDone('t1')) // the turn's end closes it too
+  await $.classic.Stop(stop())
   await w.clock.settle()
-  expect(reported(w).slice(-2)).toEqual(['--state=working', '--state=idle'])
+  expect(reported(w).slice(-2)).toEqual(['--state=working', '--state=idle --background=off'])
 })
 
 test('a permission dialog ends with its tool call: it ran, failed or was refused; another tool or a task agent does not end it', async ($, on) => {
@@ -1433,6 +1436,112 @@ test('D10: a subagent\'s Stop with work in flight holds nothing', async ($, on) 
   await $.classic.Stop(stop({ agent_id: 'sub1', background_tasks: [shell] }))
   await idleFor(w, 6 * 60_000)
   expect(closes(w)).toHaveLength(1)
+})
+
+// -- the flag the idle report carries (D21)
+
+const flagged = (w: World) => reported(w).filter(r => r.includes('--background'))
+const idleReports = (w: World) => reported(w).filter(r => r.startsWith('--state=idle'))
+
+async function readyAgent($: Engine, on: On) {
+  const w = agent(on)
+  await start($, w)
+  await tick(w)
+  return w
+}
+
+test('D21: the Stop before the turn end: a bare flag, then the idle report carries it', async ($, on) => {
+  const w = await readyAgent($, on)
+  await $.turn.start(turnStart('t1'))
+  await $.classic.Stop(stop({ background_tasks: [shell], session_crons: [] }))
+  await w.clock.settle()
+  expect(reported(w)).toEqual(['--state=working', '--background=on'])
+  await $.turn.complete(turnDone('t1'))
+  await w.clock.settle()
+  expect(reported(w)).toEqual(['--state=working', '--background=on', '--state=idle --background=on'])
+})
+
+test('D21: the turn end before the Stop: no idle report until the Stop, then exactly one with its flag', async ($, on) => {
+  const w = await readyAgent($, on)
+  await $.turn.start(turnStart('t1'))
+  await $.turn.complete(turnDone('t1'))
+  await w.clock.settle()
+  expect(idleReports(w)).toEqual([])
+  await $.classic.Stop(stop({ background_tasks: [shell], session_crons: [] }))
+  await w.clock.settle()
+  expect(idleReports(w)).toEqual(['--state=idle --background=on'])
+  expect(flagged(w)).toEqual(['--state=idle --background=on']) // no bare flag besides
+  await $.classic.Stop(stop()) // a later Stop that clears it: a bare flag, the state stays
+  await w.clock.settle()
+  expect(reported(w).at(-1)).toBe('--background=off')
+  expect(idleReports(w)).toHaveLength(1)
+})
+
+for (const last of [true, false]) {
+  test(`D21: a turn end with no Stop: one idle report after one tick, with the last flag (${last ? 'on' : 'off'})`, async ($, on) => {
+    const w = await readyAgent($, on)
+    await $.classic.Stop(stop(last ? { background_tasks: [shell] } : {})) // an earlier turn's Stop
+    await $.turn.start(turnStart('t1'))
+    await $.turn.complete(turnDone('t1'))
+    await w.clock.settle()
+    expect(idleReports(w)).toEqual([])
+    await tick(w)
+    expect(idleReports(w)).toEqual([`--state=idle --background=${last ? 'on' : 'off'}`])
+    await idleFor(w, 40_000)
+    expect(idleReports(w)).toHaveLength(1) // once
+  })
+}
+
+test('D21: nothing in flight reads idle with the flag off, in either order', async ($, on) => {
+  const w = await readyAgent($, on)
+  await $.turn.start(turnStart('t1'))
+  await $.classic.Stop(stop({ background_tasks: [], session_crons: [] }))
+  await $.turn.complete(turnDone('t1'))
+  await $.turn.start(turnStart('t2'))
+  await $.turn.complete(turnDone('t2'))
+  await $.classic.Stop(stop({ background_tasks: [], session_crons: [] }))
+  await w.clock.settle()
+  expect(idleReports(w)).toEqual(['--state=idle --background=off', '--state=idle --background=off'])
+})
+
+test('D21: a subagent\'s Stop sends no flag and does not release a waiting idle report', async ($, on) => {
+  const w = await readyAgent($, on)
+  await $.turn.start(turnStart('t1'))
+  await $.classic.Stop(stop({ agent_id: 'sub1', background_tasks: [shell] }))
+  await w.clock.settle()
+  expect(flagged(w)).toEqual([])
+  await $.turn.complete(turnDone('t1'))
+  await $.classic.Stop(stop({ agent_id: 'sub1', background_tasks: [shell] }))
+  await w.clock.settle()
+  expect(idleReports(w)).toEqual([])
+  await $.classic.Stop(stop()) // the main thread's own
+  await w.clock.settle()
+  expect(idleReports(w)).toEqual(['--state=idle --background=off'])
+})
+
+test('D21: a Stop before the first good poll sends nothing and does not replace the early state', async ($, on) => {
+  const w = agent(on)
+  await start($, w) // no tick yet: `self` is not known
+  await $.turn.start(turnStart('t1'))
+  await $.classic.Stop(stop({ background_tasks: [shell] }))
+  await w.clock.settle()
+  expect(reported(w)).toEqual([])
+  await tick(w) // the first good poll: the remembered state goes out, and only it
+  expect(reported(w)).toEqual(['--state=working'])
+})
+
+test('D21: no flag report while the session is closing', async ($, on) => {
+  const w = await closeCase($, on, {}, x => {
+    x.verb = argv => (argv[1] === 'close' ? new Promise<Ran>(() => {}) : ok(''))
+  })
+  await idleFor(w, 6 * 60_000)
+  expect(closes(w)).toHaveLength(1) // close --self is pending: closing
+  const before = flagged(w)
+  await $.turn.start(turnStart('t2'))
+  await $.classic.Stop(stop({ background_tasks: [shell] }))
+  await $.turn.complete(turnDone('t2'))
+  await idleFor(w, 24_000)
+  expect(flagged(w)).toEqual(before)
 })
 
 test('no self-close while a turn runs', async ($, on) => {

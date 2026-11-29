@@ -254,6 +254,32 @@ class Busy(StoreBase):
         for state, busy in (("working", True), ("question", True), ("idle", False), ("closed", False)):
             self.assertEqual(self.at(state, old), (state, busy))
 
+    def test_held_is_an_idle_record_with_background_exactly_true(self):
+        """D21: a held record is idle and `background` is the boolean true; `busy` itself is unchanged."""
+        for value, held in ((True, True), (False, False), ("yes", False), (1, False), (None, False)):
+            self.assertEqual(store.held(record(1, background=value)), held, value)
+        self.assertFalse(store.held(record(1)))    # the key is missing
+        for state in ("working", "question", "closed"):
+            rec = record(1, state=state, background=True)
+            self.assertFalse(store.held(rec), state)
+        self.assertFalse(store.busy(record(1, background=True)))
+
+    def test_busy_below_counts_busy_and_held_descendants(self):
+        a = record(1)
+        b = record(2, owners=[owner(a["session_id"], agent_id=a["id"])])
+        c = record(3, owners=[owner(b["session_id"], agent_id=b["id"])])
+        records = {r["id"]: r for r in (a, b, c)}
+        self.assertEqual(store.busy_below(records, a), [])
+        b["background"] = True
+        self.assertEqual([d["id"] for d in store.busy_below(records, a)], [aid(2)])    # a held child
+        b["background"] = False
+        c["background"] = True
+        self.assertEqual([d["id"] for d in store.busy_below(records, a)], [aid(3)])    # held at depth 2
+        c["state"] = "working"
+        self.assertEqual([d["id"] for d in store.busy_below(records, a)], [aid(3)])
+        c["state"], c["background"] = "closed", True    # a stale flag on a closed record
+        self.assertEqual(store.busy_below(records, a), [])
+
     def test_the_time_is_written_to_the_second(self):
         del os.environ["ORCH_NOW"]
         stamp = store.timestamp()

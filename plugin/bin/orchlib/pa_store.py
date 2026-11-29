@@ -281,6 +281,12 @@ def busy(rec):
     return shown_state(rec) in BUSY_STATES
 
 
+def held(rec):
+    """D21: an idle agent whose own session reports background work in flight (`background` is exactly true). Not
+    `busy` (the state list is unchanged); its owners count it as busy below them (`busy_below`)."""
+    return rec.get("state") == "idle" and rec.get("background") is True
+
+
 def _walk_up(records, rec):
     """(the agent records above `rec` nearest first, the main-session owner entries met on the way)."""
     seen, above, mains = {rec["id"]}, [], []
@@ -347,6 +353,12 @@ def descendants(records, rec):
                 out.append(child)
                 queue.append(child["id"])
     return out
+
+
+def busy_below(records, rec):
+    """D21: the descendants of `rec` that are busy or held. Every idle act an opener takes because nothing below it is
+    busy reads this: poll's `self.busy` and `close`'s refusal."""
+    return [d for d in descendants(records, rec) if busy(d) or held(d)]
 
 
 # -- notices -----------------------------------------------------------------------------------------------------

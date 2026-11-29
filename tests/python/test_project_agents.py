@@ -154,6 +154,30 @@ class TestOpen(Env):
         rb = self.rec(b)    # descendants and their owner entries are untouched
         self.assertEqual((rb["state"], rb["owners"][0]["agent_id"]), ("idle", a))
 
+    def test_close_waits_for_a_held_descendant(self):
+        """D21: an idle child with background work in flight keeps its opener from closing, as a working one does."""
+        a, b = self.chain()
+        self.report(b, "--state", "idle", "--background", "on")
+        self.report(a, "--state", "idle")
+        self.env["LUNETERM_TAB_ID"] = str(self.rec(a)["terminal"]["tab_id"])
+        self.assertIn("has busy agents below it: %s" % b, self.refuse(2, "project-agents", "close", a))
+        self.assertIn("has busy agents below it: %s" % b, self.refuse(2, "project-agents", "close", a, "--self"))
+        self.assertEqual(self.rec(a)["state"], "idle")
+        self.ok("project-agents", "close", b, *self.stop_check(b))    # its own plain close needs no stop check
+        self.assertEqual(self.rec(b)["state"], "closed")
+
+    def test_close_over_a_held_descendant_by_force_and_after_it_is_off(self):
+        a, b = self.chain()
+        self.report(b, "--state", "idle", "--background", "on")
+        self.report(a, "--state", "idle")
+        self.ok("project-agents", "close", a, "--force", *self.stop_check(a))
+        self.assertEqual(self.rec(a)["closed_reason"], "force")
+        c, d = self.chain()
+        self.report(d, "--state", "idle", "--background", "on")
+        self.report(d, "--background", "off")
+        self.ok("project-agents", "close", c, *self.stop_check(c))
+        self.assertEqual(self.rec(c)["closed_reason"], "user")
+
     def test_plain_close_passes_once_descendant_is_idle(self):
         a, b = self.chain()
         self.report(b, "--state", "question", "--question", "permission", "--text", "x")
@@ -830,6 +854,37 @@ class TestForgetReportTask(Env):
         self.assertIsNotNone(rec["compacted_at"])
         self.ok("project-agents", "report", "--session", s2, "--state", "working")
         self.assertEqual(self.rec(aid(2))["state"], "working")
+
+    def test_report_background(self):
+        """D21: the flag is stored as a boolean, alone or with --state; it is checked like every report."""
+        with store.lock():
+            store.write_record(record(2))
+            store.write_record(record(3, state="closed"))
+        sid = uid(1002)
+        self.ok("project-agents", "report", "--session", sid, "--background", "on")
+        rec = self.rec(aid(2))
+        self.assertIs(rec["background"], True)
+        self.assertEqual(rec["state"], "idle")
+        self.ok("project-agents", "report", "--session", sid, "--background", "off")
+        self.assertIs(self.rec(aid(2))["background"], False)
+        self.ok("project-agents", "report", "--session", sid, "--state", "idle", "--background", "on")
+        self.assertIs(self.rec(aid(2))["background"], True)
+        self.ok("project-agents", "report", "--session", sid, "--state", "working", "--background", "off")
+        rec = self.rec(aid(2))
+        self.assertEqual((rec["state"], rec["background"]), ("working", False))
+        self.refuse(2, "project-agents", "report", "--session", sid, "--background", "maybe")
+        self.assertIs(self.rec(aid(2))["background"], False)
+        before = self.rec(aid(3))
+        self.refuse(2, "project-agents", "report", "--session", uid(1003), "--background", "on")
+        self.assertEqual(self.rec(aid(3)), before)    # a closed record refuses it and stays unchanged
+
+    def test_report_background_keeps_adopting(self):
+        with store.lock():
+            store.write_record(record(2, state="adopting"))
+        self.ok("project-agents", "report", "--session", uid(1002), "--background", "on")
+        rec = self.rec(aid(2))
+        self.assertEqual((rec["state"], rec["background"]), ("adopting", True))
+        self.assertFalse(store.held(rec))
 
     def test_take_task_without_a_file_prints_nothing(self):
         self.assertEqual(self.ok("project-agents", "take-task", "--session", uid(1001))[0], "")

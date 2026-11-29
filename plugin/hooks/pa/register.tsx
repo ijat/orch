@@ -58,6 +58,12 @@ let periodCompacted = false // the compaction of this idle period was tried
 let closeTried = false // a self-close of this idle period was tried
 let closing = false // `close --self` exited 0 or is running: the session is ending
 let backgroundWork = false // the last main-thread Stop showed in-flight background tasks or session crons (D10): no idle compaction or close
+// D21: the idle report of a turn carries the flag of that turn's Stop, in either event order. `stopSeen`: a main-thread Stop came
+// since the last turn start. `idleWaiting`: the turn ended first and its idle report waits for the Stop, or one tick (no Stop
+// comes after an aborted turn). While it waits the record still reads `working`, which errs toward busy.
+let stopSeen = false
+let idleWaiting = false
+let idleWaitSince: number | null = null
 let confirmTries = 0
 let liveStep: Live | null = null // the model and effort of this session's own latest main-loop request (D12); null before the first
 let role: 'todo' | 'done' | 'skip' = 'todo' // the role text of an adopted agent, in this mod's life
@@ -297,6 +303,11 @@ async function tick($: EngineInterface) {
     managed = poll.self
     if (!known) flushEarly($, id)
     if (closing) return
+    if (idleWaiting) { // the Stop of an ended turn did not come: send the idle report with the last flag after one tick
+      const now = await $.clock.now()
+      if (idleWaitSince === null) idleWaitSince = now
+      else if (now - idleWaitSince >= TICK_MS) sendIdle($)
+    }
     const self = poll.self
     if (self === null) measuredId = null
     else if (self.state !== 'adopting' && self.id !== measuredId) { // became managed, or under a new record id: its idle time counts from now
@@ -328,6 +339,15 @@ async function tick($: EngineInterface) {
 // -- the managed session: reports ------------------------------------------------------------------
 
 const gateOn = () => lastGate !== null && lastGate.on
+
+const backgroundArg = () => (backgroundWork ? '--background=on' : '--background=off')
+
+// The idle report of a turn, with its Stop's flag (D21). Nothing while the session is closing.
+function sendIdle($: EngineInterface) {
+  idleWaiting = false
+  idleWaitSince = null
+  if (!closing) report($, ['--state=idle', backgroundArg()])
+}
 
 // Queue one `report` for this session. Nothing while the gate reads off or for a session that is no project agent;
 // before the first good poll the last state and a user input are remembered and sent once `self` is known.
@@ -735,6 +755,9 @@ export async function startProjectAgents($: EngineInterface): Promise<void> {
   closeTried = false
   closing = false
   backgroundWork = false
+  stopSeen = false
+  idleWaiting = false
+  idleWaitSince = null
   liveStep = null
   confirmTries = 0
   role = 'todo'
@@ -765,6 +788,9 @@ export function noteTurnStart($: EngineInterface) {
   idleSince = null
   periodCompacted = false
   closeTried = false
+  stopSeen = false
+  idleWaiting = false
+  idleWaitSince = null
   report($, ['--state=working'])
 }
 
@@ -774,9 +800,13 @@ export function noteTurnEnd($: EngineInterface) {
   askOpen = false
   permTool = null
   const gen = ++turnGen
-  report($, ['--state=idle'])
+  if (stopSeen) sendIdle($)
+  else idleWaiting = true // its Stop comes next, or the tick sends the report (D21)
   void $.clock.now().then(now => {
-    if (gen === turnGen && !turnRunning) idleSince = now
+    if (gen === turnGen && !turnRunning) {
+      idleSince = now
+      if (idleWaiting && idleWaitSince === null) idleWaitSince = now
+    }
   }, () => undefined)
 }
 
@@ -849,6 +879,9 @@ export const registerProjectAgents: Register = on => {
     if (event.agent_id === undefined) {
       const n = (v: unknown) => (Array.isArray(v) ? v.length : 0)
       backgroundWork = n(event.background_tasks) + n(event.session_crons) > 0
+      stopSeen = true
+      if (idleWaiting) sendIdle($) // the turn ended first: its idle report goes with this flag
+      else if (managed !== undefined && !closing) report($, [backgroundArg()]) // before the turn end, or after a report that went without it
     }
     return next(e)
   })

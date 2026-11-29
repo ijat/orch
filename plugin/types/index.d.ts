@@ -280,6 +280,7 @@ export type PaAgent = {
   id: string; sessionId: string; task: string; name: string; origin: 'opened' | 'adopted'; repoRoot: string
   root: { sessionId: string; repoRoot: string } | null
   owners: PaOwner[]; state: string; stateAt: string | null; servedAt: string | null
+  background: boolean // its own session has background work in flight (D21): an idle agent with it counts as busy to its owners
   question: PaQuestion | null; closedReason: string | null
   byOrch: boolean // the terminal's tab was opened by orch (counts toward the cap)
   shown: string; twin: boolean; live: boolean | null; closeBlocked: string | null

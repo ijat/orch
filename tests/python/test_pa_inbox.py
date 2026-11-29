@@ -205,6 +205,24 @@ class TestPollSelf(Hand):
         self.assertTrue(got["busy"])    # B, owned by A, is working
         self.assertFalse(self.poll_all(B)["self"]["busy"])
 
+    def test_a_held_descendant_is_busy_below(self):
+        """D21, the L9 replay: main -> A -> B -> C. B idle with `background` true holds A's `busy`; held at depth 2
+        does too; a closed record's stale flag does not."""
+        self.tree()
+        self.assertFalse(self.poll_all(A)["self"]["busy"])
+        self.put(record(2, owners=[agent_owner(1)], background=True))
+        self.assertTrue(self.poll_all(A)["self"]["busy"])    # fails on the old code: false
+        self.assertFalse(self.poll_all(B)["self"]["busy"])    # C, below B, is not held
+        self.put(record(2, owners=[agent_owner(1)], background=False))
+        self.assertFalse(self.poll_all(A)["self"]["busy"])
+        self.put(record(2, owners=[agent_owner(1)]))    # no flag
+        self.assertFalse(self.poll_all(A)["self"]["busy"])
+        self.put(record(3, owners=[agent_owner(2)], background=True))    # held at depth 2
+        self.assertTrue(self.poll_all(A)["self"]["busy"])
+        self.assertTrue(self.poll_all(B)["self"]["busy"])
+        self.put(record(3, owners=[agent_owner(2)], state="closed", background=True))
+        self.assertFalse(self.poll_all(A)["self"]["busy"])
+
     def test_task_class_and_served(self):
         self.tree()
         self.modes(MAIN, A)

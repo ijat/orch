@@ -97,7 +97,7 @@ function parseAgent(raw: unknown): PaAgent | null {
   const blocked = raw.derived.close_blocked
   return {
     id: raw.id, sessionId: raw.session_id, task: raw.task, name: isStr(raw.name) ? raw.name : '', origin: raw.origin, repoRoot: raw.repo_root, root, owners,
-    state: raw.state, stateAt: isStr(raw.state_at) ? raw.state_at : null, servedAt: isStr(raw.served_at) ? raw.served_at : null, question,
+    state: raw.state, background: raw.background === true, stateAt: isStr(raw.state_at) ? raw.state_at : null, servedAt: isStr(raw.served_at) ? raw.served_at : null, question,
     closedReason: isStr(raw.closed_reason) ? raw.closed_reason : null, byOrch: raw.terminal.by_orch,
     shown: raw.derived.shown, twin: raw.derived.twin === true, live: typeof raw.derived.live === 'boolean' ? raw.derived.live : null,
     closeBlocked: isRecord(blocked) && isStr(blocked.why) ? blocked.why : null,
@@ -323,6 +323,8 @@ const time = (iso: string | null): number | null => {
 }
 
 const busyShown = (a: PaAgent) => BUSY_SHOWN.includes(a.shown)
+// D21: an idle agent whose own session has background work in flight counts as busy to its owners (as pa_store.held).
+const heldShown = (a: PaAgent) => a.state === 'idle' && a.background
 
 export type AgentRow = {
   id: string; sessionId: string; task: string
@@ -392,7 +394,7 @@ function descendantsBusy(children: Map<string, PaAgent[]>, from: PaAgent): boole
     const next = queue.shift()!
     if (seen.has(next.id)) continue
     seen.add(next.id)
-    if (next.state !== 'closed' && busyShown(next)) return true
+    if (next.state !== 'closed' && (busyShown(next) || heldShown(next))) return true
     queue.push(...(children.get(next.id) ?? []))
   }
   return false
@@ -428,7 +430,7 @@ export function cardModel(input: ModelInput): Model {
     else if (first && first.agentId !== null && byId.has(first.agentId)) opener = `opened by ${sanitize(byId.get(first.agentId)!.task, 48)}${extra}`
     else opener = `opened by another session${extra}`
     const below = childrenOf.get(a.id) ?? []
-    const busyChild = below.find(c => busyShown(c) || descendantsBusy(childrenOf, c))
+    const busyChild = below.find(c => busyShown(c) || heldShown(c) || descendantsBusy(childrenOf, c))
     const nothingBusy = busyChild === undefined
     let closes: string | null = null
     const since = time(a.stateAt)
