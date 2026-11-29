@@ -1905,12 +1905,11 @@ for (const columns of [60, 160]) {
       const W = cellsOf(steps)
       expect(W).toBeGreaterThanOrEqual(10)
       const agents = rows.filter(r => !/^(Overall|Steps)/.test(r))
-      // implementer at 40 and code-reviewer at 0 have a bar; the planner has none. The 0% row has no `█`: it reads empty.
+      // implementer at 40 and code-reviewer at 0 have a bar; the planner has none. The 0% row is the full track, shimmering grey.
       expect(agents).toEqual([
         `  ${'█'.repeat(barCells(40, W))}${'░'.repeat(W - barCells(40, W))}  ${agentPctTail(40)}`,
-        `  ${'░'.repeat(W)}  ${agentPctTail(0)}`,
+        `  ${'█'.repeat(W)}  ${agentPctTail(0)}`,
       ])
-      expect(agents[1]).not.toContain('█')
       expect(agents[1]).toMatch(/ {4}0%$/)
       expect(await allText(ui)).toContain('planner')
       expect(Math.max(...agents.map(r => r.length))).toBeLessThanOrEqual(columns)
