@@ -311,12 +311,13 @@ export function parseIdleMin(stdout: string): number | null {
   return n >= 1 ? n : null
 }
 
-export type CloseFacts = { idle: boolean; turnRunning: boolean; questionOpen: boolean; submitting: boolean; message: boolean; taskWaiting: boolean; self: Self }
+export type CloseFacts = { idle: boolean; turnRunning: boolean; backgroundWork: boolean; questionOpen: boolean; submitting: boolean; message: boolean; taskWaiting: boolean; self: Self }
 
 // Why the session may not close itself now, or null when every condition but the idle minutes holds (D6). Read from
 // this tick's poll and the mod's own state, never from remembered ones.
 export function closeBlocker(f: CloseFacts): string | null {
   if (!f.idle || f.turnRunning) return 'not idle'
+  if (f.backgroundWork) return 'it waits on its own background work' // D10: a session paused for a task or a cron is not done
   if (f.questionOpen) return 'a question is open'
   if (f.submitting) return 'a submit is pending'
   if (f.message) return 'the poll handed a message'

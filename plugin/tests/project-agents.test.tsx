@@ -150,6 +150,7 @@ function world(on: On): World & { clock: MockClock } {
     return f === undefined ? { deny: 'ENOENT: no such file' } : { value: f }
   })
   on('classic.PermissionRequest', () => ({}))
+  on('classic.Stop', () => ({ systemMessage: 'base' }) as never) // what the hook's result must equal
   for (const name of ['PostToolUse', 'PostToolUseFailure', 'PermissionDenied'] as const) on(`classic.${name}`, () => ({}))
   on('classic.UserPromptSubmit', (_, e) => {
     w.seen.push(e)
@@ -1026,16 +1027,68 @@ test('no self-close with an AskUserQuestion open (its own flag, apart from the p
 // pure check carries each condition, one test per condition false.
 test('closeBlocker: every condition false stops the close, and only then', () => {
   const me = { id: AGENT, state: 'idle', origin: 'opened', task: false, busy: false, served: false, class: 'prompting', owners: [] } as const
-  const ok: CloseFacts = { idle: true, turnRunning: false, questionOpen: false, submitting: false, message: false, taskWaiting: false, self: { ...me } }
+  const ok: CloseFacts = { idle: true, turnRunning: false, backgroundWork: false, questionOpen: false, submitting: false, message: false, taskWaiting: false, self: { ...me } }
   expect(closeBlocker(ok)).toBeNull()
   const cases: [string, Partial<CloseFacts>][] = [
-    ['not idle', { idle: false }], ['a turn runs', { turnRunning: true }], ['a question open', { questionOpen: true }],
+    ['not idle', { idle: false }], ['a turn runs', { turnRunning: true }], ['background work', { backgroundWork: true }], ['a question open', { questionOpen: true }],
     ['a submit pending', { submitting: true }], ['a message handed', { message: true }], ['a first task waits', { taskWaiting: true }],
     ['the record working', { self: { ...me, state: 'working' } }], ['a busy descendant', { self: { ...me, busy: true } }],
     ['adopted and unserved', { self: { ...me, origin: 'adopted', served: false } }],
   ]
   for (const [name, change] of cases) expect([name, closeBlocker({ ...ok, ...change })]).not.toEqual([name, null])
   expect(closeBlocker({ ...ok, self: { ...me, origin: 'adopted', served: true } })).toBeNull()
+})
+
+// -- the session's own background work (D10)
+
+const stop = (extra: object = {}) => ({ hook_event_name: 'Stop', stop_hook_active: false, agent_id: undefined, ...extra }) as never
+const shell = { id: 'b1', type: 'shell', status: 'running', description: 'gate' }
+
+test('closeBlocker: background work blocks, after "not idle", before every other blocker', () => {
+  const me = { id: AGENT, state: 'idle', origin: 'opened', task: false, busy: false, served: false, class: 'prompting', owners: [] } as const
+  const f: CloseFacts = { idle: true, turnRunning: false, backgroundWork: true, questionOpen: true, submitting: false, message: false, taskWaiting: false, self: { ...me } }
+  expect(closeBlocker(f)).toBe('it waits on its own background work')
+  expect(closeBlocker({ ...f, idle: false })).toBe('not idle')
+})
+
+// What the idle work does in this agent: the self-close (the setting is 5 min), or the compaction (the close is made impossible).
+async function idleActs($: Engine, on: On, what: 'close' | 'compact') {
+  const w = await closeCase($, on, { origin: 'opened' }, v => { v.tokens = 50_000; if (what === 'compact') v.setting = () => fail(1) })
+  return { w, acted: () => (what === 'close' ? closes(w).length : w.compacts) }
+}
+
+for (const what of ['close', 'compact'] as const) {
+  test(`D10: a Stop with a running background task holds the ${what}; the next empty Stop frees it`, async ($, on) => {
+    const { w, acted } = await idleActs($, on, what)
+    const r = await $.classic.Stop(stop({ background_tasks: [shell], session_crons: [] }))
+    expect(r).toEqual({ systemMessage: 'base' }) // the hook's result is next(e)'s
+    await idleFor(w, 10 * 60_000)
+    expect(acted()).toBe(0)
+    expect(reported(w).includes('--compacted')).toBe(false)
+    await $.classic.Stop(stop({ background_tasks: [], session_crons: [] }))
+    await idleFor(w, 8_000)
+    expect(acted()).toBe(1) // the idle period is long past: the held work acts on the next tick
+  })
+
+  test(`D10: a session_crons entry alone holds the ${what}; a Stop with neither field holds nothing; a subagent's Stop changes nothing`, async ($, on) => {
+    const { w, acted } = await idleActs($, on, what)
+    await $.classic.Stop(stop({ session_crons: [{ id: 'c1' }] }))
+    await idleFor(w, 10 * 60_000)
+    expect(acted()).toBe(0)
+    await $.classic.Stop(stop({ agent_id: 'sub1', background_tasks: [] })) // a subagent's Stop does not clear it
+    await idleFor(w, 60_000)
+    expect(acted()).toBe(0)
+    await $.classic.Stop(stop()) // neither field: nothing in flight
+    await idleFor(w, 16_000)
+    expect(acted()).toBe(1)
+  })
+}
+
+test('D10: a subagent\'s Stop with work in flight holds nothing', async ($, on) => {
+  const w = await closeCase($, on, { origin: 'opened' })
+  await $.classic.Stop(stop({ agent_id: 'sub1', background_tasks: [shell] }))
+  await idleFor(w, 6 * 60_000)
+  expect(closes(w)).toHaveLength(1)
 })
 
 test('no self-close while a turn runs', async ($, on) => {

@@ -24,4 +24,4 @@ Never empty or remove `ORCH_PROJECT_AGENT` or the `LUNETERM_*` variables. Never 
 
 ## Other repositories, and your lifetime
 
-Work in another repository: follow the `project-agents` skill. orch compacts you when you are idle and closes your tab when you have been idle long enough; the conversation resumes later with `--resume`. Your worktree does not load the main checkout's untracked `CLAUDE.md`, `.claude/CLAUDE.md` or `.claude/rules/`; store-linked files load when `agent_docs` is `on`. If you need what they hold, ask your opener.
+Work in another repository: follow the `project-agents` skill. orch compacts you when you are idle and closes your tab when you have been idle long enough, but not while your own background work (a background task or a scheduled wake-up) runs; the conversation resumes later with `--resume`. Your worktree does not load the main checkout's untracked `CLAUDE.md`, `.claude/CLAUDE.md` or `.claude/rules/`; store-linked files load when `agent_docs` is `on`. If you need what they hold, ask your opener.

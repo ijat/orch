@@ -56,6 +56,7 @@ let turnGen = 0
 let periodCompacted = false // the compaction of this idle period was tried
 let closeTried = false // a self-close of this idle period was tried
 let closing = false // `close --self` exited 0 or is running: the session is ending
+let backgroundWork = false // the last main-thread Stop showed in-flight background tasks or session crons (D10): no idle compaction or close
 let confirmTries = 0
 let role: 'todo' | 'done' | 'skip' = 'todo' // the role text of an adopted agent, in this mod's life
 let roleTries: Tries = NO_TRIES // its refused submits: the DOUBT_TRIES-th one skips it (F6)
@@ -606,7 +607,7 @@ async function roleTextDone($: EngineInterface, id: string, self: Self): Promise
 
 // Once per idle period: the self-close when its conditions hold (read on this tick), else the compaction (D8).
 async function idleWork($: EngineInterface, self: Self, poll: Poll) {
-  const blocker = () => closeBlocker({ idle: idleSince !== null, turnRunning, questionOpen: questionOpen(), submitting, message: poll.message !== null, taskWaiting: self.task || (pendingTask !== null && !pendingTask.tries.stopped), self })
+  const blocker = () => closeBlocker({ idle: idleSince !== null, turnRunning, backgroundWork, questionOpen: questionOpen(), submitting, message: poll.message !== null, taskWaiting: self.task || (pendingTask !== null && !pendingTask.tries.stopped), self })
   if (idleSince === null || turnRunning) return
   const idle = (await $.clock.now()) - idleSince
   if (!closeTried && idle >= IDLE_MIN_FLOOR * 60_000 && blocker() === null) {
@@ -621,7 +622,7 @@ async function idleWork($: EngineInterface, self: Self, poll: Poll) {
       return
     }
   }
-  if (periodCompacted || idle < COMPACT_AFTER_MS || self.busy || questionOpen() || submitting) return
+  if (periodCompacted || idle < COMPACT_AFTER_MS || self.busy || questionOpen() || submitting || backgroundWork) return
   periodCompacted = true
   let tokens: unknown
   try {
@@ -685,6 +686,7 @@ export async function startProjectAgents($: EngineInterface): Promise<void> {
   periodCompacted = false
   closeTried = false
   closing = false
+  backgroundWork = false
   confirmTries = 0
   role = 'todo'
   roleTries = NO_TRIES
@@ -779,6 +781,18 @@ export const registerProjectAgents: Register = on => {
   })
   on('classic.PermissionDenied', async ($, e, next) => {
     permissionEnded($, e as unknown as Record<string, unknown>)
+    return next(e)
+  })
+
+  // The session's own background work (D10): a main-thread Stop says whether tasks or crons are in flight that will wake it
+  // later. While any are, the session is paused, not done, and the idle work (compaction, `close --self`) waits. A field the
+  // event lacks counts as empty. Observe only: the event's result is `next(e)`'s.
+  on('classic.Stop', async ($, e, next) => {
+    const event = e as unknown as Record<string, unknown>
+    if (event.agent_id === undefined) {
+      const n = (v: unknown) => (Array.isArray(v) ? v.length : 0)
+      backgroundWork = n(event.background_tasks) + n(event.session_crons) > 0
+    }
     return next(e)
   })
 
