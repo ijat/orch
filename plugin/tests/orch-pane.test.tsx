@@ -4,7 +4,7 @@ import type { Engine, MockClock } from 'claude-code/testing'
 import { SLOW_TEST_MS, test } from './fixtures/budget'
 
 import {
-  askContext, barCells, barLayout, dividerLine, fold, goalLine, headingLine, hhmm, idleMinutes, isStale, lastActivity, lineText, mdLite,
+  agentPalette, agentPct, agentPctTail, askContext, barCells, barLayout, nestedBarW, shimmer, dividerLine, fold, goalLine, headingLine, hhmm, idleMinutes, isStale, lastActivity, lineText, mdLite,
   bytesText, indexCandidates, indexDetails, indexHeadline, indexLook, indexTarget, overallTail, parseIndex, placeText, plainInput, scopeLabel,
   sortByAttention, splitScope, isMine, spawnOf, sparkline, stepsTail, textKey,
   MEMORY_PROMPT, WAKE_TEXT, doctorAutoCount, doctorCouldNot, doctorProblems, doctorUnfixed, memoryStateOf, parseDoctor, acceptable, answerOf, answersArgv, autoPairs, historyRows, isCritical, metaText, nextInQueue, optionNote,
@@ -14,7 +14,7 @@ import {
   sentEntry, staleChange, isLastToAsk,
 } from '../hooks/pane/lib'
 import type { ItemState, MdLine } from '../hooks/pane/lib'
-import type { DoctorReport, Draft, IndexStatus, StatusQuestion, StatusTask } from '../types'
+import type { DoctorReport, Draft, IndexStatus, StatusQuestion, StatusRole, StatusTask } from '../types'
 
 const NOW = Date.parse('2026-10-29T10:30Z')
 
@@ -981,6 +981,28 @@ test('the card: a project agent shows the task agents of the task it drives', as
   expect(await cardTexts($)).not.toContain('sonnet/high')
 })
 
+for (const [columns, W] of [[60, 24], [160, 24], [36, 18]] as const) {
+  test(`the card: a nested running role with pct 40 draws its bar in the row's width (${columns} columns)`, async ($, on) => {
+    const { w, clock } = paWorld(on)
+    const agent = paRec(1, { task: 'tab-labels', repo_root: '/home/u/luneui-rs', state: 'working' })
+    w.pa!.list = paList([agent])
+    const driven = { ...withRoles({ role: 'implementer', pct: 40 }, { role: 'planner' }), id: 'luneui/labels', slug: 'labels', in_cwd: false, this_session: false, driver: agent.session_id }
+    w.result = { exitCode: 0, stdout: JSON.stringify({ schema: 1, generated: '2026-10-29T10:30Z', cwd: '/proj', tasks: [driven] }), stderr: '' }
+    await start($, clock)
+    for (const surface of ['terminal', 'desktop'] as const) {
+      const ui = await $.ui.mount(PANE_AT(columns, surface))
+      // the card holds columns - 4; its rows are 2 narrower (inner), the detail indent is 2 and the nested block 2 more
+      const avail = columns - 4 - 2 - 2 - 2
+      expect(nestedBarW(avail)).toBe(W)
+      const rows = await barRows(ui)
+      expect(rows).toEqual([`  ${'█'.repeat(barCells(40, W))}${'░'.repeat(W - barCells(40, W))}  ${agentPctTail(40)}`])
+      expect(rows[0]!.length).toBeLessThanOrEqual(avail)
+      expect((await textsOf(ui)).filter(t => /implementer|planner|steps 2|sonnet|[█░]/.test(t) && t.length > avail)).toEqual([])
+      await ui.unmount()
+    }
+  })
+}
+
 test('the card: its spinner turns while an agent works, and stops when none does', async ($, on) => {
   const { w, clock } = paWorld(on)
   w.pa!.list = paList([paRec(1, { task: 'tab-labels', state: 'working' })])
@@ -1855,7 +1877,7 @@ test('an idle task draws a plain Steps bar', async ($, on) => {
   await ui.unmount()
 })
 
-// -- agents draw no progress bar --------------------------------------------------------------------
+// -- agents draw their own progress bar (D3) ------------------------------------------------------------
 
 const withRoles = (...roles: { role: string; pct?: unknown }[]) => ({
   ...PROGRAM,
@@ -1864,22 +1886,118 @@ const withRoles = (...roles: { role: string; pct?: unknown }[]) => ({
     roles: roles.map(r => ({ role: r.role, state: 'in_progress', step: null, note: null, ...('pct' in r ? { pct: r.pct } : {}) })),
   },
 })
+const PANE_AT = (columns: number, surface: 'terminal' | 'desktop') => ({ ...PANE, surface, props: { ...PANE.props, bodyColumns: columns } })
+type Finder = { findAll: (q: { type: string; text: RegExp }) => Promise<{ text?: string; color?: string }[]> }
+// The rows that hold bar cells: the Text whose own text is not only cells (the runs inside a row are separate Texts).
+const barRows = async (ui: Finder) =>
+  (await ui.findAll({ type: 'Text', text: /[█░]/ })).map(t => t.text ?? '').filter(t => !/^[█░]+$/.test(t))
+const cellsOf = (row: string) => (row.match(/[█░]/g) ?? []).length
 
-test('an agent draws no bar whatever its pct is, 40, 0 or none; only Overall and Steps do', async ($, on) => {
+for (const columns of [60, 160]) {
+  test(`an agent that reports pct draws a bar of the Steps bar's width: 40 and 0 do, none does not (${columns} columns)`, async ($, on) => {
+    const clock = mock.clock(on, { now: NOW })
+    world(on, { exitCode: 0, stdout: output(withRoles({ role: 'implementer', pct: 40 }, { role: 'code-reviewer', pct: 0 }, { role: 'planner' })), stderr: '' })
+    await start($, clock)
+    for (const surface of ['terminal', 'desktop'] as const) {
+      const ui = await $.ui.mount(PANE_AT(columns, surface))
+      const rows = await barRows(ui)
+      const steps = rows.find(r => r.startsWith('Steps')) ?? ''
+      const W = cellsOf(steps)
+      expect(W).toBeGreaterThanOrEqual(10)
+      const agents = rows.filter(r => !/^(Overall|Steps)/.test(r))
+      // implementer at 40 and code-reviewer at 0 have a bar; the planner has none. The 0% row has no `█`: it reads empty.
+      expect(agents).toEqual([
+        `  ${'█'.repeat(barCells(40, W))}${'░'.repeat(W - barCells(40, W))}  ${agentPctTail(40)}`,
+        `  ${'░'.repeat(W)}  ${agentPctTail(0)}`,
+      ])
+      expect(agents[1]).not.toContain('█')
+      expect(agents[1]).toMatch(/ {4}0%$/)
+      expect(await allText(ui)).toContain('planner')
+      expect(Math.max(...agents.map(r => r.length))).toBeLessThanOrEqual(columns)
+      await ui.unmount()
+    }
+  })
+}
+
+test('an agent bar takes no pct that is not an integer 0-99', async ($, on) => {
   const clock = mock.clock(on, { now: NOW })
-  world(on, { exitCode: 0, stdout: output(withRoles({ role: 'implementer', pct: 40 }, { role: 'code-reviewer', pct: 0 }, { role: 'planner' })), stderr: '' })
+  const bad = [undefined, null, -1, 100, 12.5, '40'].map(pct => ({ role: 'implementer', pct }))
+  world(on, { exitCode: 0, stdout: output(withRoles(...bad)), stderr: '' })
   await start($, clock)
-  for (const surface of ['terminal', 'desktop'] as const) {
-    const ui = await $.ui.mount(PANE60(surface))
-    const barred = async () => (await ui.findAll({ type: 'Text', text: /[█░]/ })).map(t => t.text).filter(t => !/^[█░]+$/.test(t))
-    // The rows that hold a cell are the two bars (their Text includes the runs), and no agent row among them.
-    expect((await barred()).map(t => t.slice(0, 7).trim())).toEqual(['Overall', 'Steps'])
-    expect(await allText(ui)).toContain('code-reviewer')
-    const before = await barred()
+  const ui = await $.ui.mount(PANE60('terminal'))
+  expect((await barRows(ui)).map(r => r.slice(0, 7).trim())).toEqual(['Overall', 'Steps'])
+  await ui.unmount()
+})
+
+test('the agent bar moves only through the frame tick: its colours change from frame to frame, its text does not', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  world(on, { exitCode: 0, stdout: output(withRoles({ role: 'planner', pct: 70 })), stderr: '' })
+  await start($, clock)
+  const ui = await $.ui.mount(PANE60('terminal'))
+  const runs = async () => (await ui.findAll({ type: 'Text', text: /^█+$/ })).map(t => `${t.text}${String(t.props.color)}`).join('|')
+  const text = async () => (await barRows(ui)).join('\n')
+  const seen = new Set([await runs()])
+  const before = await text()
+  for (let k = 0; k < 8; k++) {
     await clock.advance(120)
-    expect(await barred()).toEqual(before)
-    await ui.unmount()
+    seen.add(await runs())
   }
+  expect(seen.size).toBeGreaterThan(1)
+  // the planner's cells carry the purple gradient, not the Steps bar's `success`
+  const hexes = (await ui.findAll({ type: 'Text', text: /^█+$/ })).map(t => String(t.props.color)).filter(c => c.startsWith('#'))
+  expect(new Set(hexes).size).toBeGreaterThanOrEqual(2)
+  expect(await text()).toBe(before)
+  await ui.unmount()
+})
+
+test('agentPct accepts only integers 0-99', () => {
+  const r = (pct: unknown): StatusRole => ({ role: 'implementer', state: 'in_progress', step: null, note: null, pct } as StatusRole)
+  expect(agentPct(r(40))).toBe(40)
+  expect(agentPct(r(0))).toBe(0)
+  expect(agentPct(r(99))).toBe(99)
+  for (const bad of [undefined, null, -1, 100, 12.5, NaN, Infinity, '40']) expect(agentPct(r(bad))).toBeNull()
+  expect(agentPct({ role: null, state: null, step: null, note: null })).toBeNull()
+  expect(agentPctTail(40)).toBe(' 40%')
+  expect(agentPctTail(0)).toBe('  0%')
+  expect(agentPctTail(99)).toBe(' 99%')
+})
+
+test('the agent bar fills barCells(pct, W) cells for every pct 0-99; none at 0', () => {
+  for (const W of [10, 17, 24]) {
+    expect(barCells(0, W)).toBe(0)
+    for (let p = 0; p <= 99; p++) expect(barCells(p, W)).toBe(Math.min(W, Math.max(0, Math.round((p / 100) * W))))
+  }
+  // the width a nested row (no Overall/Steps) gets: its 2-column indent, the bar, two spaces and the 4-column tail
+  expect(nestedBarW(50)).toBe(24)
+  expect(nestedBarW(30)).toBe(22)
+  expect(nestedBarW(5)).toBe(10)
+})
+
+test('shimmer moves one cell per frame and repeats', () => {
+  expect(shimmer(0, 5)).toEqual([])
+  const a = shimmer(12, 7)
+  expect(a).toHaveLength(12)
+  expect(a.every(c => /^#[0-9a-f]{6}$/.test(c))).toBe(true)
+  expect(shimmer(12, 7)).toEqual(a)
+  expect(shimmer(12, 7 + 18)).toEqual(a)
+  for (const filled of [3, 5, 12, 24]) {
+    for (let f = 0; f < filled + 7; f++) expect(shimmer(filled, f + 1)).not.toEqual(shimmer(filled, f))
+  }
+})
+
+test('agent palettes follow the role base name, and shimmer defaults to green', () => {
+  const green = agentPalette('implementer')
+  expect(agentPalette('implementer:ui')).toBe(green)
+  expect(agentPalette(null)).toBe(green)
+  expect(agentPalette('orchestrator')).toBe(green)
+  expect(agentPalette('planner')).not.toBe(green)
+  expect(agentPalette('code-reviewer:a')).toBe(agentPalette('code-reviewer'))
+  expect(shimmer(12, 7)).toEqual(shimmer(12, 7, green))
+  // Frame 12 puts the highlight at cell 9 of 12: cell 0 is the plain dark end.
+  expect(shimmer(12, 12, agentPalette('code-reviewer'))[0]).toBe('#0891b2')
+  expect(shimmer(12, 12)[0]).toBe('#16a34a')
+  expect(shimmer(12, 7, agentPalette('planner'))).not.toEqual(shimmer(12, 7))
+  expect(shimmer(12, 12, agentPalette('toString'))[0]).toBe('#16a34a')
 })
 
 // -- Haiku: plain summaries and the Ask box ---------------------------------------------------------
