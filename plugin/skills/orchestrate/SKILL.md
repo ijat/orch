@@ -280,8 +280,9 @@ the reading before each spawn (`orch spawn` has no override flag: for a `STOP` t
    role's row is `done`, `blocked` or `failed` but its spawn has no `orch return` yet, so you never saw it
    finish. Don't judge progress: run `orch return <role>` now (Checkpointing contract), then act on its outcome. It fires once per
    spawn, 5 minutes after the row went final, whatever check-ins came before; it is not one of the 4 silence check-ins;
-   a `waiting` row never fires it. It is held while the role waits on its own background work and has not woken, up to
-   6 h after that notice (a `Monitor`-only wait reports `final=job-ended` within its 30-minute expiry).
+   a `waiting` row never fires it. It is held while the role waits on its own background work, up to 6 h after that
+   notice (a `Monitor`-only wait reports `final=job-ended` within its 30-minute expiry), and while the harness shows it
+   awake, its row still the old one: written in the last 20 minutes, or in a tool call (up to 6 h).
    **`final=finished` in the CHECKIN line** (`CHECKIN role=<r> silent_min=<n> interval=2 final=finished ...`): the
    harness's own task notice says the subagent finished, 2 minutes ago, and no `orch return` followed, whatever its
    row says. Run `orch return <role>`. If it refuses because the row is not final (`in_progress`), the role stopped
@@ -293,7 +294,7 @@ the reading before each spawn (`orch spawn` has no override flag: for a `STOP` t
    ago and it slept through it. `SendMessage` that agent id `orch: your background work ended or reported at <time>;
    continue your assignment from where you stopped`. No `orch spawn`, no `orch return`; journal a `checkin`. It fires
    once per waiting notice and is not one of the 4 silence check-ins.
-   **`progress=hung` in the CHECKIN line:** the subagent has sent no notice (or woke after a `waiting` one) and its
+   **`progress=hung` in the CHECKIN line:** the subagent has sent no notice (or woke after one) and its
    transcript has not been written for 20 minutes, with no tool call still waiting for its result (a role waiting on its
    own job, in a long command or at a permission prompt is never hung). Treat it as looping: `SendMessage`, then
    `TaskStop`. It counts as one of the 4 silence check-ins and fires once per spawn. `final=finished`,

@@ -1087,7 +1087,7 @@ class TestParkedRole(Base):
         self.assertIn('final=blocked', line)
 
     def test_a_row_final_report_does_not_suppress_a_later_job_ended(self):
-        self.write_driver([])
+        self.write_driver([self.agent_notice(self.T, 'finished')])
         self.assertIn('final=blocked', self.wait_from(self.T + 600)[1])
         t2 = self.T + 700
         self.add_driver(self.agent_notice(t2), self.end_notice('toolu_M', t2 + 100))
@@ -1269,10 +1269,74 @@ class TestParkedRole(Base):
         self.add_driver(self.event_notice(self.MON, self.T + 440))
         self.assertEqual(self.state_of(), ('busy', self.T + 60))
 
-    def test_a_woken_final_row_is_not_held(self):
+    # -- a final row whose role is awake again: its row is the old one until it checkpoints
+    def resume(self, t, record=None):
+        """The role takes a message (or any `record`) at `t`."""
+        self.append_records(self.agent_path(), [dict(record or {'type': 'user', 'message': {
+            'role': 'user', 'content': 'orch: continue your assignment'}}, timestamp=self.iso(t))], t)
+
+    def resumed_after_job_ended(self):
+        self.add_driver(self.end_notice('toolu_M', self.T + 440))
+        self.assertIn('final=job-ended', self.wait_from(self.T + 570)[1])
+        self.resume(self.T + 600)
+
+    def assert_final_row_at(self, start, at):
+        code, line = self.wait_from(start, max_sec=8 * 3600)
+        self.assertEqual((code, self.clock.t - self.T), (11, at - self.T), line)
+        self.assertIn('final=blocked', line)
+
+    def test_a_role_resumed_after_job_ended_is_not_reported_while_it_runs(self):
+        self.resumed_after_job_ended()
+        self.assertEqual(self.state_of(), ('running', self.T + 600))
+        writes = [(t, lambda t=t: self.resume(t)) for t in range(self.T + 1500, self.T + 7500, 900)]
+        self.assertEqual(self.wait_from(self.T + 600, max_sec=7200, hooks=writes)[0], 13)
+
+    def test_a_resumed_role_that_went_silent_without_a_notice_is_reported_after_the_hung_time(self):
+        self.resumed_after_job_ended()
+        self.assert_final_row_at(self.T + 600, self.T + 600 + usage.HUNG_MIN * 60)
+
+    def test_a_resumed_role_in_a_tool_call_is_held_to_the_park_limit(self):
+        self.resumed_after_job_ended()
+        self.pending_call(self.T + 630)
+        self.assert_final_row_at(self.T + 630, self.T + 630 + usage.PARK_MAX_MIN * 60)
+
+    def test_a_resumed_role_that_finishes_is_reported(self):
+        self.resumed_after_job_ended()
+        self.add_driver(self.agent_notice(self.T + 700, 'finished', tid='toolu_01SendMessage'))
+        os.utime(self.agent_path(), (self.T + 700, self.T + 700))
+        self.assert_final_row_at(self.T + 720, self.T + 570 + 300)
+
+    def test_a_resumed_role_that_parks_again_is_held(self):
+        self.resumed_after_job_ended()
+        self.add_driver(self.agent_notice(self.T + 700, tid='toolu_01SendMessage'))
+        os.utime(self.agent_path(), (self.T + 700, self.T + 700))
+        self.assertEqual(self.wait_from(self.T + 720, max_sec=3600)[0], 13)
+
+    def test_a_self_woken_final_row_is_held_while_it_works(self):
         os.utime(self.agent_path(), (self.T + 60, self.T + 60))
         self.assertEqual(self.state_of(), ('running', self.T + 60))
+        self.assertEqual(self.wait_from(self.T + 600)[0], 13)
+        self.assert_final_row_at(self.T + 600, self.T + 60 + usage.HUNG_MIN * 60)
+
+    def test_a_role_woken_after_a_finished_notice_is_not_finished(self):
+        self.write_driver([self.agent_notice(self.T, 'finished')])
+        self.resume(self.T + 200)
+        self.assertEqual(self.state_of(), ('running', self.T + 200))
+        self.assertEqual(self.wait_from(self.T + 600)[0], 13)          # the final row
+        self.park(row='in_progress', row_ts=ts(BASE))
+        self.assertEqual(self.wait_from(self.T + 600)[0], 13)          # and no final=finished
+
+    def test_a_late_write_without_a_turn_leaves_a_finished_role_finished(self):
+        self.write_driver([self.agent_notice(self.T, 'finished')])
+        self.append_records(self.agent_path(), [{'type': 'data-flow-records', 'records': []}], self.T + 200)
+        self.assertEqual(self.state_of(), ('finished', self.T))
         self.assertIn('final=blocked', self.wait_from(self.T + 600)[1])
+
+    def test_a_reused_send_over_the_old_final_row_is_held(self):
+        self.write_driver([])
+        self.park(row='done', row_ts=ts(BASE - 600))
+        self.resume(BASE + 90)
+        self.assertEqual(self.wait_from(BASE + 600)[0], 13)
 
     def parked_after_two_check_ins(self):
         """An in_progress role with a worktree, two ordinary check-ins made (streak 1), then a `waiting` notice at the
