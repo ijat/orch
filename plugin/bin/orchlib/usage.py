@@ -1170,9 +1170,9 @@ def _log_activity(task_dir):
 # <transcript dir>/<sid>/subagents: `agent-<id>.meta.json` (agentType, toolUseId) and `agent-<id>.jsonl` (its
 # transcript). A role can be left "waiting" for good (a harness-forced hand-back ends its run while only a Monitor is
 # live, and nothing the Monitor does wakes it): a notice about its own task with the transcript untouched since is
-# `job-ended`. A role woken after a notice (a message, its own task) reads as awake again; a final row older than
-# that wake is checked like an in_progress one until the role checkpoints. Internal formats: every miss reads
-# "no signal".
+# `job-ended`. A role woken after a notice (a message, its own task) reads as awake again; a final row from that
+# notice's minute or earlier (rows have minute precision) is checked like an in_progress one until the role
+# checkpoints. Internal formats: every miss reads "no signal".
 
 FINISHED_GRACE_MIN = 2   # a `finished` notice with no `orch return` this long after it -> CHECKIN final=finished
 HUNG_MIN = 20            # a running subagent whose transcript was not written for this long -> CHECKIN progress=hung
@@ -1467,10 +1467,11 @@ def due_checkin(task_dir, now, stamps, harness=None, parked=None):
     - a row (in_progress or final) reported `job-ended` JOB_GRACE_MIN ago yields final='job-ended' (once per spawn and
       waiting notice, outside the ladder);
     - a final row is not reported while the harness says `waiting`, until PARK_MAX_MIN after the notice;
-    - a stale final row (its timestamp older than the spawn, or than the newest notice, parked[role], the role woke
-      after) whose role the harness has `running` or `busy` is the old row of a resumed role: it gets the ladder's
-      in_progress check-ins (final=None) and is reported as final once the role is HUNG_MIN silent outside a tool
-      call or the ladder is used up. Every other final row is reported as below, whatever the harness says;
+    - a stale final row (its minute no later than the spawn's or than that of the newest notice the role woke after,
+      parked[role]: rows have minute precision, and a role sets its row seconds before its hand-back's notice) whose
+      role the harness has `running` or `busy` is the old row of a resumed role: it gets the ladder's in_progress
+      check-ins (final=None) and is reported as final once the role is HUNG_MIN silent outside a tool call or the
+      ladder is used up. Every other final row is reported as below, whatever the harness says;
     - an in_progress `running` one whose subagent transcript is HUNG_MIN old yields hung=True (once per spawn, one of
       the ladder's check-ins, ahead of its time).
     A row is due only if `in_progress` (or final, see below) AND its role's latest journal `spawn` comes after its
@@ -1526,10 +1527,13 @@ def due_checkin(task_dir, now, stamps, harness=None, parked=None):
         if final and (stamp.get('final') or (state == 'waiting' and now < since + PARK_MAX_MIN * 60)):
             continue
         t_row = _min_ts(row.get('ts', ''))
+        t_wake = max([t_spawn] + ([parked[role][1]] if parked and parked.get(role) else []))
+        # a stale row (from before the spawn or the notice the role woke after, t_wake) is an in_progress one. Its
+        # minute is compared, not its end: a role sets its row seconds before its hand-back's notice, mostly in the
+        # same minute
         if final and state in ('running', 'busy') and t_row is not None and n < len(CHECKIN_LADDER) and \
-                not (state == 'running' and now >= since + HUNG_MIN * 60) and \
-                t_row < max([t_spawn] + ([parked[role][1]] if parked and parked.get(role) else [])):
-            final = None    # a stale row (older than the spawn or the notice the role woke after): an in_progress one
+                not (state == 'running' and now >= since + HUNG_MIN * 60) and flow.ts_epoch(row['ts']) <= t_wake:
+            final = None
         if not final and n >= len(CHECKIN_LADDER):
             continue
         if state == 'running' and not final and not stamp.get('hung'):

@@ -1384,6 +1384,57 @@ class TestParkedRole(Base):
         self.resume(BASE + 90)
         self.assertEqual(self.wait_from(BASE + 600)[0], 13)
 
+    # -- the recorded timing: rows carry minute precision, and the role set its row seconds before the notice of its
+    #    hand-back (11:00:28 and 11:00:42, 11:15:26 and 11:15:37); the journal's reused sends came in the minute of the
+    #    old row (10:32, 10:48)
+    def park_as_recorded(self, how='waiting'):
+        """The row set at T+28 (its timestamp: T's minute), the hand-back's notice at T+42, nothing written since."""
+        self.write_driver([self.agent_notice(self.T + 42, how)])
+        os.utime(self.agent_path(), (self.T + 42, self.T + 42))
+        self.park(row_ts=ts(self.T + 28))
+
+    def test_a_row_from_the_notices_minute_gets_the_ladder_after_a_job_ended_resume(self):
+        # F4: the row's minute ended after the notice, so it read as newer than the wake and final=blocked came 5 min
+        # after the job-ended CHECKIN (T+870) while the role worked
+        self.park_as_recorded()
+        self.assertEqual(self.state_of(), ('waiting', self.T + 42))
+        self.add_driver(self.end_notice('toolu_M', self.T + 440))
+        self.assertIn('final=job-ended', self.wait_from(self.T + 570)[1])
+        self.resume(self.T + 600)
+        writes = [(t, lambda t=t: self.resume(t)) for t in range(self.T + 720, self.T + 8 * 3600, 120)]
+        self.assert_ladder_then_final(self.check_ins(self.T + 600, self.T + 8 * 3600, writes), self.T + 570)
+
+    def test_a_self_woken_row_from_the_notices_minute_is_held_while_it_works(self):
+        self.park_as_recorded()
+        self.resume(self.T + 100)
+        self.assertEqual(self.state_of(), ('running', self.T + 100))
+        self.assert_final_row_at(self.T + 100, self.T + 100 + usage.HUNG_MIN * 60)
+
+    def test_a_row_from_the_minute_of_a_finished_notice_the_role_woke_after_is_held(self):
+        self.park_as_recorded('finished')
+        self.resume(self.T + 200)
+        self.assertEqual(self.state_of(), ('running', self.T + 200))
+        self.assertEqual(self.wait_from(self.T + 600)[0], 13)
+
+    def test_a_reused_send_in_the_minute_of_the_old_row_is_held(self):
+        self.write_driver([])
+        self.park(row='done', row_ts=ts(BASE + 10))        # set, returned and sent again in the spawn's minute
+        self.resume(BASE + 45)
+        self.assertEqual(self.state_of()[0], 'running')
+        self.assertEqual(self.wait_from(BASE + 600)[0], 13)
+
+    def test_a_row_from_the_minute_after_the_notices_is_reported_as_usual(self):
+        self.park_as_recorded()
+        self.resume(self.T + 50)
+        self.park(row_ts=ts(self.T + 60))                   # set again after the wake
+        self.assert_final_row_at(self.T + 60, self.T + 120 + usage.FINAL_FIRST_MIN * 60)
+
+    def test_a_row_from_the_minute_after_the_spawns_is_reported_as_usual(self):
+        self.write_driver([])
+        self.park(row_ts=ts(BASE + 60))
+        self.resume(BASE + 70)
+        self.assert_final_row_at(BASE + 60, BASE + 120 + usage.FINAL_FIRST_MIN * 60)
+
     def parked_after_two_check_ins(self):
         """An in_progress role with a worktree, two ordinary check-ins made (streak 1), then a `waiting` notice at the
         returned time and a transcript written 60 s after it."""
