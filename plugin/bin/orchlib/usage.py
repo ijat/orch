@@ -1333,11 +1333,6 @@ def _own_ids(path, cache):
     return ids, words
 
 
-def _own_tool_ids(path, cache):
-    """The tool-use ids of _own_ids."""
-    return _own_ids(path, cache)[0]
-
-
 def _find_agent(subdir, base, spawn_ts, cache, peers=(), agent_id=None):
     """-> (toolUseId, transcript path) of the subagent this spawn started, else None: the agentType is orch:<base>
     (or orch-<base>) and its first record lies within [-120 s, +600 s] of the spawn; nearest wins, a tie is no

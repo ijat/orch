@@ -1310,16 +1310,16 @@ class TestParkedRole(Base):
 
     def test_the_agent_transcript_is_read_from_the_last_offset(self):
         cache = {}
-        self.assertEqual(usage._own_tool_ids(self.agent_path(), cache), {'toolu_M'})
+        self.assertEqual(usage._own_ids(self.agent_path(), cache)[0], {'toolu_M'})
         off = cache['own'][self.agent_path()][0]
         self.tool_calls(self.agent_path(), ('toolu_N',), self.T)
         with open(self.agent_path(), 'a', encoding="utf-8", newline="\n") as fh:
             fh.write('{"type":"assistant","half "tool_use"')
-        self.assertEqual(usage._own_tool_ids(self.agent_path(), cache), {'toolu_M', 'toolu_N'})
+        self.assertEqual(usage._own_ids(self.agent_path(), cache)[0], {'toolu_M', 'toolu_N'})
         self.assertGreater(cache['own'][self.agent_path()][0], off)
         with open(self.agent_path(), 'w', encoding="utf-8", newline="\n") as fh:
             fh.write('{}\n')
-        self.assertEqual(usage._own_tool_ids(self.agent_path(), cache), set())
+        self.assertEqual(usage._own_ids(self.agent_path(), cache)[0], set())
 
 
 class TestRefresh(Base):
