@@ -1087,7 +1087,7 @@ class TestParkedRole(Base):
         self.assertIn('final=blocked', line)
 
     def test_a_row_final_report_does_not_suppress_a_later_job_ended(self):
-        self.write_driver([self.agent_notice(self.T, 'finished')])
+        self.write_driver([])
         self.assertIn('final=blocked', self.wait_from(self.T + 600)[1])
         t2 = self.T + 700
         self.add_driver(self.agent_notice(t2), self.end_notice('toolu_M', t2 + 100))
@@ -1285,20 +1285,66 @@ class TestParkedRole(Base):
         self.assertEqual((code, self.clock.t - self.T), (11, at - self.T), line)
         self.assertIn('final=blocked', line)
 
-    def test_a_role_resumed_after_job_ended_is_not_reported_while_it_runs(self):
+    def check_ins(self, start, until, hooks=()):
+        """Every CHECKIN from `start` to `until`, one re-armed wait after another: [(seconds after T, line)]."""
+        out, t, hooks = [], start, list(hooks)
+        while t < until:
+            code, line = self.wait_from(t, max_sec=until - t, hooks=[h for h in hooks if h[0] > t])
+            if code != 11:
+                break
+            t = self.clock.t
+            out.append((t - self.T, line))
+        return out
+
+    def assert_ladder_then_final(self, seen, base):
+        """`seen` (check_ins) is the ladder's in_progress check-ins counted from `base`, then the final row's report
+        FINAL_FIRST_MIN after the last of them, and nothing after it."""
+        due, want = base, []
+        for minutes in usage.CHECKIN_LADDER:
+            due += minutes * 60
+            want.append((due - self.T, 'interval=%d progress=' % minutes))
+            due = due + 30 if (due - self.T) % 30 else due     # the wait ticks every 30 s from a tick-aligned start
+        want.append((due + usage.FINAL_FIRST_MIN * 60 - self.T, 'interval=5 final=blocked'))
+        self.assertEqual([t for t, _ in seen], [t for t, _ in want], seen)
+        for (_, line), (_, part) in zip(seen, want):
+            self.assertIn(part, line)
+
+    def test_a_looping_resumed_role_gets_the_ladder_and_then_its_final_row(self):
+        # the F1 resume, then a transcript write every 15 min for 8 h and no checkpoint: checked like an in_progress
+        # role (30, 60, 120, 120 min from the job-ended CHECKIN), and its row reported after the ladder
         self.resumed_after_job_ended()
         self.assertEqual(self.state_of(), ('running', self.T + 600))
-        writes = [(t, lambda t=t: self.resume(t)) for t in range(self.T + 1500, self.T + 7500, 900)]
-        self.assertEqual(self.wait_from(self.T + 600, max_sec=7200, hooks=writes)[0], 13)
+        writes = [(t, lambda t=t: self.resume(t)) for t in range(self.T + 1500, self.T + 8 * 3600, 900)]
+        self.assert_ladder_then_final(self.check_ins(self.T + 600, self.T + 8 * 3600, writes), self.T + 570)
+        self.assertFalse(any('final=' in line for _, line in self.check_ins(self.clock.t, self.T + 9 * 3600, writes)))
 
     def test_a_resumed_role_that_went_silent_without_a_notice_is_reported_after_the_hung_time(self):
         self.resumed_after_job_ended()
         self.assert_final_row_at(self.T + 600, self.T + 600 + usage.HUNG_MIN * 60)
 
-    def test_a_resumed_role_in_a_tool_call_is_held_to_the_park_limit(self):
+    def test_a_resumed_role_in_a_tool_call_gets_the_ladder_and_then_its_final_row(self):
         self.resumed_after_job_ended()
         self.pending_call(self.T + 630)
-        self.assert_final_row_at(self.T + 630, self.T + 630 + usage.PARK_MAX_MIN * 60)
+        self.assert_ladder_then_final(self.check_ins(self.T + 630, self.T + 8 * 3600), self.T + 570)
+
+    def test_a_resumed_role_that_sets_a_final_row_again_is_reported_as_usual(self):
+        self.resumed_after_job_ended()
+        self.park(row='blocked', row_ts=ts(self.T + 900))                # newer than the wake, the role still runs
+        self.assert_final_row_at(self.T + 900, self.T + 900 + 60 + usage.FINAL_FIRST_MIN * 60)
+
+    def no_notice_final_row(self, busy):
+        """No notice at all, the row set in this spawn: reported FINAL_FIRST_MIN after the row, as on main."""
+        self.write_driver([])
+        if busy:
+            self.pending_call(self.T)
+        self.assertEqual(self.state_of()[0], 'busy' if busy else 'running')
+        self.assert_final_row_at(self.T, self.T - 60 + 60 + usage.FINAL_FIRST_MIN * 60)   # the row's minute ends 59 s on
+
+    def test_a_busy_final_row_with_no_notice_is_reported_as_on_main(self):
+        self.no_notice_final_row(True)          # a role at a permission prompt after it set `blocked`
+
+    def test_a_running_final_row_with_no_notice_is_reported_as_on_main(self):
+        self.no_notice_final_row(False)
 
     def test_a_resumed_role_that_finishes_is_reported(self):
         self.resumed_after_job_ended()

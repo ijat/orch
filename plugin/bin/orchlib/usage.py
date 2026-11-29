@@ -1170,14 +1170,14 @@ def _log_activity(task_dir):
 # <transcript dir>/<sid>/subagents: `agent-<id>.meta.json` (agentType, toolUseId) and `agent-<id>.jsonl` (its
 # transcript). A role can be left "waiting" for good (a harness-forced hand-back ends its run while only a Monitor is
 # live, and nothing the Monitor does wakes it): a notice about its own task with the transcript untouched since is
-# `job-ended`. A role woken after a notice (a message, its own task) reads as awake again, and a final row is not
-# reported while its role is awake or waiting. Internal formats: every miss reads "no signal".
+# `job-ended`. A role woken after a notice (a message, its own task) reads as awake again; a final row older than
+# that wake is checked like an in_progress one until the role checkpoints. Internal formats: every miss reads
+# "no signal".
 
 FINISHED_GRACE_MIN = 2   # a `finished` notice with no `orch return` this long after it -> CHECKIN final=finished
 HUNG_MIN = 20            # a running subagent whose transcript was not written for this long -> CHECKIN progress=hung
 JOB_GRACE_MIN = 2        # a waiting role whose own job ended this long ago and did not wake -> CHECKIN final=job-ended
-PARK_MAX_MIN = 360       # a final row is reported only after this long while the harness says `waiting` or `busy`
-HOLD_MIN = {'waiting': PARK_MAX_MIN, 'busy': PARK_MAX_MIN, 'running': HUNG_MIN}   # a final row held, from `since`
+PARK_MAX_MIN = 360       # a final row is reported only after this long while the harness says `waiting`
 WAKE_SLACK = 5           # seconds: a transcript written this much later than a notice means the role woke
 AGENT_BEFORE, AGENT_AFTER = 120, 600   # a candidate's first record lies in [spawn - 120 s, spawn + 600 s]
 AGENT_ID_PAT = '[a-z0-9]+'
@@ -1416,13 +1416,13 @@ def _harness_state(home, sid, role, spawn_ts, cache, peers=(), agent_id=None):
     if note and note[0] >= spawn_ts - AGENT_BEFORE:
         mtime = os.path.getmtime(jl)
         woke = mtime > note[0] + WAKE_SLACK
+        cache['parked'][role] = (aid, note[0])
         if note[1] == 'finished':
             # the harness also appends untimed records to a finished transcript hours later: a wake is a newer turn
             if not woke or (_ep((_last_turn(jl) or {}).get('timestamp')) or 0) <= note[0] + WAKE_SLACK:
                 return note[1], note[0]
         else:
-            cache['parked'][role] = (aid, note[0])
-            own = tail.own_after(note[0], *_own_ids(jl, cache)) if tail.any_other_after(note[0]) else []
+            own =tail.own_after(note[0], *_own_ids(jl, cache)) if tail.any_other_after(note[0]) else []
             if own and mtime <= min(own) + WAKE_SLACK and not (woke and _pending_tool(jl)):
                 return 'job-ended', min(own)
             if not own and not woke:
@@ -1447,8 +1447,8 @@ def harness_state(home, sid, role, spawn_ts, cache, peers=(), agent_id=None):
     call still waiting for its result: a long command or a permission prompt, never hung). (None, None) when it cannot
     tell, and when `peers` (the journal times of other open spawns of the same base role) leave the subagent ambiguous.
     `agent_id` (the spawn line's) names the subagent directly. `cache` (a dict the caller keeps) holds the incremental
-    transcript reads and, in cache['parked'][role], (agent id, waiting notice time) while the state is `waiting` or
-    comes after it. Never raises."""
+    transcript reads and, in cache['parked'][role], (agent id, newest notice time) whenever a notice of this spawn was
+    read, woken or not. Never raises."""
     try:
         return _harness_state(home, sid, role, spawn_ts, cache, peers, agent_id)
     except Exception:
@@ -1459,16 +1459,18 @@ def due_checkin(task_dir, now, stamps, harness=None, parked=None):
     """-> (role, silent_min, interval_min, spawn_id, n, final, hung, waiting, job) for the earliest overdue open spawn,
     else None; `final` is the row's state when it is done/blocked/failed (no `orch return` followed), 'finished' or
     'job-ended' (below), else None; `waiting` is True for an in_progress ladder check-in of a spawn the harness reports
-    waiting; `job` is parked[role] = (agent id, waiting notice time) for final='job-ended', else None.
+    waiting; `job` is parked[role] = (agent id, newest notice time: the waiting one) for final='job-ended', else None.
     `harness(role, spawn_epoch, peers, agent_id)` -> (state, since) (see harness_state), when given (`agent_id` is the
     spawn line's), and `parked`, the dict it fills (harness_state's cache['parked']):
     - an in_progress row whose spawn the harness reports `finished` FINISHED_GRACE_MIN ago with no `orch return` yields
       final='finished' (once per spawn, outside the ladder);
     - a row (in_progress or final) reported `job-ended` JOB_GRACE_MIN ago yields final='job-ended' (once per spawn and
       waiting notice, outside the ladder);
-    - a final row is not reported while the harness has the role at work or waiting (HOLD_MIN after `since`: `running`
-      up to HUNG_MIN after its last write, `busy` and `waiting` up to PARK_MAX_MIN): a woken or resumed role keeps its
-      old row until it checkpoints;
+    - a final row is not reported while the harness says `waiting`, until PARK_MAX_MIN after the notice;
+    - a stale final row (its timestamp older than the spawn, or than the newest notice, parked[role], the role woke
+      after) whose role the harness has `running` or `busy` is the old row of a resumed role: it gets the ladder's
+      in_progress check-ins (final=None) and is reported as final once the role is HUNG_MIN silent outside a tool
+      call or the ladder is used up. Every other final row is reported as below, whatever the harness says;
     - an in_progress `running` one whose subagent transcript is HUNG_MIN old yields hung=True (once per spawn, one of
       the ladder's check-ins, ahead of its time).
     A row is due only if `in_progress` (or final, see below) AND its role's latest journal `spawn` comes after its
@@ -1521,8 +1523,13 @@ def due_checkin(task_dir, now, stamps, harness=None, parked=None):
             if now >= due and (best is None or due < best[0]):
                 best = (due, role, int((now - since) // 60), JOB_GRACE_MIN, spawn_id, n, 'job-ended', False, False, job)
             continue
-        if final and (stamp.get('final') or (state in HOLD_MIN and now < since + HOLD_MIN[state] * 60)):
+        if final and (stamp.get('final') or (state == 'waiting' and now < since + PARK_MAX_MIN * 60)):
             continue
+        t_row = _min_ts(row.get('ts', ''))
+        if final and state in ('running', 'busy') and t_row is not None and n < len(CHECKIN_LADDER) and \
+                not (state == 'running' and now >= since + HUNG_MIN * 60) and \
+                t_row < max([t_spawn] + ([parked[role][1]] if parked and parked.get(role) else [])):
+            final = None    # a stale row (older than the spawn or the notice the role woke after): an in_progress one
         if not final and n >= len(CHECKIN_LADDER):
             continue
         if state == 'running' and not final and not stamp.get('hung'):
@@ -1534,7 +1541,6 @@ def due_checkin(task_dir, now, stamps, harness=None, parked=None):
         acts = [t_spawn] + jci
         if logs.get(role, 0) >= t_spawn:
             acts.append(logs[role])
-        t_row = _min_ts(row.get('ts', ''))
         if t_row is not None and t_row >= t_spawn:
             acts.append(t_row)
         last_act = max(acts)
