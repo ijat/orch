@@ -243,12 +243,17 @@ These apply to every `orch:*` role. Where your own sections are stricter, they w
 - **When a lesson line in your brief changes what you do**, run `orch cite <id> --for "<what it changed>" --as <role>` (`<id>` is `global/<file name>` or `<repo>/<file name>` without `.md`); a line that changes nothing needs no call.
 - **Need a rule from `SKILL.md`?** It is the orchestrator's procedure (~40 KB). `grep -n` it for the
   topic and read that section only, not the whole file.
-- **A `Monitor` watches a real process or log and ends on its event.** Give it a filter that matches what you
-  would act on (the success and the failure lines) so it exits with the job. Never use it as a
-  **keep-alive**: no `sleep N; echo tick`, no `while true` loop that exists only to hold your turn open. To
-  wait for something, end your turn (a finished background command or a message wakes you), or run the job
-  with Bash `run_in_background` and wait for its completion notice. Stop every `Monitor` you started before
-  you return.
+- **Wait on your own work so the harness can wake you.** A turn ended with only a `Monitor` running makes the harness
+  demand your report, and that report ends your run. A job that should end within about 9 minutes: wait in the
+  foreground with `until <check>; do sleep 5; done` (`timeout: 600000`). A longer one: run it with Bash
+  `run_in_background`, or, if the harness did not start it (`nohup`, `&`, ssh, another tool's process), run
+  `until <check>; do sleep 15; done` that way (a background `orch:executor` also holds). Then end your turn: the exit
+  notice wakes you (so does a message you wait for). Log one line when you start a long wait (`waiting on <job> until
+  <check>`). Never deliver your report or set a final row while a job you need runs; if `[handback-send-enforce]`
+  demands it then, start the background wait and end your turn instead. A `Monitor` only goes beside one of these, on a
+  real process or log, filtered to what you would act on (success and failure lines) so it ends with the job. Never a
+  **keep-alive** (`sleep N; echo tick`, `while true`; a loop whose exit is the job's real end is not one). Stop every
+  `Monitor` and background job you started before your final report.
 - **Your reply is short: at most ~8 lines (~600 characters).** The outcome and steps done, the commits or
   the primary file, the verification result in one line, and one line per thing the orchestrator must act on
   (a blocker, a deviation, a risk, a failed check) with where its detail is. The orchestrator reads your row

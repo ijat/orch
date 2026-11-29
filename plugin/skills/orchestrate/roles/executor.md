@@ -65,12 +65,12 @@ to "failed."
 
 ## Long runs
 
-If a command may outlive Bash's foreground timeout (a long e2e suite, a big build), start it with
-Bash `run_in_background` (output to the log file) and wait for its completion notice — or, if you
-need progress or early failure lines, a `Monitor` filtered to pass/fail/error lines that ends with the job. Never a
-**keep-alive** (`sleep N; echo tick`): to wait, end your turn or use `run_in_background`. Monitor caps
-at 30 minutes; re-arm on expiry. Never arm a usage watcher (`usage-watch.sh`) or `orch usage wait` — pacing is the
-caller's job.
+Start any command that may run past 9 minutes with Bash `run_in_background` (output to the log file), then end your
+turn; its exit notice wakes you. Never end a turn with only a `Monitor` running.
+
+For progress or early failure lines, add a `Monitor` beside that background command, filtered to pass/fail/error lines
+so it ends with the job. It caps at 30 minutes; re-arm on expiry. Never a **keep-alive** (`sleep N; echo tick`).
+Never arm a usage watcher (`usage-watch.sh`) or `orch usage wait` — pacing is the caller's job.
 
 Before your final report, stop every `Monitor` and background job you started (`TaskStop`), then
 report exactly once. A delivered report is final; never resend it.

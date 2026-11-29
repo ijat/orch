@@ -267,8 +267,8 @@ you set. (Lesson: an implementer ran unscoped `docker image prune -f` on the use
   the wait. A build or test running over a changing tree gives results you can't trust, so either do read-only
   work on what comes next, or run the command in a throwaway `git worktree add` at that commit and carry on
   editing. A background command notifies you when it exits, so don't poll it in a `sleep` loop; with nothing
-  left to do, wait once with `Monitor`. A step is done only after its own tests have passed. Don't end your
-  turn while a command you need is still running.
+  left to do, wait as **Wait on your own work so the harness can wake you** says (*Rules for every role*). A step
+  is done only after its own tests have passed. Never report while a command you need is still running.
 - **Flaky-prone tests** (async, timer, observer, animation, navigation, anything driving a browser
   or event loop) that you **added or touched**: "passes" means **≥ 5 consecutive clean runs** of
   those tests, not one. The full suite needs one clean run at the gate, not five. A flaky test is a
