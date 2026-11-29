@@ -709,11 +709,15 @@ def _nt_cmdline(pid):
         k32.CloseHandle(ctypes.c_void_p(h))
 
 
-def proc_starts(pids, timeout=5):
-    """{pid: start epoch} for the live pids among `pids` (from `ps -o etime=`, locale-free, 1 s resolution; on
-    Windows from the kernel's creation time). {} when none of them is alive; None when `ps` is unusable (missing,
-    fails, times out, or lists none of the live pids) -- callers then fall back to `pid_alive`, so a degraded reader
-    never reads a live pid as dead."""
+ProcFact = collections.namedtuple('ProcFact', 'start stat tty')   # stat, tty: str from `ps`, or None when not read
+
+
+def proc_facts(pids, timeout=5):
+    """{pid: ProcFact(start epoch, STAT, tty)} for the live pids among `pids`, from one `ps -o pid=,etime=,stat=,tty=`
+    run (locale-free; 1 s resolution). `stat` and `tty` are None for a pid whose row did not carry them (an old or odd
+    `ps`) and on Windows (the kernel's creation time only). {} when none of them is alive; None when `ps` is unusable
+    (missing, fails, times out, or lists none of the live pids) -- callers then fall back to `pid_alive`, so a degraded
+    reader never reads a live pid as dead."""
     live = sorted(set(int(p) for p in pids if pid_alive(p)))
     if not live:
         return {}
@@ -725,22 +729,30 @@ def proc_starts(pids, timeout=5):
             except Exception:   # OSError, ctypes.ArgumentError, ...: unreadable, as a failed `ps`
                 s = None
             if s is not None:
-                res[p] = s
+                res[p] = ProcFact(s, None, None)
         return res or None
     try:
-        out = subprocess.run(['ps', '-o', 'pid=,etime=', '-p', ','.join(map(str, live))], stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, encoding='utf-8', errors='replace', timeout=timeout,
-                             env=dict(os.environ, LC_ALL='C')).stdout
+        out = subprocess.run(['ps', '-o', 'pid=,etime=,stat=,tty=', '-p', ','.join(map(str, live))],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding='utf-8', errors='replace',
+                             timeout=timeout, env=dict(os.environ, LC_ALL='C')).stdout
     except (OSError, subprocess.SubprocessError):
         return None
     now, res = time.time(), {}
     for row in out.splitlines():
         f = row.split()
-        if len(f) == 2 and f[0].isdigit() and int(f[0]) in live:
+        if len(f) >= 2 and f[0].isdigit() and int(f[0]) in live:
             sec = _etime_sec(f[1])
             if sec is not None:
-                res[int(f[0])] = now - sec
+                full = len(f) == 4   # any other width: STAT and TTY are not told apart, so not read
+                res[int(f[0])] = ProcFact(now - sec, f[2] if full else None, f[3] if full else None)
     return res or None
+
+
+def proc_starts(pids, timeout=5):
+    """{pid: start epoch} for the live pids among `pids` (see proc_facts). {} when none of them is alive; None when
+    `ps` is unusable."""
+    facts = proc_facts(pids, timeout=timeout)
+    return None if facts is None else dict((p, f.start) for p, f in facts.items())
 
 
 def proc_start(pid):

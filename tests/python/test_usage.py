@@ -900,6 +900,55 @@ class TestScan(Home):
         _, k = usage.scan(self.home, self.now - 3600)
         self.assertEqual(sorted(v.sid for v in k.values() if v.confirmed), ['sess-live'])
 
+    @unittest.skipIf(os.name == 'nt', '`ps` is not run on Windows')
+    def test_proc_facts_rows(self):
+        """The widened `ps` row: pid, etime, STAT, TTY. Rows are the live run's (notes.md): a closed tab's stuck claude,
+        a live session in a terminal, the tool shell; a row of only the start, a short row and garbage are not trusted
+        for STAT and TTY or skipped."""
+        out = ('94068     02:01:03 R+   ttys001\n'
+               '10803  05-04:00:00 ?Es  ??\n'
+               '24648        41:09 ?E   ??\n'
+               '  777        00:10 Ss\n'
+               '  778        00:11\n'
+               '  779        00:12 S+ ttys001 extra\n'
+               'abc          00:10 S    ??\n'
+               '  780        soon  S    ??\n'
+               '  999        00:10 S    ??\n'
+               'garbage\n')
+        pids = [94068, 10803, 24648, 777, 778, 779, 780]
+        run = subprocess.CompletedProcess(['ps'], 0, stdout=out)
+        with mock.patch.object(usage, 'pid_alive', return_value=True), \
+                mock.patch.object(usage.subprocess, 'run', return_value=run) as ran:
+            with mock.patch.object(usage.time, 'time', return_value=1.8e9):
+                facts = usage.proc_facts(pids)
+                starts = usage.proc_starts(pids)
+        self.assertEqual(ran.call_args[0][0][:3], ['ps', '-o', 'pid=,etime=,stat=,tty='])
+        self.assertEqual(sorted(facts), [777, 778, 779, 10803, 24648, 94068])    # 999 was not asked, 780 has no etime
+        self.assertEqual([(f.stat, f.tty) for f in (facts[p] for p in (94068, 10803, 24648))],
+                         [('R+', 'ttys001'), ('?Es', '??'), ('?E', '??')])
+        self.assertEqual([(facts[p].stat, facts[p].tty) for p in (777, 778, 779)], [(None, None)] * 3)
+        self.assertEqual(starts, dict((p, f.start) for p, f in facts.items()))    # proc_starts is the same run's starts
+        self.assertEqual(facts[10803].start, 1.8e9 - (5 * 86400 + 4 * 3600))
+
+    @unittest.skipIf(os.name == 'nt', '`ps` is not run on Windows')
+    def test_proc_facts_and_proc_starts_are_unusable_together(self):
+        empty = subprocess.CompletedProcess(['ps'], 1, stdout='garbage\n')
+        with mock.patch.object(usage, 'pid_alive', return_value=True), \
+                mock.patch.object(usage.subprocess, 'run', return_value=empty):
+            self.assertIsNone(usage.proc_facts([1234]))
+            self.assertIsNone(usage.proc_starts([1234]))
+        with mock.patch.object(usage, 'pid_alive', return_value=False):
+            self.assertEqual((usage.proc_facts([1234]), usage.proc_starts([1234])), ({}, {}))
+
+    def test_proc_facts_of_a_real_process(self):
+        child = spawn_child(['sleep', '30'])
+        got = usage.proc_facts([child.pid])
+        if os.name != 'nt':
+            self.assertEqual(sorted(got), [child.pid])
+            self.assertIsNotNone(got[child.pid].stat)
+            self.assertIsNotNone(got[child.pid].tty)
+            self.assertAlmostEqual(usage.proc_starts([child.pid])[child.pid], got[child.pid].start, delta=2)
+
     def test_ps_unusable_falls_back_to_pid_alive(self):
         # F7: a `ps` failure is "unknown", not "dead": every start-time check degrades to pid liveness, so a degraded
         # reader keeps live sessions in R (more conservative), never drops them
