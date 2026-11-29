@@ -472,6 +472,39 @@ class TestOpen(Env):
         self.assertEqual(words[-5:], [self.claude, "--resume", sid, "--append-system-prompt-file", pa.ROLE_FILE])
         self.assertEqual(ra["terminal"]["tab_id"], max(t["id"] for t in self.tabs()))
 
+    def unmanaged_here(self):
+        facts = sessionfacts.Facts(sessionfacts.OK, (sessionfacts.Entry(4242, uid(50), self.proj, "busy one"),),
+                                   frozenset())
+        return mock.patch.object(sessionfacts, "read", return_value=facts)
+
+    def test_a_closed_record_is_reopened_whatever_is_unmanaged_here(self):
+        """L3, D11: step (6) comes before the unmanaged question; no `--new` is needed to reopen."""
+        a = self.open(self.proj, "--task", "x")["id"]
+        self.report(a, "--state", "idle")
+        self.ok("project-agents", "close", a)
+        sid = self.rec(a)["session_id"]
+        with self.unmanaged_here():
+            got = self.open(self.proj, "--task", "x")
+        self.assertEqual(got, {"use": "agent", "id": a, "opened": "reopened"})
+        self.assertEqual(self.calls("ctl", "tab", "new")[-1][-5:],
+                         [self.claude, "--resume", sid, "--append-system-prompt-file", pa.ROLE_FILE])
+
+    def test_no_record_and_an_unmanaged_session_still_exits_4_and_new_opens(self):
+        with self.unmanaged_here():
+            got = self.open(self.proj, "--task", "x", code=4)
+            self.assertEqual(got, {"unmanaged": [{"session_id": uid(50), "name": "busy one", "cwd": self.proj}]})
+            self.assertEqual(self.records(), {})
+            self.assertEqual(self.open(self.proj, "--task", "x", "--new")["opened"], "new")
+
+    def test_a_closed_record_under_another_key_does_not_suppress_the_question(self):
+        a = self.open(self.proj, "--task", "x")["id"]
+        self.report(a, "--state", "idle")
+        self.ok("project-agents", "close", a)
+        with self.unmanaged_here():
+            got = self.open(self.proj, "--task", "y", code=4)
+        self.assertEqual([u["session_id"] for u in got["unmanaged"]], [uid(50)])
+        self.assertEqual(sorted(r["task"] for r in self.records().values()), ["x"])
+
     def test_reopen_of_a_missing_folder_is_refused(self):
         rec = record(5, repo_root=self.proj, task="gone", cwd=os.path.join(self.tmp, "nope"), state="closed")
         with store.lock():

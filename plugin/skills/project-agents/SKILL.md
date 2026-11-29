@@ -27,7 +27,8 @@ same key for the same work, so the same agent is reused. Read the result:
 - `use: root` or `use: agent` → that session already exists; use `orch_send` to its id (`pa-…` or a session id).
 - `opened` → your text went to the agent as its first task. Nothing more to do now.
 - exit 3 → the limit is reached. Tell your user; do not retry.
-- exit 4 → sessions already run in that repository. Ask your user once: adopt one of them (only when your user says
+- exit 4 → sessions already run in that repository, and no agent for that repository and key exists yet (a closed one
+  counts: it is reopened, not asked about). Ask your user once: adopt one of them (only when your user says
   so, by running `orch project-agents adopt <session-id>`), or open again with `new: true`. An entry with
   `adoptable: false` can only be answered with `new: true`.
 - exit 2 → refused; the reason is in the output. Do not work around it.

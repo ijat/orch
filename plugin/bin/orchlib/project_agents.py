@@ -406,7 +406,7 @@ def _phase_a(ns, caller, repo, key, text, drv, um_before, moves):
         if text:
             pa_store.queue_message(rec["session_id"], _sender(records, caller), "task", text)
         return {"use": "agent", "id": rec["id"]}, None
-    if not ns.new and um_before:                                            # (5)
+    if not pair and not ns.new and um_before:                               # (5): a record of this (repo, key) is reopened at (6) whoever is unmanaged here (D11)
         managed = {r["session_id"] for r in records.values()}
         um = [u for u in um_before if u["session_id"] not in managed]
         if um:
