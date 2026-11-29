@@ -121,7 +121,8 @@ class TestAdopt(AdoptEnv):
         self.assertEqual(self.group_of(THEIR_TAB), "mine")
         self.assertIsNone(self.rec(got))
         self.assertFalse(os.path.lexists(store.record_path(got)))
-        self.assertFalse(os.path.lexists(store.inbox_dir(THEIRS)))
+        self.assertEqual(os.listdir(store.inbox_dir(THEIRS)), [".next"])    # D15: the messages go, the seq counter stays
+        self.assertEqual(store.pending_messages(THEIRS), [])
         # one notice per sender, naming the first undelivered seq; a notice, so no permission class can hold it (F4)
         self.assertEqual(self.messages(MAIN), [])
         told = [(n["kind"], n["text"]) for n in store.read_notices(MAIN)]
@@ -130,6 +131,60 @@ class TestAdopt(AdoptEnv):
         self.assertEqual([n["text"] for n in json.loads(out)["notices"]], [told[0][1]])
         self.assertEqual(self.calls("ctl", "tab", "close"), [])
         self.assertEqual(len(self.tabs()), 2)
+
+    def ask_and_adopt(self):
+        """check ask --for adopt --session THEIRS (a model's ask) -> THEIRS replies ok -> adopt --check -> confirm."""
+        self.known(MAIN)
+        self.known(THEIRS)
+        out, _ = self.ok("project-agents", "check", "ask", self.proj, "--for", "adopt", "--session", THEIRS,
+                         "--caller", MAIN, "--json")
+        check = json.loads(out)["id"]
+        self.ok("project-agents", "check", "reply", check, "ok", "--caller", THEIRS)
+        out, _ = self.ok("project-agents", "adopt", THEIRS, "--caller", MAIN, "--check", check)
+        got = json.loads(out)["id"]
+        self.confirm()
+        return got
+
+    def serve_all(self, session_id):
+        """Poll and ack every queued message of the session, as its mod does; returns their seqs."""
+        seqs = []
+        while True:
+            out, _ = self.ok("project-agents", "poll", "--session", session_id, "--json")
+            inbox = json.loads(out)["inbox"]
+            if not inbox:
+                return seqs
+            seqs.append(inbox[0]["seq"])
+            self.ok("project-agents", "poll", "--session", session_id, "--ack", str(inbox[0]["seq"]), "--json")
+
+    def test_seqs_are_not_reused_after_a_release_over_the_live_sequence(self):
+        """The live L6 sequence, through the real verbs: check ask, reply, adopt, send, three acks, release, check
+        ask again. The second lifetime's seqs all exceed the first's (D15)."""
+        got = self.ask_and_adopt()
+        with store.lock():
+            store.queue_message(THEIRS, {"session_id": MAIN, "agent_id": None, "name": "m"}, "message", "hello")
+        first = self.serve_all(THEIRS)
+        self.assertEqual(first, [1, 2, 3])
+        self.assertEqual(sorted(os.listdir(store.inbox_dir(THEIRS))), [".next"])
+        self.ok("project-agents", "release", got, "--all")
+        self.assertEqual(os.listdir(store.inbox_dir(THEIRS)), [".next"])
+        with open(os.path.join(store.inbox_dir(THEIRS), ".next"), encoding="ascii") as fh:
+            self.assertEqual(fh.read(), "4\n")
+        self.assertEqual(store.pending_messages(THEIRS), [])
+        out, _ = self.ok("project-agents", "check", "ask", self.proj, "--for", "adopt", "--session", THEIRS,
+                         "--caller", MAIN, "--json")
+        again = store.pending_messages(THEIRS)
+        self.assertEqual([(m["seq"], m["kind"]) for m in again], [(4, "check")])
+        self.assertGreater(again[0]["seq"], max(first))
+
+    def test_release_of_an_inbox_with_undelivered_messages_keeps_the_counter_past_them(self):
+        got = self.adopt()
+        self.confirm()
+        with store.lock():
+            store.queue_message(THEIRS, {"session_id": MAIN, "agent_id": None, "name": "m"}, "message", "second")
+        self.ok("project-agents", "release", got, "--all")
+        with store.lock():
+            msg = store.queue_message(THEIRS, {"session_id": MAIN, "agent_id": None, "name": "m"}, "message", "later")
+        self.assertEqual(msg["seq"], 3)    # 1 (adopted) and 2 were queued before the release
 
     def test_release_ungroups_a_tab_that_had_no_group(self):
         self.put_tabs([self.tabs()[0], self.tab(THEIR_TAB, None)], next_id=3)

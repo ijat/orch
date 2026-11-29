@@ -281,6 +281,12 @@ def busy(rec):
     return shown_state(rec) in BUSY_STATES
 
 
+def held(rec):
+    """D21: an idle agent whose own session reports background work in flight (`background` is exactly true). Not
+    `busy` (the state list is unchanged); its owners count it as busy below them (`busy_below`)."""
+    return rec.get("state") == "idle" and rec.get("background") is True
+
+
 def _walk_up(records, rec):
     """(the agent records above `rec` nearest first, the main-session owner entries met on the way)."""
     seen, above, mains = {rec["id"]}, [], []
@@ -347,6 +353,12 @@ def descendants(records, rec):
                 out.append(child)
                 queue.append(child["id"])
     return out
+
+
+def busy_below(records, rec):
+    """D21: the descendants of `rec` that are busy or held. Every idle act an opener takes because nothing below it is
+    busy reads this: poll's `self.busy` and `close`'s refusal."""
+    return [d for d in descendants(records, rec) if busy(d) or held(d)]
 
 
 # -- notices -----------------------------------------------------------------------------------------------------
@@ -494,8 +506,37 @@ def read_task(agent_id):
                   "text": text}
 
 
+def _kept_next(path):
+    """The seq the inbox in dir `path` must hand out next: the larger of a valid `.next` and the highest regular
+    message file + 1. None when neither exists (nothing to keep). A link or an odd entry carries no seq."""
+    nxt = None
+    next_path = os.path.join(path, ".next")
+    try:
+        if stat.S_ISREG(os.lstat(next_path).st_mode):
+            with open(next_path, "rb") as fh:
+                text = fh.read(32).decode("ascii").strip()
+            if SEQ_RE.fullmatch(text):
+                nxt = int(text)
+    except (OSError, UnicodeError):
+        pass
+    for name in os.listdir(path):
+        match = MESSAGE_NAME_RE.fullmatch(name)
+        if match is None:
+            continue
+        try:
+            regular = stat.S_ISREG(os.lstat(os.path.join(path, name)).st_mode)
+        except OSError:
+            continue
+        if regular:
+            nxt = max(nxt or 1, int(match.group(1)) + 1)
+    return nxt
+
+
 def remove_inbox(session_id):
-    """Delete the session's inbox dir and the messages in it. Call it under lock()."""
+    """Delete the messages in the session's inbox, never its seq counter (D15: `.next` holds the next seq, never
+    reused, so a message queued after a release or a forget cannot be mistaken for an earlier one with the same
+    seq). Keeps the dir with only `.next` when the inbox ever held a message; a link at the path goes, its target
+    stays. Call it under lock()."""
     path = inbox_dir(session_id)
     require_write_allowed()
     if is_link(path):                   # a symlink, or a Windows junction (islink is False for one): never its target
@@ -506,15 +547,21 @@ def remove_inbox(session_id):
         return
     if not os.path.isdir(path):
         return
+    keep = _kept_next(path)
     for name in os.listdir(path):
         full = os.path.join(path, name)
+        if name == ".next" and keep is not None and os.path.isfile(full) and not is_link(full):
+            continue                    # rewritten below
         if is_link(full):
             remove_link(full)
         elif os.path.isdir(full):
             raise OrchError("unexpected directory in %s; nothing more removed" % path, 3)
         else:
             os.unlink(full)
-    os.rmdir(path)
+    if keep is None:
+        os.rmdir(path)
+    else:
+        write_atomic(os.path.join(path, ".next"), ("%d\n" % keep).encode("ascii"))
 
 
 def session_mode(session_id):

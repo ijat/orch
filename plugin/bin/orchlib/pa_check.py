@@ -11,7 +11,10 @@ records the answers. Its state is decided in one place, settle(), from due_state
 nothing is unknown, nothing blocks and every asked session said `ok` (nobody asked: at once), and `clash` on a `wait` or
 `stop`, an unknown, a blocker, an override, or a missing answer ANSWER_SECONDS after `created`. A final state never
 changes, and each check produces at most one `check-result`, queued to the asker after the file is written (never when
-`check ask` itself printed the final state).
+`check ask` itself printed the final state). The one exception is a check asked with `--no-result` (the pane): its file
+has `"result": false`, settle() queues it no `check-result` (the pane reads the state itself through `check list`), and
+the `clash` notice to the asker's roots stays. `result` is optional (absent means true, so an older file stays valid);
+present, it must be a boolean, else the check is unusable. It silences only the asker's own message: nobody else's.
 
 A reply only feeds due_state; it is never consent. The way past a clash is `check override`, which the Bash hook answers
 `ask` so that the user's own answer in a permission dialog decides (D6); the pane runs it on the user's own press.
@@ -123,6 +126,8 @@ def is_check(rec, check_id, now):
             and rec["state"] in STATES
             and _time(rec["created"]) and _time_or_none(rec["decided_at"])
             and _time_or_none(rec["overridden_at"]) and _uuid_or_none(rec["overridden_by"])):
+        return False
+    if "result" in rec and type(rec["result"]) is not bool:    # optional; a value that is not a boolean fails closed
         return False
     if (rec["state"] == "open") != (rec["decided_at"] is None):
         return False
@@ -294,10 +299,11 @@ def settle(rec, now, notify):
     if notify:
         records = pa_store.load_records()[0]
         text = result_text(rec)
-        try:
-            pa_store.queue_message(rec["by"], pa._sender(records, rec["by"]), "check-result", text)
-        except OrchError:
-            pass
+        if rec.get("result", True):    # false: the asker (the pane) reads the state itself; the notice below stays
+            try:
+                pa_store.queue_message(rec["by"], pa._sender(records, rec["by"]), "check-result", text)
+            except OrchError:
+                pass
         if new == "clash":
             _notice(records, rec["by"], text)
     return rec
@@ -398,6 +404,8 @@ def cmd_ask(ns):
                "asked": [], "affected": list(facts["affected"]), "unknown": list(facts["unknown"]),
                "blockers": [e for e in facts["affected"] if e["kind"] == "repo"], "state": "open",
                "created": pa_store.timestamp(), "decided_at": None, "overridden_at": None, "overridden_by": None}
+        if ns.no_result:
+            rec["result"] = False
         if asks and pa_store.session_class(caller) is None:    # C5 amendment, D24: an unknown asker asks nobody
             rec["unknown"] += [{"kind": "session", "id": sid, "why": UNKNOWN_CLASS_WHY} for sid in asks]
         else:
@@ -497,6 +505,8 @@ def register(verb):
     q.add_argument("--agent", default=None, metavar="AGENT_ID")
     q.add_argument("--session", default=None, metavar="SESSION_ID")
     q.add_argument("--caller", default=None, metavar="SESSION_ID")
+    q.add_argument("--no-result", action="store_true",
+                   help="the asker reads the check itself (the pane); a model's ask leaves this out")
     q.add_argument("--json", action="store_true", required=True)
 
     q = add("reply", cmd_reply, "answer a check you were asked in: ok, wait or stop")

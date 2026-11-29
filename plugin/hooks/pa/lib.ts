@@ -62,7 +62,7 @@ export function parsePoll(stdout: string): Poll | null {
   if (isRecord(first) && isSeq(first.seq) && typeof first.kind === 'string' && typeof first.text === 'string' && isRecord(first.from)
     && typeof first.from.session_id === 'string' && (first.from.agent_id === null || typeof first.from.agent_id === 'string')
     && typeof first.from.name === 'string') {
-    message = { seq: first.seq, kind: first.kind, text: first.text, fromSession: first.from.session_id, fromAgent: first.from.agent_id, fromName: first.from.name }
+    message = { seq: first.seq, at: typeof first.at === 'string' ? first.at : null, kind: first.kind, text: first.text, fromSession: first.from.session_id, fromAgent: first.from.agent_id, fromName: first.from.name }
   }
   const notices: PollNotice[] = []
   for (const n of data.notices) {
@@ -71,11 +71,18 @@ export function parsePoll(stdout: string): Poll | null {
   const held: PollHeld[] = []
   for (const h of data.held) {
     if (isRecord(h) && isSeq(h.seq) && typeof h.reason === 'string') {
-      held.push({ seq: h.seq, name: isRecord(h.from) && typeof h.from.name === 'string' ? h.from.name : '', reason: h.reason })
+      held.push({
+        seq: h.seq, at: typeof h.at === 'string' ? h.at : null, fromSession: isRecord(h.from) && typeof h.from.session_id === 'string' ? h.from.session_id : '',
+        name: isRecord(h.from) && typeof h.from.name === 'string' ? h.from.name : '', reason: h.reason,
+      })
     }
   }
   return { message, notices, held, self: parseSelf(data.self), mode: typeof data.mode === 'string' ? data.mode : null }
 }
+
+// What one queued message is (D16): its seq, when it was queued and who sent it. A seq alone is not an identity: a writer that
+// removed an inbox may number the next message from 1 again, and the mod must not take it for the earlier one.
+export const messageId = (m: { seq: number; at: string | null; fromSession: string }) => `${m.seq}|${m.at ?? ''}|${m.fromSession}`
 
 const AGENT_ID = /^pa-[0-9a-f]{12}$/
 

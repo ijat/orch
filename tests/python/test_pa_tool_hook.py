@@ -70,15 +70,23 @@ class Answers(ToolHookBase):
             self.assertIsNone(self.hook(call(tool)), tool)
         self.assertFalse(os.path.exists(store.root()))
 
-    def test_no_setting_file_or_no_valid_value_gives_no_answer(self):
+    def test_no_setting_file_or_no_valid_value_reads_as_the_default_auto(self):
+        """D28: nothing stored, or a stored value that is none of the three, is `auto` (in a detected terminal)."""
         for text in (None, "{ nope", "[]", "{}", '{"project_agents": "yes"}', '{"project_agents": ["auto"]}',
-                     '{"project_agents": true}', '{"agent_docs": "on"}'):
+                     '{"project_agents": true}', '{"agent_docs": "on"}', '{"project_agents": "AUTO"}'):
             if text is None:
                 os.unlink(gitguard.settings_file())
             else:
                 with open(gitguard.settings_file(), "w", encoding="utf-8", newline="\n") as fh:
                     fh.write(text)
-            self.assertIsNone(self.hook(call()), text)
+            for tool in (OPEN, SEND):
+                self.assertEqual(self.hook(call(tool)), ALLOW, (text, tool))
+
+    def test_no_setting_file_and_no_terminal_gives_no_answer(self):
+        os.unlink(gitguard.settings_file())
+        del os.environ["LUNETERM_BIN"]
+        for tool in (OPEN, SEND):
+            self.assertIsNone(self.hook(call(tool)), tool)
         self.assertFalse(os.path.exists(store.root()))
 
     def test_no_supported_terminal_gives_no_answer_and_notes_nothing(self):

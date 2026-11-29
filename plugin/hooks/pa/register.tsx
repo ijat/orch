@@ -19,7 +19,7 @@ import type { EngineInterface, Register } from 'claude-code'
 import {
   COMPACT_AFTER_MS, COMPACT_MIN_TOKENS, IDLE_MIN_FLOOR, PRIMER, ROLE_PATH, askText, taskPrompt, closeBlocker, parseIdleMin, permissionText, roleKey, rolePrompt,
   OPEN_DESCRIPTION, OPEN_SCHEMA, OPEN_TOOL, OPEN_TOOL_FULL, REFUSE_AGENT, REFUSE_LONG_ARGV, SEND_DESCRIPTION, SEND_SCHEMA, SEND_TOOL,
-  SEND_TOOL_FULL, argvTooLongOnWindows, earlierNoticesLine, heldLine, noticeLine, openArgv, parseGate, parsePoll, parseTask, promptText, refusalFor, sendArgv,
+  SEND_TOOL_FULL, argvTooLongOnWindows, earlierNoticesLine, heldLine, messageId, noticeLine, openArgv, parseGate, parsePoll, parseTask, promptText, refusalFor, sendArgv,
   toolResult, DOUBT_TRIES, NO_TRIES, PRIMER_STOPPED, ROLE_STOPPED, afterRefusal, refusalOf, undeliveredLine, undeliveredTaskLine,
 } from './lib'
 import type { Gate, Live, Owner, Poll, Self, Tries, Verdict } from './lib'
@@ -39,9 +39,9 @@ let submitting = false // the mod's own submit is in flight
 // What belongs to one session id (a /clear changes the id): reset when it does.
 let sessionId: string | null = null
 let noticeMax: number | null = null // the highest notice seq seen; null before the first good poll
-const shownHeld = new Set<string>() // `${seq}:${reason}`
-const submitted = new Set<number>() // message seqs submitted in this mod's life
-const refused = new Map<number, Tries>() // message seqs whose submit did not enter, and what that counts toward (F5)
+const shownHeld = new Set<string>() // `${messageId}:${reason}`
+const submitted = new Set<string>() // identities (messageId) of the messages this mod submitted, in its life (D16: never a bare seq)
+const refused = new Map<string, Tries>() // identities of the messages whose submit did not enter, and what that counts toward (F5)
 
 // The managed session (step 4). `managed` is the last good poll's `self`: undefined before the first good poll of a
 // session id, null for a session that is no project agent.
@@ -51,12 +51,19 @@ const reports: { sid: string; args: string[] }[] = [] // one at a time, in event
 let draining = false
 let askOpen = false // an AskUserQuestion call of the main thread is unanswered
 let permTool: string | null = null // a permission dialog is open for this tool
-let idleSince: number | null = null // the idle period's start: the last main-thread turn.complete
+let idleSince: number | null = null // the idle period's start: the last main-thread turn.complete, or later (newIdlePeriod)
+let measuredId: string | null = null // the record id the idle clock belongs to (D17); null while the session is no managed agent
 let turnGen = 0
 let periodCompacted = false // the compaction of this idle period was tried
 let closeTried = false // a self-close of this idle period was tried
 let closing = false // `close --self` exited 0 or is running: the session is ending
 let backgroundWork = false // the last main-thread Stop showed in-flight background tasks or session crons (D10): no idle compaction or close
+// D21: the idle report of a turn carries the flag of that turn's Stop, in either event order. `stopSeen`: a main-thread Stop came
+// since the last turn start. `idleWaiting`: the turn ended first and its idle report waits for the Stop, or one tick (no Stop
+// comes after an aborted turn). While it waits the record still reads `working`, which errs toward busy.
+let stopSeen = false
+let idleWaiting = false
+let idleWaitSince: number | null = null
 let confirmTries = 0
 let liveStep: Live | null = null // the model and effort of this session's own latest main-loop request (D12); null before the first
 let role: 'todo' | 'done' | 'skip' = 'todo' // the role text of an adopted agent, in this mod's life
@@ -80,7 +87,7 @@ let pendingTask: { text: string; owner: Owner | null; cls: 'prompting' | 'bypass
 // UserPromptSubmit event is that prompt's check, made on the mode the engine reports for it. `seq` for an inbox message,
 // `cls` for a first task. What the checks found stays on it for the submit's caller (F5): `verdict`, the first check of an
 // event with exactly this text; `rewritten`, an event with other text was checked meanwhile.
-type Delivering = { text: string; seq: number | null; cls: 'prompting' | 'bypassing' | null; verdict?: Verdict; rewritten: boolean }
+type Delivering = { text: string; seq: number | null; id: string | null; cls: 'prompting' | 'bypassing' | null; verdict?: Verdict; rewritten: boolean }
 let delivering: Delivering | null = null
 let checking = 0 // delivery checks begun and not yet settled (one the engine gave up on still counts until it settles)
 
@@ -90,10 +97,11 @@ function debug($: EngineInterface, text: string) {
 
 function resetSession(id: string) {
   sessionId = id
+  measuredId = null
   noticeMax = null
   shownHeld.clear()
   submitted.clear()
-  refused.clear() // seqs number one session id's inbox
+  refused.clear() // identities of one session id's inbox
   managed = undefined // events from here to the new id's first good poll are remembered (`early`) for it
   periodCompacted = false
   closeTried = false
@@ -187,7 +195,7 @@ async function showNotices($: EngineInterface, poll: Poll) {
 
 async function showHeld($: EngineInterface, poll: Poll) {
   for (const h of poll.held) {
-    const key = `${h.seq}:${h.reason}`
+    const key = `${messageId(h)}:${h.reason}`
     if (shownHeld.has(key)) continue
     shownHeld.add(key)
     await notify($, heldLine(h)) // shown to the user only: never submitted, never given to the model
@@ -199,43 +207,69 @@ async function ack($: EngineInterface, id: string, seq: number) {
   if (done === null) debug($, `ack of message ${seq} failed; it is retried on the next tick`)
 }
 
-// A rejected submit (a throw, or a `drop` answer) is not acked: the message comes again.
+// A new idle period (D17): it starts now, or not at all while a turn runs (that turn's end starts it). Both idle acts, the
+// compaction and the self-close, count from it, and each gets its one try in it again. The inputs: a turn end (noteTurnEnd),
+// the session becoming managed under a record id (tick), and every submit of this mod that entered.
+async function newIdlePeriod($: EngineInterface) {
+  const gen = turnGen
+  periodCompacted = false
+  closeTried = false
+  if (turnRunning) {
+    idleSince = null
+    return
+  }
+  const now = await $.clock.now()
+  if (gen === turnGen && !turnRunning) idleSince = now // a turn event meanwhile has decided it already
+}
+
+// A rejected submit (a throw, or a `drop` answer) is not acked: the message comes again. One that entered starts a new idle
+// period: its turn.start may come later, and until it does the session is not idle from before the submit.
 async function submit($: EngineInterface, text: string): Promise<boolean> {
+  let entered: boolean
   try {
     const result = await $.prompt.submit({ text })
-    return !(result && typeof result === 'object' && 'drop' in result && result.drop !== undefined)
+    entered = !(result && typeof result === 'object' && 'drop' in result && result.drop !== undefined)
   } catch (err) {
     debug($, `submit rejected: ${String(err)}`)
     return false
   }
+  if (entered) {
+    try {
+      await newIdlePeriod($)
+    } catch (err) {
+      debug($, `idle period not restarted: ${String(err)}`) // the submit entered all the same
+    }
+  }
+  return entered
 }
 
 async function deliver($: EngineInterface, id: string, poll: Poll) {
   const m = poll.message
   if (m === null) return
-  if (submitted.has(m.seq)) {
-    await ack($, id, m.seq) // submitted already: only its ack is retried
+  const ident = messageId(m)
+  if (submitted.has(ident)) {
+    await ack($, id, m.seq) // this very message was submitted already: only its ack is retried
     return
   }
-  const before = refused.get(m.seq) ?? NO_TRIES
+  const before = refused.get(ident) ?? NO_TRIES
   if (before.stopped) return // not submitted again in this mod's life (F5): it stays queued and unacked
   if (turnRunning || submitting) return // it comes again on a later tick
   submitting = true
-  const d: Delivering = { text: promptText(m), seq: m.seq, cls: null, rewritten: false }
+  const d: Delivering = { text: promptText(m), seq: m.seq, id: ident, cls: null, rewritten: false }
   delivering = d
   let sent = false
   try {
     sent = await submit($, d.text)
-    if (sent) submitted.add(m.seq)
+    if (sent) submitted.add(ident)
   } finally {
     delivering = null
     submitting = false
   }
   if (!sent) {
-    refused.set(m.seq, await noteRefused($, d, before, why => undeliveredLine(m.seq, m.fromName, why, poll.self !== null)))
+    refused.set(ident, await noteRefused($, d, before, why => undeliveredLine(m.seq, m.fromName, why, poll.self !== null)))
     return
   }
-  refused.delete(m.seq)
+  refused.delete(ident)
   await ack($, id, m.seq)
 }
 
@@ -269,7 +303,17 @@ async function tick($: EngineInterface) {
     managed = poll.self
     if (!known) flushEarly($, id)
     if (closing) return
+    if (idleWaiting) { // the Stop of an ended turn did not come: send the idle report with the last flag after one tick
+      const now = await $.clock.now()
+      if (idleWaitSince === null) idleWaitSince = now
+      else if (now - idleWaitSince >= TICK_MS) sendIdle($)
+    }
     const self = poll.self
+    if (self === null) measuredId = null
+    else if (self.state !== 'adopting' && self.id !== measuredId) { // became managed, or under a new record id: its idle time counts from now
+      measuredId = self.id
+      await newIdlePeriod($)
+    }
     let step: Step = 'go'
     if (self !== null) {
       if (self.state === 'adopting') {
@@ -283,7 +327,7 @@ async function tick($: EngineInterface) {
     if (step === 'go') await deliver($, id, poll)
     // A stopped item keeps the inbox waiting but not the idle work (F7): compaction goes on, and closeBlocker still refuses
     // the close while the poll hands a message or a task waits on disk (step 4's conditions).
-    const stopped = poll.message !== null && refused.get(poll.message.seq)?.stopped === true
+    const stopped = poll.message !== null && refused.get(messageId(poll.message))?.stopped === true
     if (self !== null && (step === 'stuck' || poll.message === null || stopped)) await idleWork($, self, poll)
   } catch (err) {
     debug($, `tick failed: ${String(err)}`)
@@ -295,6 +339,15 @@ async function tick($: EngineInterface) {
 // -- the managed session: reports ------------------------------------------------------------------
 
 const gateOn = () => lastGate !== null && lastGate.on
+
+const backgroundArg = () => (backgroundWork ? '--background=on' : '--background=off')
+
+// The idle report of a turn, with its Stop's flag (D21). Nothing while the session is closing.
+function sendIdle($: EngineInterface) {
+  idleWaiting = false
+  idleWaitSince = null
+  if (!closing) report($, ['--state=idle', backgroundArg()])
+}
 
 // Queue one `report` for this session. Nothing while the gate reads off or for a session that is no project agent;
 // before the first good poll the last state and a user input are remembered and sent once `self` is known.
@@ -438,7 +491,7 @@ async function deliveryVerdict($: EngineInterface, e: Record<string, unknown>, d
   const poll = await readPoll($, id)
   if (poll === null) return 'doubt'
   const handed = d.seq !== null
-    ? poll.message !== null && poll.message.seq === d.seq
+    ? poll.message !== null && messageId(poll.message) === d.id
     : poll.self !== null && poll.self.class !== null && poll.self.class === d.cls
   if (!handed) return 'held' // the next tick's poll reads this same file, so it holds it too
   return poll.mode === e.permission_mode ? 'pass' : 'doubt' // exit 0 alone does not show the write landed
@@ -462,7 +515,7 @@ async function submitTask($: EngineInterface, self: Self): Promise<boolean> {
     return false
   }
   submitting = true
-  const d: Delivering = { text: taskPrompt(t.owner, t.text), seq: null, cls: t.cls, rewritten: false }
+  const d: Delivering = { text: taskPrompt(t.owner, t.text), seq: null, id: null, cls: t.cls, rewritten: false }
   delivering = d
   let sent = false
   try {
@@ -686,6 +739,7 @@ export async function startProjectAgents($: EngineInterface): Promise<void> {
   turnRunning = false
   submitting = false
   sessionId = null
+  measuredId = null
   noticeMax = null
   shownHeld.clear()
   submitted.clear()
@@ -701,6 +755,9 @@ export async function startProjectAgents($: EngineInterface): Promise<void> {
   closeTried = false
   closing = false
   backgroundWork = false
+  stopSeen = false
+  idleWaiting = false
+  idleWaitSince = null
   liveStep = null
   confirmTries = 0
   role = 'todo'
@@ -731,6 +788,9 @@ export function noteTurnStart($: EngineInterface) {
   idleSince = null
   periodCompacted = false
   closeTried = false
+  stopSeen = false
+  idleWaiting = false
+  idleWaitSince = null
   report($, ['--state=working'])
 }
 
@@ -740,9 +800,13 @@ export function noteTurnEnd($: EngineInterface) {
   askOpen = false
   permTool = null
   const gen = ++turnGen
-  report($, ['--state=idle'])
+  if (stopSeen) sendIdle($)
+  else idleWaiting = true // its Stop comes next, or the tick sends the report (D21)
   void $.clock.now().then(now => {
-    if (gen === turnGen && !turnRunning) idleSince = now
+    if (gen === turnGen && !turnRunning) {
+      idleSince = now
+      if (idleWaiting && idleWaitSince === null) idleWaitSince = now
+    }
   }, () => undefined)
 }
 
@@ -815,6 +879,9 @@ export const registerProjectAgents: Register = on => {
     if (event.agent_id === undefined) {
       const n = (v: unknown) => (Array.isArray(v) ? v.length : 0)
       backgroundWork = n(event.background_tasks) + n(event.session_crons) > 0
+      stopSeen = true
+      if (idleWaiting) sendIdle($) // the turn ended first: its idle report goes with this flag
+      else if (managed !== undefined && !closing) report($, [backgroundArg()]) // before the turn end, or after a report that went without it
     }
     return next(e)
   })

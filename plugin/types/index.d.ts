@@ -258,10 +258,11 @@ export type Gate = {
   detail: string | null; setting: 'auto' | 'offer' | 'off' | null
 }
 // `project-agents poll --json`.
-export type PollMessage = { seq: number; kind: string; text: string; fromSession: string; fromAgent: string | null; fromName: string }
+// `at` (null when the message has none) with `seq` and `fromSession` is the message's identity (hooks/pa/lib.ts `messageId`): a seq alone is not one.
+export type PollMessage = { seq: number; at: string | null; kind: string; text: string; fromSession: string; fromAgent: string | null; fromName: string }
 // `kind` and `at` are as the notice file has them ('' and null when it has none).
 export type PollNotice = { seq: number; name: string; text: string; kind: string; at: string | null }
-export type PollHeld = { seq: number; name: string; reason: string }
+export type PollHeld = { seq: number; at: string | null; fromSession: string; name: string; reason: string }
 // The polling session's own record (D6), registry facts only; null when no record names this session.
 export type Owner = { sessionId: string; agentId: string | null }
 export type Self = {
@@ -279,6 +280,7 @@ export type PaAgent = {
   id: string; sessionId: string; task: string; name: string; origin: 'opened' | 'adopted'; repoRoot: string
   root: { sessionId: string; repoRoot: string } | null
   owners: PaOwner[]; state: string; stateAt: string | null; servedAt: string | null
+  background: boolean // its own session has background work in flight (D21): an idle agent with it counts as busy to its owners
   question: PaQuestion | null; closedReason: string | null
   byOrch: boolean // the terminal's tab was opened by orch (counts toward the cap)
   shown: string; twin: boolean; live: boolean | null; closeBlocked: string | null

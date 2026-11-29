@@ -11,7 +11,7 @@
     orch project-agents focus ID
     orch project-agents forget ID [--check CK]
     orch project-agents report --session SID [--state S] [--question ask|permission --text T] [--reason R]
-                               [--user-input] [--compacted]
+                               [--user-input] [--compacted] [--background on|off]
     orch project-agents take-task --session SID [--json]
     orch project-agents send TO (--text TEXT | --file PATH) [--caller SID]
     orch project-agents poll --session SID [--ack SEQ] --json
@@ -829,7 +829,7 @@ def cmd_close(ns):
             raise OrchError("no readable record for %.80s" % ns.id, 2)
         if rec["state"] == "closed":
             raise OrchError("%s is already closed" % rec["id"], 2)
-        busy = [d["id"] for d in pa_store.descendants(records, rec) if pa_store.busy(d)]
+        busy = [d["id"] for d in pa_store.busy_below(records, rec)]
         if busy and not ns.force:
             raise OrchError("%s has busy agents below it: %s" % (rec["id"], ", ".join(busy)), 2)
         on = gate and (ns.force or (not ns.self and pa_store.busy(rec)))
@@ -913,6 +913,8 @@ def _session_record(records, session_id):
 
 def cmd_report(ns):
     state = ns.state
+    if ns.background not in (None, "on", "off"):
+        raise OrchError("--background takes on or off", 2)
     if ns.question is not None:
         if state not in (None, "question"):
             raise OrchError("--question goes with --state question", 2)
@@ -925,8 +927,8 @@ def cmd_report(ns):
         raise OrchError("--text goes with --question", 2)
     if ns.reason is not None and state != "closed":
         raise OrchError("--reason goes with --state closed", 2)
-    if state is None and not ns.user_input and not ns.compacted:
-        raise OrchError("report needs --state, --question, --user-input or --compacted", 2)
+    if state is None and not ns.user_input and not ns.compacted and ns.background is None:
+        raise OrchError("report needs --state, --question, --user-input, --compacted or --background", 2)
     with pa_store.lock():
         records = pa_store.load_records()[0]
         rec = _session_record(records, ns.session)
@@ -939,6 +941,8 @@ def cmd_report(ns):
             rec["user_input_at"] = now
         if ns.compacted:
             rec["compacted_at"] = now
+        if ns.background is not None:
+            rec["background"] = ns.background == "on"    # D21: the session's own background work; read by `held`
         asked = None
         if state == "question":
             asked = pa_store.clean_text(ns.text)
@@ -1100,7 +1104,9 @@ def _hold_reason(receiver_class, msg):
 
 
 def _held(msg, reason):
-    return {"seq": msg["seq"], "from": {"name": msg["from"]["name"]}, "reason": reason}
+    # `at` and the sender's session id with the seq make the message's identity: the mod keys what it shows by it (D16)
+    return {"seq": msg["seq"], "at": msg["at"], "from": {"name": msg["from"]["name"], "session_id": msg["from"]["session_id"]},
+            "reason": reason}
 
 
 def _roots_of(records, session_id):
@@ -1133,7 +1139,7 @@ def _self_facts(records, rec, cls):
         return None
     return {"id": rec["id"], "state": rec["state"], "shown": pa_store.shown_state(rec), "origin": rec["origin"],
             "task": os.path.lexists(pa_store.task_path(rec["id"])), "class": cls,
-            "busy": any(pa_store.busy(d) for d in pa_store.descendants(records, rec)),
+            "busy": bool(pa_store.busy_below(records, rec)),
             "served": rec["served_at"] is not None,
             "owners": [{"session_id": o["session_id"], "agent_id": o["agent_id"]} for o in rec["owners"]]}
 
@@ -1270,6 +1276,9 @@ def register(add):
     p.add_argument("--reason", default=None)
     p.add_argument("--user-input", dest="user_input", action="store_true")
     p.add_argument("--compacted", action="store_true")
+    p.add_argument("--background", default=None, metavar="on|off",
+                   help="whether the session has background work in flight (D21: an idle agent with it counts as busy "
+                        "to its owners)")
 
     p = verb("take-task", cmd_take_task, "print an agent's first task once, to a session of its opener's class")
     p.add_argument("--session", required=True, metavar="SESSION_ID")

@@ -85,7 +85,7 @@ class TestSetting(core.Base):
 
     def test_the_project_agent_defaults(self):
         self.assertEqual([self.get(n) for n in ("project_agents", "project_agents_max", "project_agent_idle_min")],
-                         ["off\n", "6\n", "30\n"])
+                         ["auto\n", "6\n", "30\n"])
         self.assertFalse(os.path.exists(self.file()))
 
     def test_project_agents_takes_auto_offer_off_and_exits_2_for_the_rest(self):
@@ -127,7 +127,7 @@ class TestSetting(core.Base):
             self.write({"project_agent_idle_min": value})
             self.assertEqual(self.get("project_agent_idle_min"), "30\n", repr(value))
         self.write({"project_agents": True})
-        self.assertEqual(self.get("project_agents"), "off\n")
+        self.assertEqual(self.get("project_agents"), "auto\n")
         self.write({"project_agents_max": 7, "project_agent_idle_min": 31})
         self.assertEqual((settings.SETTINGS["project_agents_max"][0], self.get("project_agents_max"),
                           self.get("project_agent_idle_min")), (6, "7\n", "31\n"))

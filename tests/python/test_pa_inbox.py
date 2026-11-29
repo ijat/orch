@@ -205,6 +205,24 @@ class TestPollSelf(Hand):
         self.assertTrue(got["busy"])    # B, owned by A, is working
         self.assertFalse(self.poll_all(B)["self"]["busy"])
 
+    def test_a_held_descendant_is_busy_below(self):
+        """D21, the L9 replay: main -> A -> B -> C. B idle with `background` true holds A's `busy`; held at depth 2
+        does too; a closed record's stale flag does not."""
+        self.tree()
+        self.assertFalse(self.poll_all(A)["self"]["busy"])
+        self.put(record(2, owners=[agent_owner(1)], background=True))
+        self.assertTrue(self.poll_all(A)["self"]["busy"])    # fails on the old code: false
+        self.assertFalse(self.poll_all(B)["self"]["busy"])    # C, below B, is not held
+        self.put(record(2, owners=[agent_owner(1)], background=False))
+        self.assertFalse(self.poll_all(A)["self"]["busy"])
+        self.put(record(2, owners=[agent_owner(1)]))    # no flag
+        self.assertFalse(self.poll_all(A)["self"]["busy"])
+        self.put(record(3, owners=[agent_owner(2)], background=True))    # held at depth 2
+        self.assertTrue(self.poll_all(A)["self"]["busy"])
+        self.assertTrue(self.poll_all(B)["self"]["busy"])
+        self.put(record(3, owners=[agent_owner(2)], state="closed", background=True))
+        self.assertFalse(self.poll_all(A)["self"]["busy"])
+
     def test_task_class_and_served(self):
         self.tree()
         self.modes(MAIN, A)
@@ -300,7 +318,11 @@ class TestPoll(Hand):
         for _ in range(2):
             got = self.poll(A)
             self.assertEqual([m["text"] for m in got["inbox"]], ["two"])
-            self.assertEqual(got["held"], [{"seq": 1, "from": {"name": "main session"}, "reason": "class"}])
+            held = got["held"]
+            self.assertEqual([(h["seq"], h["from"], h["reason"]) for h in held],
+                             [(1, {"name": "main session", "session_id": MAIN}, "class")])
+            with open(os.path.join(store.inbox_dir(A), "1.json"), encoding="utf-8") as fh:
+                self.assertEqual(held[0]["at"], json.load(fh)["at"])    # the identity the mod keys its held line by (D16)
         self.assertEqual(self.kinds(MAIN), ["held"])    # main is the root of both ends: once
         notice = store.read_notices(MAIN)[0]
         self.assertEqual((notice["agent"], notice["name"]), (aid(1), "repo1: general"))
@@ -411,7 +433,7 @@ class TestPoll(Hand):
         self.send(MAIN, A)
         got = self.poll(MAIN)
         self.assertEqual([n["kind"] for n in got["notices"]], ["held"])
-        self.assertEqual(got["held"][0]["from"], {"name": "repo1: general"})
+        self.assertEqual(got["held"][0]["from"], {"name": "repo1: general", "session_id": A})
 
     def test_a_closed_receiver_gets_nothing(self):
         self.put(record(1, state="closed"))
@@ -432,8 +454,9 @@ class TestPoll(Hand):
                 json.dump({"pid": pid, "sessionId": A, "cwd": self.tmp}, fh)
         for _ in range(2):
             got = self.poll(A)
-            self.assertEqual((got["inbox"], got["held"]),
-                             ([], [{"seq": 1, "from": {"name": "main session"}, "reason": "twin"}]))
+            self.assertEqual(got["inbox"], [])
+            self.assertEqual([(h["seq"], h["from"], h["reason"]) for h in got["held"]],
+                             [(1, {"name": "main session", "session_id": MAIN}, "twin")])
         self.assertEqual(self.kinds(MAIN), ["twin"])
         self.assertEqual(store.read_notices(MAIN)[0]["agent"], aid(1))
         self.assertEqual(self.kinds(A), [])
