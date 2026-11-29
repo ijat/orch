@@ -206,11 +206,11 @@ worktree; on `ambiguous task`, `conflicting task` or `no task` the role adds `-t
 - be brief everywhere — files and replies. Required sections stay; padding goes;
 - if `orch` errors or is missing, or a verb that writes a file fails, edit the files by hand per the templates and say so in the reply.
 
-After any subagent returns, `orch return <role>`: it journals the return and prints the row, the task-dir
-files changed since its spawn and, for `haiku/*`, its `contract-check`. Confirm its files exist (the
-worktree too: `git -C <worktree> log -3 --stat`) before briefing the next role. Don't infer it from the reply:
-the short reply is only a pointer, and the detail comes from `orch return`, the notes entry and, after a review,
-`orch findings --open`.
+After any subagent returns (a `waiting` notice is not a return: dispatch step 3), `orch return <role>`: it journals
+the return and prints the row, the task-dir files changed since its spawn and, for `haiku/*`, its `contract-check`.
+Confirm its files exist (the worktree too: `git -C <worktree> log -3 --stat`) before briefing the next role. Don't
+infer it from the reply: the short reply is only a pointer, and the detail comes from `orch return`, the notes entry
+and, after a review, `orch findings --open`.
 
 ## Usage pacing (5h / 7d windows)
 
@@ -258,15 +258,17 @@ the reading before each spawn (`orch spawn` has no override flag: for a `STOP` t
    Never `TaskStop` the wait when a subagent returns; at task end only if `orch end` didn't end it.
    **A task notification is a finish.** One whose summary says `Agent "…" finished` (or `failed`, `stopped`,
    `killed`) means the subagent is done: run `orch return <role>` at once, whatever its row says. Only a summary ending
-   `is waiting on its own background work` is interim: keep waiting for its next notice.
+   `is waiting on its own background work` is interim, even with a hand-back report beside it: no `orch return`; keep
+   waiting for the role's next notice or the `final=job-ended` CHECKIN.
 4. On `WARN`/`STALE`: log, tell the user, apply the slow-down rules; don't stop the subagent. `STOP`: pause.
 5. **Check-in on silence** (a CHECKIN exit, or a fallback tick): if the running role's last `log.md` line
    is older than the check-in interval — 30, 60, 120, 120 min (four) after each check-in on that
    spawn — read its last log lines, the tail of `notes.md`, and `git -C <worktree> log -3 --stat`.
-   The CHECKIN line decides progress (`progress=commits|log|files|none|unknown none_streak=<n>`):
+   The CHECKIN line decides progress (`progress=commits|log|files|none|waiting|unknown none_streak=<n>`):
    `progress=commits` (the worktree HEAD moved), `progress=log` (the role wrote new `log.md` lines) or
    `progress=files` (an output it writes in the task dir changed: `notes.md`, `review.md`, `security-review.md`,
-   `plan.md`, `roadmap.md`, `plan-review.md`, `visual-*.md`, files under `sketches/`, `guides/`, `artifacts/`), or
+   `plan.md`, `roadmap.md`, `plan-review.md`, `visual-*.md`, files under `sketches/`, `guides/`, `artifacts/`),
+   `progress=waiting` (it waits on its own background work and has not woken; progressing at any `none_streak`), or
    `none_streak` 1, is progressing: log `check-in: ok`, back off. Uncommitted worktree edits don't count.
    `none_streak` ≥ 2 (two check-ins in a row with none of that) is looping;
    `progress=unknown` (no worktree or no baseline yet) → judge from the files you read, as before.
@@ -278,18 +280,26 @@ the reading before each spawn (`orch spawn` has no override flag: for a `STOP` t
    role's row is `done`, `blocked` or `failed` but its spawn has no `orch return` yet, so you never saw it
    finish. Don't judge progress: run `orch return <role>` now (Checkpointing contract), then act on its outcome. It fires once per
    spawn, 5 minutes after the row went final, whatever check-ins came before; it is not one of the 4 silence check-ins;
-   a `waiting` row never fires it.
+   a `waiting` row never fires it. It is held while the role waits on its own background work, up to 6 h after that
+   notice (a `Monitor`-only wait reports `final=job-ended` within its 30-minute expiry). A row older than the role's
+   wake (a resume, a reused send) gets the silence check-ins while it works; it fires after them, or once it is hung.
    **`final=finished` in the CHECKIN line** (`CHECKIN role=<r> silent_min=<n> interval=2 final=finished ...`): the
    harness's own task notice says the subagent finished, 2 minutes ago, and no `orch return` followed, whatever its
    row says. Run `orch return <role>`. If it refuses because the row is not final (`in_progress`), the role stopped
    without a checkpoint: read its files and `git -C <worktree> log -3 --stat`, then
    `orch return <role> --outcome done|stopped` by what landed, and go on (a `stopped` role is re-spawned from its
    last checkpoint). It fires once per spawn and is not one of the 4 silence check-ins.
-   **`progress=hung` in the CHECKIN line:** the subagent has sent no notice and its transcript has not been written for
-   20 minutes, with no tool call still waiting for its result (a role waiting on its own job, in a long command or at a
-   permission prompt is never hung). Treat it as looping: `SendMessage`, then `TaskStop`. It
-   counts as one of the 4 silence check-ins and fires once per spawn. Neither `final=finished` nor `progress=hung` exists
-   for parallel spawns of one role type (`implementer:<part>`): the harness record cannot tell them apart.
+   **`final=job-ended` in the CHECKIN line** (`CHECKIN role=<r> silent_min=<n> interval=2 final=job-ended
+   agent=<agent id> ...`): the role's background work ended or reported (a `Monitor` event or expiry too) <n> minutes
+   ago and it slept through it. `SendMessage` that agent id `orch: your background work ended or reported at <time>;
+   continue your assignment from where you stopped`. No `orch spawn`, no `orch return`; journal a `checkin`. It fires
+   once per waiting notice and is not one of the 4 silence check-ins.
+   **`progress=hung` in the CHECKIN line:** the subagent has sent no notice (or woke after one) and its
+   transcript has not been written for 20 minutes, with no tool call still waiting for its result (a role waiting on its
+   own job, in a long command or at a permission prompt is never hung). Treat it as looping: `SendMessage`, then
+   `TaskStop`. It counts as one of the 4 silence check-ins and fires once per spawn. `final=finished`,
+   `final=job-ended`, `progress=waiting`, the hold and `progress=hung` don't exist for parallel spawns of one role type
+   (`implementer:<part>`): the harness record cannot tell them apart.
 
 **Index rebuild pause.** Two triggers call `orch:graph`.
 
@@ -771,7 +781,8 @@ refuses, writing nothing, unless that implementer returned `done` within 55 minu
 tier, and the tier isn't `haiku/*`. Accepted → `SendMessage` it `orch: next work — brief <absolute path>` (the line `orch brief` printed, unchanged) instead of
 spawning. Refused → spawn fresh without `--reused`. A failed send → `orch return implementer --outcome failed`,
 then spawn fresh. Never reuse for a `visual:` step, a pilot, a parallel track or an escalation. Context growth is
-left to autocompaction.
+left to autocompaction. Every `--reused` spawn, of any role, also passes `--agent-id <id>`, the agent you send to:
+`orch usage wait` reads that agent's transcript.
 
 **The planner, plan reviewer, director and init resume by the same conditions** (`orch spawn <role> --reused …`; the
 brief line goes unchanged): a clerical planner revision (user feedback at the gate, a checker FAIL, a plan-reviewer
@@ -972,6 +983,7 @@ worktree and task directory plus the branch name.
 - Run implementers in parallel without `plan.md` declaring disjoint file sets; exceed a review-loop cap (§ Review loops: 3 code
   or security rounds at the same tier) without its raising rule; rely on live messaging for anything that must survive a crash.
 - Have a planner implement steps: every plan goes to fresh implementers.
+- `orch return` a role whose last notice says it is waiting on its own background work, before a CHECKIN says to.
 - Spawn without the pre-flight (`orch spawn`); treat `STALE`/`UNKNOWN` as safe; let a subagent run
   past `STOP`; poll usage on a timer while a wait is armed; arm `usage-watch.sh`; leave a `Monitor` armed past
   its subagent, or run one as a keep-alive (`sleep N; echo tick`) instead of a filter on a real process or log; claim a crash will auto-resume.

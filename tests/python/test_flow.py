@@ -1136,6 +1136,28 @@ class TestReuse(FlowBase):
         self.first()
         self.assertNotIn("reused", [r for r in self.journal() if r["kind"] == "spawn"][-1])
 
+    def test_a_reused_spawn_records_the_agent_id(self):
+        self.first()
+        argv, env = self.reuse("2026-03-01T10:20Z")
+        self.ok(*argv, "--agent-id", "a1e4c52b3c64b081d", env=env)
+        spawn = self.journal()[-1]
+        self.assertEqual((spawn["agent_id"], spawn["reused"]), ("a1e4c52b3c64b081d", True))
+
+    def test_a_bad_agent_id_exits_2_and_writes_nothing(self):
+        self.first()
+        before = self.snapshot()
+        for bad in ("../x", "", "abc12", "A1e4c52b3c64", "a1e4c52b3c64\n", "a" * 65):
+            argv, env = self.reuse("2026-03-01T10:20Z")
+            self.assertIn("--agent-id", self.refuse(2, *argv, "--agent-id", bad, env=env), repr(bad))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_a_spawn_without_agent_id_has_no_agent_id_key(self):
+        self.first()
+        argv, env = self.reuse("2026-03-01T10:20Z")
+        self.ok(*argv, env=env)
+        for rec in self.journal():
+            self.assertNotIn("agent_id", rec)
+
     def test_each_refusal_writes_nothing(self):
         cases = [("sonnet/high", "done", "2026-03-01T11:06Z", "sonnet/high", "idle"),
                  ("sonnet/high", "blocked", "2026-03-01T10:20Z", "sonnet/high", "returned blocked"),

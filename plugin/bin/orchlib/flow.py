@@ -19,6 +19,7 @@ from .paths import (OrchError, TEMPLATES_DIR, TaskLock, agent_key, append_bytes,
 ROLE_RE = re.compile(r"^[a-z][a-z0-9:_.-]*$")
 AGENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:_.-]*$")
 TIER_RE = re.compile(r"^[a-z0-9.-]+/[a-z0-9]+$")
+AGENT_ID_RE = re.compile(r"[a-z0-9]{6,64}")      # a subagent id, used with fullmatch
 USAGE_STATES = {0: "OK", 1: "WARN", 2: "STOP", 3: "STALE", 4: "UNKNOWN"}
 OUTCOMES = ("done", "blocked", "failed", "stopped")
 END_OUTCOMES = ("merged", "declined", "failed_merge", "abandoned", "handed_to_user")
@@ -202,6 +203,8 @@ def cmd_spawn(ns, extra):
         raise OrchError("bad role %r" % role, 1)
     if not AGENT_RE.match(ns.agent):
         raise OrchError("bad --agent %r" % ns.agent, 1)
+    if ns.agent_id is not None and not AGENT_ID_RE.fullmatch(ns.agent_id):
+        raise OrchError("bad --agent-id %r: it must be 6-64 lowercase letters and digits" % ns.agent_id, 2)
     if not TIER_RE.match(ns.tier):
         raise OrchError("--tier must look like sonnet/high, got %r" % ns.tier, 1)
     esc = ns.escalation if ns.escalation not in (None, "none") else None
@@ -279,6 +282,7 @@ def cmd_spawn(ns, extra):
                                  ("steps", ":=", json.dumps(steps)), ("usage_5h", ":=", json.dumps(u5)),
                                  ("usage_7d", ":=", json.dumps(u7))] + ([("head", "=", head)] if head else [])
                                  + ([("reused", ":=", "true")] if ns.reused else [])
+                                 + ([("agent_id", "=", ns.agent_id)] if ns.agent_id is not None else [])
                                  + ([("brief_mtime", ":=", json.dumps(brief_seen))] if brief_seen is not None else [])
                                  + ([("no_brief", "=", ns.no_brief.strip()[:200])] if ns.no_brief is not None and role in BRIEF_PREFIXES else [])
                                  + ([("basis", "=", basis[:tiers.BASIS_CLIP])] if basis else [])))
@@ -680,6 +684,9 @@ def register(add):
                          "check and journals WHY (the fallback when `orch brief` cannot be used)")
     sp.add_argument("--reused", action="store_true",
                     help="next work goes to the last implementer, code-reviewer or security-reviewer by SendMessage; refused unless its cache is still warm")
+    sp.add_argument("--agent-id", dest="agent_id", default=None, metavar="ID",
+                    help="the subagent id this spawn's work goes to (the one a --reused send goes to), recorded as agent_id on the spawn "
+                         "line so `orch usage wait` reads that agent's transcript directly")
 
     sp = add("return", cmd_return, "journal a subagent return and print what it left behind")
     sp.add_argument("role")
