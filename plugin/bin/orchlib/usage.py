@@ -1164,32 +1164,47 @@ def _log_activity(task_dir):
 # -- the harness's own record of a spawn (driver transcript notices, subagent files) -------------------------------
 # Claude Code writes a `queue-operation` `enqueue` line into the driver session's transcript for every task
 # notification: `Agent "..." finished` (or failed/stopped) or `... is waiting on its own background work`, with the
-# spawn's tool-use id. The subagent's own files sit under <transcript dir>/<sid>/subagents: `agent-<id>.meta.json`
-# (agentType, toolUseId) and `agent-<id>.jsonl` (its transcript). Internal formats: every miss reads "no signal".
+# subagent's id (<task-id>) and, mostly, the tool-use id of the call that started or resumed it; and one for the end
+# of every task a subagent itself started (a Monitor, a background Bash), with that tool call's id. The subagent's own
+# files sit under <transcript dir>/<sid>/subagents: `agent-<id>.meta.json` (agentType, toolUseId) and
+# `agent-<id>.jsonl` (its transcript). A role can be left "waiting" for good (a harness-forced hand-back ends its run
+# while only a Monitor is live, and that Monitor's end wakes nobody): the end of its own job with the transcript
+# untouched is `job-ended`. Internal formats: every miss reads "no signal".
 
 FINISHED_GRACE_MIN = 2   # a `finished` notice with no `orch return` this long after it -> CHECKIN final=finished
 HUNG_MIN = 20            # a running subagent whose transcript was not written for this long -> CHECKIN progress=hung
+JOB_GRACE_MIN = 2        # a waiting role whose own job ended this long ago and did not wake -> CHECKIN final=job-ended
+PARK_MAX_MIN = 360       # a final row is reported only after this long while the harness says `waiting`
+WAKE_SLACK = 5           # seconds: a transcript written this much later than the job's end means the role woke
 AGENT_BEFORE, AGENT_AFTER = 120, 600   # a candidate's first record lies in [spawn - 120 s, spawn + 600 s]
+AGENT_ID_PAT = '[a-z0-9]+'
 SID_RE = None
 TOOL_ID_RE = None
+TASK_ID_RE = None
 SUMMARY_RE = None
 
 
 class TranscriptTail(object):
-    """The task notifications of one driver transcript: {tool-use id: (epoch, 'finished'|'waiting')}, the latest
-    notice per id. Read from the last offset on (only complete lines); the file shrinking starts over."""
+    """The task notifications of one driver transcript: `latest` {tool-use id: (epoch, 'finished'|'waiting')} and
+    `by_task` {task id: same} hold the latest Agent notice per id; `ended` {tool-use id: epoch} holds the first end
+    notice of every other task. Read from the last offset on (only complete lines); the file shrinking starts over."""
 
     def __init__(self, path):
-        self.path, self.off, self.latest = path, 0, {}
+        self.path = path
+        self._reset()
+
+    def _reset(self):
+        self.off, self.latest, self.by_task, self.ended = 0, {}, {}, {}
 
     def update(self):
         import re
-        global TOOL_ID_RE, SUMMARY_RE
+        global TOOL_ID_RE, TASK_ID_RE, SUMMARY_RE
         TOOL_ID_RE = TOOL_ID_RE or re.compile(r'<tool-use-id>([^<\s]+)</tool-use-id>')
+        TASK_ID_RE = TASK_ID_RE or re.compile(r'<task-id>([^<\s]+)</task-id>')
         SUMMARY_RE = SUMMARY_RE or re.compile(r'<summary>(.*?)</summary>', re.S)
         try:
             if os.path.getsize(self.path) < self.off:
-                self.off, self.latest = 0, {}
+                self._reset()
             with open(self.path, 'rb') as fh:
                 fh.seek(self.off)
                 data = fh.read()
@@ -1200,20 +1215,30 @@ class TranscriptTail(object):
             return
         self.off += end
         for line in data[:end].split(b'\n'):
-            if b'"queue-operation"' not in line or b'<tool-use-id>' not in line:
+            if b'"queue-operation"' not in line:
                 continue
             try:
                 rec = json.loads(line.decode('utf-8', 'replace'))
                 c = rec.get('content')
-                if rec.get('type') != 'queue-operation' or rec.get('operation') != 'enqueue' or not isinstance(c, str):
+                if rec.get('type') != 'queue-operation' or rec.get('operation') != 'enqueue' \
+                        or not isinstance(c, str) or not c.startswith('<task-notification>'):
                     continue
-                tid, summ, t = TOOL_ID_RE.search(c), SUMMARY_RE.search(c), _ep(rec.get('timestamp'))
+                head = re.split(r'<(?:result|event)>', c, maxsplit=1)[0]   # a report or event text is not the header
+                tid, task = TOOL_ID_RE.search(head), TASK_ID_RE.search(head)
+                summ, t = SUMMARY_RE.search(head), _ep(rec.get('timestamp'))
             except (ValueError, AttributeError):
                 continue
-            if not (tid and summ and t is not None) or not summ.group(1).startswith('Agent "'):
+            if summ is None or t is None:
                 continue
-            waiting = summ.group(1).endswith('is waiting on its own background work')
-            self.latest[tid.group(1)] = (t, 'waiting' if waiting else 'finished')
+            if summ.group(1).startswith('Agent "'):
+                waiting = summ.group(1).endswith('is waiting on its own background work')
+                note = (t, 'waiting' if waiting else 'finished')
+                if tid:
+                    self.latest[tid.group(1)] = note
+                if task:
+                    self.by_task[task.group(1)] = note
+            elif tid:
+                self.ended.setdefault(tid.group(1), t)
 
 
 def _first_record_epoch(path):
@@ -1254,11 +1279,47 @@ def _pending_tool(path, tail=256 * 1024):
     return None
 
 
-def _find_agent(subdir, base, spawn_ts, cache, peers=()):
+def _own_tool_ids(path, cache):
+    """The ids of the `tool_use` blocks in a subagent transcript. Read from the last offset on (complete lines only);
+    the file shrinking starts over."""
+    off, ids = cache.setdefault('own', {}).get(path) or (0, set())
+    with open(path, 'rb') as fh:
+        if fh.seek(0, 2) < off:
+            off, ids = 0, set()
+        fh.seek(off)
+        data = fh.read()
+    end = data.rfind(b'\n') + 1
+    for line in data[:end].split(b'\n'):
+        if b'"tool_use"' not in line:
+            continue
+        try:
+            d = json.loads(line.decode('utf-8', 'replace'))
+            c = d['message']['content'] if d.get('type') == 'assistant' else []
+            ids.update(x['id'] for x in c if isinstance(x, dict) and x.get('type') == 'tool_use'
+                       and isinstance(x.get('id'), str))
+        except (ValueError, AttributeError, KeyError, TypeError):
+            continue
+    cache['own'][path] = (off + end, ids)
+    return ids
+
+
+def _find_agent(subdir, base, spawn_ts, cache, peers=(), agent_id=None):
     """-> (toolUseId, transcript path) of the subagent this spawn started, else None: the agentType is orch:<base>
     (or orch-<base>) and its first record lies within [-120 s, +600 s] of the spawn; nearest wins, a tie is no
     signal. `peers` = the journal times of the task's other open spawns of the same base (parallel tracks): a
-    candidate that also lies in one of their windows cannot be told apart, so it is no signal either."""
+    candidate that also lies in one of their windows cannot be told apart, so it is no signal either. With `agent_id`
+    (the spawn line's: a reused subagent) that agent's files are used directly, with no time window and no peers test;
+    its toolUseId may then be None."""
+    import re
+    if agent_id is not None:
+        if not isinstance(agent_id, str) or not re.fullmatch(AGENT_ID_PAT, agent_id):
+            return None
+        jl = os.path.join(subdir, 'agent-%s.jsonl' % agent_id)
+        d = _load_json(os.path.join(subdir, 'agent-%s.meta.json' % agent_id))
+        if d.get('agentType') not in ('orch:' + base, 'orch-' + base) or not os.path.isfile(jl):
+            return None
+        tid = d.get('toolUseId')
+        return (tid if isinstance(tid, str) else None), jl
     metas = cache.setdefault('meta', {})
     cands = []
     for meta in glob.glob(os.path.join(glob.escape(subdir), '*.meta.json')):
@@ -1283,9 +1344,10 @@ def _find_agent(subdir, base, spawn_ts, cache, peers=()):
     return cands[0][1], cands[0][2]
 
 
-def _harness_state(home, sid, role, spawn_ts, cache, peers=()):
+def _harness_state(home, sid, role, spawn_ts, cache, peers=(), agent_id=None):
     import re
     global SID_RE
+    cache.setdefault('parked', {}).pop(role, None)
     SID_RE = SID_RE or re.compile(r'^[A-Za-z0-9_.-]+$')
     if not sid or not SID_RE.match(sid) or spawn_ts is None:
         return None, None
@@ -1295,49 +1357,78 @@ def _harness_state(home, sid, role, spawn_ts, cache, peers=()):
         tp = cache['sid_path'] = hits[0] if len(hits) == 1 else None
     if not tp:
         return None, None
-    agent = _find_agent(os.path.join(os.path.dirname(tp), sid, 'subagents'), role.split(':')[0], spawn_ts, cache, peers)
+    agent = _find_agent(os.path.join(os.path.dirname(tp), sid, 'subagents'), role.split(':')[0], spawn_ts, cache, peers,
+                        agent_id)
     if not agent:
         return None, None
     tail = cache.setdefault('tails', {}).get(tp)
     if tail is None:
         tail = cache['tails'][tp] = TranscriptTail(tp)
     tail.update()
-    note = tail.latest.get(agent[0])
+    tid, jl = agent
+    aid = os.path.basename(jl)[len('agent-'):-len('.jsonl')]
+    notes = [n for n in (tail.latest.get(tid), tail.by_task.get(aid)) if n]
+    note = max(notes, key=lambda n: n[0]) if notes else None
+    if note and agent_id is not None:
+        # a reused agent has notices of its earlier work: none from before the spawn's minute, nor one of that minute
+        # that its transcript was written after
+        if note[0] < spawn_ts - 59 or (note[0] <= spawn_ts and os.path.getmtime(jl) > note[0] + WAKE_SLACK):
+            note = None
     if note and note[0] >= spawn_ts - AGENT_BEFORE:
-        return note[1], note[0]
-    pending = _pending_tool(agent[1])
+        if note[1] == 'finished':
+            return note[1], note[0]
+        cache['parked'][role] = (aid, note[0])
+        later = {i: t for i, t in tail.ended.items() if t > note[0]}
+        ends = [later[i] for i in _own_tool_ids(jl, cache) if i in later] if later else []
+        if not ends:
+            return 'waiting', note[0]
+        if os.path.getmtime(jl) <= min(ends) + WAKE_SLACK:
+            return 'job-ended', min(ends)
+    pending = _pending_tool(jl)
     if pending is None:
         return None, None
     try:
-        return ('busy' if pending else 'running'), os.path.getmtime(agent[1])
+        return ('busy' if pending else 'running'), os.path.getmtime(jl)
     except OSError:
         return None, None
 
 
-def harness_state(home, sid, role, spawn_ts, cache, peers=()):
-    """-> ('finished'|'waiting'|'running'|'busy'|None, since_ts) for the spawn of `role` journaled at `spawn_ts`: what
-    the harness's task notice for it says (since = the notice's time); with no notice 'running' (since = the subagent
-    transcript's last write) or 'busy' (the same, but its last record is a tool call still waiting for its result:
-    a long command or a permission prompt, never hung); (None, None) when it cannot tell, and when `peers` (the
-    journal times of other open spawns of the same base role) leave the subagent ambiguous. `cache` (a dict the
-    caller keeps) holds the incremental transcript reads. Never raises."""
+def harness_state(home, sid, role, spawn_ts, cache, peers=(), agent_id=None):
+    """-> ('finished'|'waiting'|'job-ended'|'running'|'busy'|None, since_ts) for the spawn of `role` journaled at
+    `spawn_ts`: what the newest task notice for its subagent says (since = the notice's time). A `waiting` notice with
+    a later end of one of the agent's own tasks, and its transcript not written since (WAKE_SLACK), is 'job-ended'
+    (since = that end). With no notice, or once the transcript was written after that end (the role woke): 'running'
+    (since = the transcript's last write) or 'busy' (the same, but its last record is a tool call still waiting for its
+    result: a long command or a permission prompt, never hung). (None, None) when it cannot tell, and when `peers` (the
+    journal times of other open spawns of the same base role) leave the subagent ambiguous. `agent_id` (the spawn line's)
+    names the subagent directly. `cache` (a dict the caller keeps) holds the incremental transcript reads and, in
+    cache['parked'][role], (agent id, waiting notice time) while the state is `waiting` or comes after it. Never
+    raises."""
     try:
-        return _harness_state(home, sid, role, spawn_ts, cache, peers)
+        return _harness_state(home, sid, role, spawn_ts, cache, peers, agent_id)
     except Exception:
         return None, None
 
 
-def due_checkin(task_dir, now, stamps, harness=None):
-    """-> (role, silent_min, interval_min, spawn_id, n, final, hung) for the earliest overdue open spawn, else None;
-    `final` is the row's state when it is done/blocked/failed (no `orch return` followed), else None.
-    `harness(role, spawn_epoch, peers)` -> (state, since) (see harness_state), when given: an in_progress row whose spawn the
-    harness reports `finished` FINISHED_GRACE_MIN ago with no `orch return` yields final='finished' (once per spawn,
-    outside the ladder); a `running` one whose subagent transcript is HUNG_MIN old yields hung=True (once per spawn,
-    one of the ladder's check-ins, ahead of its time). A `waiting` notice yields neither.
+def due_checkin(task_dir, now, stamps, harness=None, parked=None):
+    """-> (role, silent_min, interval_min, spawn_id, n, final, hung, waiting, job) for the earliest overdue open spawn,
+    else None; `final` is the row's state when it is done/blocked/failed (no `orch return` followed), 'finished' or
+    'job-ended' (below), else None; `waiting` is True for an in_progress ladder check-in of a spawn the harness reports
+    waiting; `job` is parked[role] = (agent id, waiting notice time) for final='job-ended', else None.
+    `harness(role, spawn_epoch, peers, agent_id)` -> (state, since) (see harness_state), when given (`agent_id` is the
+    spawn line's), and `parked`, the dict it fills (harness_state's cache['parked']):
+    - an in_progress row whose spawn the harness reports `finished` FINISHED_GRACE_MIN ago with no `orch return` yields
+      final='finished' (once per spawn, outside the ladder);
+    - a row (in_progress or final) reported `job-ended` JOB_GRACE_MIN ago yields final='job-ended' (once per spawn and
+      waiting notice, outside the ladder);
+    - a final row is not reported while the harness says `waiting`, until PARK_MAX_MIN after the notice;
+    - an in_progress `running` one whose subagent transcript is HUNG_MIN old yields hung=True (once per spawn, one of
+      the ladder's check-ins, ahead of its time).
     A row is due only if `in_progress` (or final, see below) AND its role's latest journal `spawn` comes after its
     latest `return`. A final row is reported once, FINAL_FIRST_MIN minutes after it went final, whatever in_progress
     CHECKINs the spawn had before and outside their limit; the stamp's `final` flag stops a second one. A `waiting`
-    row never is.
+    row never is. The stamp keys `finished`, `final` and `job_ended` are separate; a stamp written without `finished`
+    reads its `final` as both.
     Activity = spawn, the role's log.md lines, its row timestamp, journal `checkin`s since the spawn;
     the ladder base also counts this key's CHECKIN stamp, so a re-armed wait can't re-fire at once."""
     from . import flow
@@ -1368,22 +1459,29 @@ def due_checkin(task_dir, now, stamps, harness=None):
             stamp = {}
         n = max(len(jci), int(stamp.get('n') or 0))
         final = row.get('state') if row.get('state') in FINAL_STATES else None
-        if final and stamp.get('final'):
-            continue
         peers = [p for p in (_min_ts(journal[i].get('ts')) for r, i in open_idx.items()
                              if r != role and r.split(':')[0] == role.split(':')[0]) if p is not None] if harness else ()
-        state, since = harness(role, t_spawn, peers) if harness and not final else (None, None)
-        if state == 'finished' and not stamp.get('final'):
+        state, since = harness(role, t_spawn, peers, journal[i_s].get('agent_id')) if harness else (None, None)
+        if state == 'finished' and not final and not stamp.get('finished', stamp.get('final')):
             due = since + FINISHED_GRACE_MIN * 60
             if now >= due and (best is None or due < best[0]):
-                best = (due, role, int((now - since) // 60), FINISHED_GRACE_MIN, spawn_id, n, 'finished', False)
+                best = (due, role, int((now - since) // 60), FINISHED_GRACE_MIN, spawn_id, n, 'finished', False,
+                        False, None)
+            continue
+        job = parked.get(role) if state == 'job-ended' and parked else None
+        if job and stamp.get('job_ended') != job[1]:
+            due = since + JOB_GRACE_MIN * 60
+            if now >= due and (best is None or due < best[0]):
+                best = (due, role, int((now - since) // 60), JOB_GRACE_MIN, spawn_id, n, 'job-ended', False, False, job)
+            continue
+        if final and (stamp.get('final') or (state == 'waiting' and now < since + PARK_MAX_MIN * 60)):
             continue
         if not final and n >= len(CHECKIN_LADDER):
             continue
-        if state == 'running' and not stamp.get('hung'):
+        if state == 'running' and not final and not stamp.get('hung'):
             due = since + HUNG_MIN * 60
             if now >= due and (best is None or due < best[0]):
-                best = (due, role, int((now - since) // 60), HUNG_MIN, spawn_id, n + 1, None, True)
+                best = (due, role, int((now - since) // 60), HUNG_MIN, spawn_id, n + 1, None, True, False, None)
             if now >= due:
                 continue
         acts = [t_spawn] + jci
@@ -1397,7 +1495,8 @@ def due_checkin(task_dir, now, stamps, harness=None):
         minutes = FINAL_FIRST_MIN if final else CHECKIN_LADDER[n]
         interval = minutes * 60
         if now >= base + interval and (best is None or base + interval < best[0]):
-            best = (base + interval, role, int((now - last_act) // 60), minutes, spawn_id, n if final else n + 1, final, False)
+            best = (base + interval, role, int((now - last_act) // 60), minutes, spawn_id, n if final else n + 1, final, False,
+                    state == 'waiting' and not final, None)
     return best[1:] if best else None
 
 
@@ -1606,7 +1705,7 @@ class Wait:
         except (IndexError, ValueError, KeyError, AttributeError):
             return None
 
-    def _harness(self, role, t_spawn, peers=()):
+    def _harness(self, role, t_spawn, peers=(), agent_id=None):
         """harness_state for this task's spawn of `role`: the session is the wait's own, else status.md's
         `driver_session`."""
         sid = self.sid
@@ -1617,20 +1716,25 @@ class Wait:
                 sid = v.split()[0] if v else None
             except Exception:
                 sid = None
-        return harness_state(self.home or home_dir(), sid, role, t_spawn, self._hcache, peers)
+        return harness_state(self.home or home_dir(), sid, role, t_spawn, self._hcache, peers, agent_id)
 
     def _checkin(self, now):
         path = os.path.join(self.state, 'checkin-%s.json' % self.key)
         stamps = _load_json(path)
-        c = due_checkin(self.task_dir, now, stamps, self._harness)
+        c = due_checkin(self.task_dir, now, stamps, self._harness, self._hcache.setdefault('parked', {}))
         if not c:
             return None
-        role, silent, interval, spawn_id, n, final, hung = c
+        role, silent, interval, spawn_id, n, final, hung, waiting, job = c
         prev = stamps.get(role) if isinstance(stamps.get(role), dict) else {}
         if prev.get('spawn') != spawn_id:
             prev = {}
-        stamp = {'spawn': spawn_id, 'n': n, 'last': now, 'final': bool(final) or bool(prev.get('final')),
+        stamp = {'spawn': spawn_id, 'n': n, 'last': now, 'final': final in FINAL_STATES or bool(prev.get('final')),
+                 'finished': final == 'finished' or bool(prev.get('finished', prev.get('final'))),
                  'hung': hung or bool(prev.get('hung'))}
+        if job:
+            stamp['job_ended'] = job[1]
+        elif 'job_ended' in prev:
+            stamp['job_ended'] = prev['job_ended']
         progress = streak = None
         if final or hung:       # a final row reports the row, a hung spawn the harness: the baseline stays as it was
             stamp.update((k, prev[k]) for k in ('head', 'out', 'log_n', 'none_streak') if k in prev)
@@ -1638,10 +1742,12 @@ class Wait:
                 progress, streak = 'hung', prev.get('none_streak') if isinstance(prev.get('none_streak'), int) else 0
         else:
             progress, fields, streak = progress_since(self.task_dir, prev, self._spawn_head(spawn_id), role)
+            if waiting:     # waiting on its own job counts as progress: the streak is left as it was
+                progress, streak = 'waiting', prev.get('none_streak') if isinstance(prev.get('none_streak'), int) else 0
             stamp.update(fields, none_streak=streak)
         stamps[role] = stamp
         _write_atomic(path, json.dumps(stamps, sort_keys=True))
-        return role, silent, interval, final, progress, streak
+        return role, silent, interval, final, progress, streak, job and job[0]
 
     def _refresh(self, e, now):
         if not self.refresh or not self.sid:
@@ -1749,6 +1855,8 @@ class Wait:
                     c = self._checkin(now)
                     if c:
                         extra = {'final': c[3]} if c[3] else {'progress': c[4], 'none_streak': c[5]}
+                        if c[6]:
+                            extra['agent'] = c[6]
                         return 11, self.line('CHECKIN', e, role=c[0], silent_min=c[1], interval=c[2], **extra)
                 if self._refresh(e, now):
                     return 12, self.line('REFRESH', e)

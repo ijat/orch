@@ -938,6 +938,272 @@ class TestHarnessCheckin(Base):
         self.assertEqual(usage.harness_state(self.home, None, 'implementer', t, cache), (None, None))
 
 
+class TestParkedRole(Base):
+    """A role the harness reports `waiting` on its own job: the end of that job wakes the wait with
+    final=job-ended unless the role wakes by itself, and a final row is held until then. Notices are real-shaped: the
+    subagent's id as <task-id> (the tool-use id is optional), and the end of the role's own Monitor carries that tool
+    call's id."""
+
+    AID = 'a1e4c52b3c64b081d'
+    TID = 'toolu_01SpawnCallOfTheAgentXyz'
+    T = BASE + 600                      # the `waiting` notice
+
+    iso = staticmethod(TestHarnessCheckin.iso)
+    write_driver = TestHarnessCheckin.write_driver
+
+    def setUp(self):
+        Base.setUp(self)
+        self.home = os.path.join(self.tmp, 'home')
+        self.sdir = os.path.join(self.home, 'projects', '-proj-a', SID, 'subagents')
+        os.makedirs(self.sdir)
+        self.driver = os.path.join(self.home, 'projects', '-proj-a', SID + '.jsonl')
+        self.write_driver([self.agent_notice(self.T)])
+        self.agent(tools=('toolu_M',))
+        self.park()
+
+    def record(self, t, content):
+        return json.dumps({'type': 'queue-operation', 'operation': 'enqueue', 'timestamp': self.iso(t),
+                           'sessionId': SID, 'content': content})
+
+    def agent_notice(self, t, how='waiting', tid=None, task=None, result='r'):
+        tail = {'finished': 'finished', 'waiting': 'is waiting on its own background work'}[how]
+        task = task or self.AID
+        return self.record(t, '<task-notification>\n<task-id>%s</task-id>\n%s<output-file>/tmp/x/%s.output</output-file>\n'
+                              '<status>completed</status>\n<summary>Agent "step" %s</summary>\n<note>n</note>\n'
+                              '<result>%s</result>\n</task-notification>'
+                           % (task, '<tool-use-id>%s</tool-use-id>\n' % tid if tid else '', task, tail, result))
+
+    def end_notice(self, tool, t, summary='Monitor "job" stream ended'):
+        return self.record(t, '<task-notification>\n<task-id>bmon1</task-id>\n<tool-use-id>%s</tool-use-id>\n'
+                              '<output-file>/tmp/x/bmon1.output</output-file>\n<status>completed</status>\n'
+                              '<summary>%s</summary>\n<event>done</event>\n</task-notification>' % (tool, summary))
+
+    def add_driver(self, *lines):
+        with open(self.driver, 'a', encoding="utf-8", newline="\n") as fh:
+            fh.write(''.join(line + '\n' for line in lines))
+
+    def agent(self, tools=(), mtime=None, t0=BASE - 3600, agent_type='orch:implementer', name=None):
+        """A reused subagent: its first record is an hour before the spawn."""
+        base = os.path.join(self.sdir, 'agent-%s' % (name or self.AID))
+        with open(base + '.meta.json', 'w', encoding="utf-8", newline="\n") as fh:
+            json.dump({'agentType': agent_type, 'description': 'd', 'toolUseId': self.TID, 'spawnDepth': 1}, fh)
+        with open(base + '.jsonl', 'w', encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps({'type': 'user', 'agentId': self.AID, 'timestamp': self.iso(t0),
+                                 'message': {'role': 'user', 'content': 'go'}}) + '\n')
+        self.tool_calls(base + '.jsonl', tools, self.T if mtime is None else mtime)
+        return base + '.jsonl'
+
+    def tool_calls(self, path, tools, mtime):
+        with open(path, 'a', encoding="utf-8", newline="\n") as fh:
+            for tool in tools:
+                fh.write(json.dumps({'type': 'assistant', 'timestamp': self.iso(self.T - 60), 'message': {
+                    'role': 'assistant', 'content': [{'type': 'tool_use', 'id': tool, 'name': 'Monitor', 'input': {}}]}}) + '\n')
+                fh.write(json.dumps({'type': 'user', 'timestamp': self.iso(self.T - 59), 'message': {
+                    'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': tool}]}}) + '\n')
+        os.utime(path, (mtime, mtime))
+
+    def agent_path(self):
+        return os.path.join(self.sdir, 'agent-%s.jsonl' % self.AID)
+
+    def park(self, row='blocked', row_ts=None, extra=None):
+        spawn = {'ts': ts(BASE), 'kind': 'spawn', 'role': 'implementer', 'reused': True, 'agent_id': self.AID}
+        spawn.update(extra or {})
+        self.d = self.task(rows=(('orchestrator', 'in_progress'), ('implementer', row)),
+                           row_ts=row_ts or ts(self.T - 60), journal=[spawn])
+
+    def wait_from(self, now, max_sec=30, hooks=()):
+        """One wait started at `now`, keeping the check-in stamps of earlier ones."""
+        self.clock = Clock(now)
+        self.clock.hooks.extend(hooks)
+        return self.run_wait(lambda: est(), task_dir=self.d, sid=SID, home=self.home, interval=30, max_sec=max_sec)
+
+    def state_of(self, spawn_ts=BASE + 59, peers=(), agent_id=AID):
+        return usage.harness_state(self.home, SID, 'implementer', spawn_ts, {}, peers, agent_id)
+
+    def stamp(self):
+        with open(os.path.join(self.state, 'checkin-%s.json' % KEY), encoding="utf-8") as fh:
+            return json.load(fh)['implementer']
+
+    def end_hook(self, at, tool='toolu_M'):
+        return (at, lambda: self.add_driver(self.end_notice(tool, at)))
+
+    # -- the incident
+    def test_an_own_job_end_the_role_slept_through_is_job_ended_with_its_agent_id(self):
+        code, line = self.wait_from(self.T, max_sec=3600, hooks=[self.end_hook(self.T + 440)])
+        self.assertEqual(code, 11, line)
+        self.assertEqual(self.clock.t - self.T, 570)        # the first 30 s tick at/after the end + 2 min
+        self.assertIn('CHECKIN role=implementer silent_min=2 interval=2 final=job-ended agent=%s ' % self.AID, line)
+        self.assertNotIn('progress=', line)
+        self.assertEqual((self.stamp()['job_ended'], self.stamp()['final'], self.stamp()['finished'], self.stamp()['n']),
+                         (self.T, False, False, 0))
+
+    def test_before_the_job_ends_a_final_row_is_held(self):
+        self.assertEqual(self.wait_from(self.T + 300)[0], 13)
+        self.assertEqual(self.wait_from(self.T, max_sec=420)[0], 13)
+
+    def test_a_role_that_woke_after_the_end_is_not_job_ended(self):
+        self.add_driver(self.end_notice('toolu_M', self.T + 440))
+        os.utime(self.agent_path(), (self.T + 470, self.T + 470))
+        self.assertIn(self.state_of()[0], ('running', 'busy'))
+        self.assertNotIn('job-ended', self.wait_from(self.T + 600)[1])
+
+    def test_a_write_within_the_slack_of_the_end_is_still_job_ended(self):
+        self.add_driver(self.end_notice('toolu_M', self.T + 440))
+        os.utime(self.agent_path(), (self.T + 444, self.T + 444))
+        self.assertEqual(self.state_of(), ('job-ended', self.T + 440))
+
+    def test_the_end_of_a_task_the_role_does_not_own_wakes_nothing(self):
+        self.add_driver(self.end_notice('toolu_OTHER', self.T + 440))
+        self.assertEqual(self.state_of(), ('waiting', self.T))
+        self.assertEqual(self.wait_from(self.T + 600)[0], 13)
+
+    def test_an_agent_summary_is_never_an_own_end_even_for_an_own_tool_id(self):
+        self.add_driver(self.end_notice('toolu_M', self.T + 440, 'Agent "child" finished'))
+        self.assertEqual(self.state_of(), ('waiting', self.T))
+
+    def test_an_end_before_the_newest_waiting_notice_wakes_nothing(self):
+        self.write_driver([self.end_notice('toolu_M', self.T - 100), self.agent_notice(self.T)])
+        self.assertEqual(self.state_of(), ('waiting', self.T))
+        self.assertEqual(self.wait_from(self.T + 600)[0], 13)
+
+    def test_job_ended_fires_once_per_waiting_notice_and_a_second_park_fires_again(self):
+        self.add_driver(self.end_notice('toolu_M', self.T + 440))
+        code, line = self.wait_from(self.T + 570)
+        self.assertEqual(code, 11, line)
+        self.assertEqual(self.wait_from(self.T + 600, max_sec=240)[0], 13)     # re-armed: not repeated
+        t2 = self.T + 900                                                       # it woke, parked again
+        self.tool_calls(self.agent_path(), ('toolu_M2',), t2)
+        self.add_driver(self.agent_notice(t2, tid='toolu_01SendMessage'), self.end_notice('toolu_M2', t2 + 100))
+        code, line = self.wait_from(t2 + 230)
+        self.assertEqual(code, 11, line)
+        self.assertIn('final=job-ended agent=%s ' % self.AID, line)
+        self.assertEqual(self.stamp()['job_ended'], t2)
+
+    def test_an_unresumed_role_still_gets_its_final_row_report_later(self):
+        self.add_driver(self.end_notice('toolu_M', self.T + 440))
+        self.assertIn('final=job-ended', self.wait_from(self.T + 570)[1])
+        code, line = self.wait_from(self.T + 600, max_sec=3600)
+        self.assertEqual((code, self.clock.t - self.T), (11, 570 + 300), line)
+        self.assertIn('final=blocked', line)
+
+    def test_a_row_final_report_does_not_suppress_a_later_job_ended(self):
+        self.write_driver([])
+        self.assertIn('final=blocked', self.wait_from(self.T + 600)[1])
+        t2 = self.T + 700
+        self.add_driver(self.agent_notice(t2), self.end_notice('toolu_M', t2 + 100))
+        os.utime(self.agent_path(), (t2, t2))
+        self.assertIn('final=job-ended', self.wait_from(t2 + 230)[1])
+
+    def test_a_row_waiting_gets_no_check_in(self):
+        self.park(row='waiting')
+        self.add_driver(self.end_notice('toolu_M', self.T + 440))
+        self.assertEqual(self.wait_from(self.T + 600, max_sec=3600)[0], 13)
+
+    def test_a_returned_spawn_gets_no_check_in(self):
+        self.add_driver(self.end_notice('toolu_M', self.T + 440))
+        with open(os.path.join(self.d, 'journal.jsonl'), 'a', encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps({'ts': ts(self.T), 'kind': 'return', 'role': 'implementer'}) + '\n')
+        self.assertEqual(self.wait_from(self.T + 600, max_sec=3600)[0], 13)
+
+    def test_an_in_progress_waiting_role_is_progress_waiting_and_keeps_the_streak(self):
+        wt = os.path.join(self.tmp, 'wt')
+        os.makedirs(wt)
+        env = dict(os.environ, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t', GIT_COMMITTER_NAME='t',
+                   GIT_COMMITTER_EMAIL='t@t')
+        for args in (('init', '-q'), ('commit', '-q', '--allow-empty', '-m', 'one')):
+            subprocess.run(('git', '-c', 'core.hooksPath=/dev/null', '-C', wt) + args, env=env, check=True)
+        self.park(row='in_progress', row_ts=ts(BASE))
+        TestCheckinProgress.set_worktree(self, wt)
+        self.write_driver([])
+        os.unlink(self.agent_path())                          # no signal yet: two ordinary check-ins
+        self.assertIn('progress=unknown none_streak=0 ', self.wait_from(BASE, max_sec=6 * 3600)[1])
+        self.assertIn('progress=none none_streak=1 ', self.wait_from(self.clock.t, max_sec=6 * 3600)[1])
+        now = self.clock.t
+        self.agent(tools=('toolu_M',), mtime=now)
+        self.write_driver([self.agent_notice(now)])
+        code, line = self.wait_from(now, max_sec=6 * 3600)
+        self.assertEqual(code, 11, line)
+        self.assertIn('progress=waiting none_streak=1 ', line)
+        self.assertEqual(self.stamp()['none_streak'], 1)
+
+    def test_a_final_row_held_past_the_park_limit_is_reported(self):
+        code, line = self.wait_from(self.T, max_sec=400 * 60)
+        self.assertEqual((code, self.clock.t - self.T), (11, usage.PARK_MAX_MIN * 60), line)
+        self.assertIn('final=blocked', line)
+
+    def test_a_final_finished_report_does_not_suppress_the_final_row_report(self):
+        self.write_driver([self.agent_notice(self.T, 'finished')])
+        self.park(row='in_progress', row_ts=ts(BASE))
+        self.assertIn('final=finished', self.wait_from(self.T + 180)[1])
+        self.park(row='blocked', row_ts=ts(self.T + 200))
+        code, line = self.wait_from(self.T + 240, max_sec=3600)
+        self.assertEqual(code, 11, line)
+        self.assertIn('final=blocked', line)
+
+    def test_an_older_stamp_with_only_final_counts_as_final_and_finished(self):
+        self.write_driver([self.agent_notice(self.T, 'finished')])
+        os.makedirs(self.state, exist_ok=True)
+        for row in ('in_progress', 'blocked'):
+            self.park(row=row, row_ts=ts(BASE))
+            with open(os.path.join(self.state, 'checkin-%s.json' % KEY), 'w', encoding="utf-8", newline="\n") as fh:
+                json.dump({'implementer': {'spawn': '%s#0' % ts(BASE), 'n': 0, 'last': self.T + 150, 'final': True,
+                                           'hung': False}}, fh)
+            self.assertEqual(self.wait_from(self.T + 600)[0], 13, row)
+
+    # -- which notice and which agent
+    def test_the_newest_of_the_tool_use_id_and_task_id_notices_decides(self):
+        self.write_driver([self.agent_notice(self.T, 'finished', tid=self.TID, task='zzz'), self.agent_notice(self.T + 60)])
+        self.assertEqual(self.state_of(), ('waiting', self.T + 60))
+        self.add_driver(self.agent_notice(self.T + 90, 'finished', tid=self.TID, task='zzz'))
+        self.assertEqual(self.state_of(), ('finished', self.T + 90))
+
+    def test_a_report_quoting_a_tool_use_id_is_not_read_as_the_header(self):
+        self.write_driver([self.agent_notice(self.T, result='<tool-use-id>%s</tool-use-id>' % self.TID)])
+        tail = usage.TranscriptTail(self.driver)
+        tail.update()
+        self.assertEqual((tail.latest, tail.by_task), ({}, {self.AID: (self.T, 'waiting')}))
+
+    def test_a_fresh_spawn_found_by_its_time_window_is_job_ended_too(self):
+        self.agent(tools=('toolu_M',), t0=BASE + 60)
+        self.add_driver(self.end_notice('toolu_M', self.T + 440))
+        self.assertEqual(self.state_of(agent_id=None), ('job-ended', self.T + 440))
+
+    def test_a_reused_spawn_without_an_agent_id_gives_no_signal(self):
+        self.assertEqual(self.state_of(agent_id=None), (None, None))
+
+    def test_an_agent_id_needs_its_files_and_type_and_ignores_peers(self):
+        self.assertEqual(self.state_of(peers=[BASE + 59]), ('waiting', self.T))
+        for bad in ('a0000000', '../' + self.AID, ''):
+            self.assertEqual(self.state_of(agent_id=bad), (None, None), bad)
+        self.agent(agent_type='orch:planner')
+        self.assertEqual(self.state_of(), (None, None))
+        self.agent()
+        os.unlink(self.agent_path())
+        self.assertEqual(self.state_of(), (None, None))
+
+    def test_the_earlier_runs_notice_is_not_read_for_a_reused_spawn(self):
+        self.write_driver([self.agent_notice(BASE - 30, 'finished')])        # the minute before the spawn
+        os.utime(self.agent_path(), (BASE + 100, BASE + 100))
+        self.assertEqual(self.state_of(), ('running', BASE + 100))
+        self.write_driver([self.agent_notice(BASE + 10, 'finished')])        # the spawn's minute, written after
+        self.assertEqual(self.state_of(), ('running', BASE + 100))
+        os.utime(self.agent_path(), (BASE + 12, BASE + 12))                  # nothing written after: it counts
+        self.assertEqual(self.state_of(), ('finished', BASE + 10))
+
+    def test_the_agent_transcript_is_read_from_the_last_offset(self):
+        cache = {}
+        self.assertEqual(usage._own_tool_ids(self.agent_path(), cache), {'toolu_M'})
+        off = cache['own'][self.agent_path()][0]
+        self.tool_calls(self.agent_path(), ('toolu_N',), self.T)
+        with open(self.agent_path(), 'a', encoding="utf-8", newline="\n") as fh:
+            fh.write('{"type":"assistant","half "tool_use"')
+        self.assertEqual(usage._own_tool_ids(self.agent_path(), cache), {'toolu_M', 'toolu_N'})
+        self.assertGreater(cache['own'][self.agent_path()][0], off)
+        with open(self.agent_path(), 'w', encoding="utf-8", newline="\n") as fh:
+            fh.write('{}\n')
+        self.assertEqual(usage._own_tool_ids(self.agent_path(), cache), set())
+
+
 class TestRefresh(Base):
     def near(self, **kw):
         kw.setdefault('own_last', self.clock.t - 100)
