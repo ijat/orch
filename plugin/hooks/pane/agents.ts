@@ -294,7 +294,7 @@ export function checkAskArgv(repo: string, target: CheckTarget, me: string, wind
   if (!isPath(repo, windows) || !isUuid(me)) return null
   const ok = (target.flag === '--agent' && isAgentId(target.value)) || (target.flag === '--session' && isUuid(target.value))
   if (!ok || !ACTIONS.includes(target.action)) return null
-  return [PA, 'check', 'ask', repo, '--for', target.action, target.flag, target.value, '--caller', me, '--json']
+  return [PA, 'check', 'ask', repo, '--for', target.action, target.flag, target.value, '--caller', me, '--no-result', '--json']
 }
 
 // The one place a `check override` argv is built; its one caller is the `Go ahead anyway` button's press (step 4).

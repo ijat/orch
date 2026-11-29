@@ -50,9 +50,9 @@ class CheckBase(Facts):
         self.session(ASKER, self.repo, "asker")    # left out of its own check; session files exist
         self.mode(ASKER)
 
-    def ask(self, action="merge", flag="--branch", value="feat", caller=ASKER, code=0):
+    def ask(self, action="merge", flag="--branch", value="feat", caller=ASKER, code=0, no_result=False):
         rc, out, err = self.run_orch("project-agents", "check", "ask", self.repo, "--for", action, flag, value,
-                                     "--caller", caller, "--json")
+                                     "--caller", caller, *(["--no-result"] if no_result else []), "--json")
         self.assertEqual(rc, code, "%s%s" % (out, err))
         return json.loads(out) if rc == 0 else err
 
@@ -115,6 +115,55 @@ class Settlement(CheckBase):
         self.listed()
         self.poll(ASKER)
         self.assertEqual(len(self.messages(ASKER)), 1)
+
+    def test_no_result_clear_by_reply_sends_no_check_result(self):
+        """D18: a pane ask (--no-result) stores `result: false`; its settle queues no check-result for the asker."""
+        self.merge_scene(S1)
+        got = self.ask(no_result=True)
+        self.assertEqual((got["state"], got["result"]), ("open", False))
+        self.assertIs(self.stored(got["id"])["result"], False)
+        self.assertEqual(len(self.messages(S1, "check")), 1)    # the asked session is asked all the same
+        self.assertEqual(self.reply(got["id"], "ok", S1), {"id": got["id"], "state": "clear"})
+        self.assertEqual(self.messages(ASKER), [])
+        self.listed()
+        self.poll(ASKER)
+        self.assertEqual(self.messages(ASKER), [])
+        self.assertEqual(self.stored(got["id"])["state"], "clear")
+
+    def no_result_timeout(self, route):
+        self.merge_scene(S1)
+        got = self.ask(no_result=True)
+        before = len(store.read_notices(ASKER))
+        self.t += 301
+        if route == "poll":
+            self.assertEqual(self.poll(ASKER)["inbox"], [])
+        else:
+            self.assertEqual([c["state"] for c in self.listed()["checks"] if c["id"] == got["id"]], ["clash"])
+        self.assertEqual(self.stored(got["id"])["state"], "clash")
+        self.assertEqual(self.messages(ASKER), [])
+        notices = store.read_notices(ASKER)
+        self.assertEqual(len(notices), before + 1)    # one `check` notice for the asker's roots
+        self.assertEqual(notices[-1]["kind"], "check")
+        self.assertIn("clash", notices[-1]["text"])
+
+    def test_no_result_timeout_by_the_askers_poll_is_clash_with_the_notice_and_no_message(self):
+        self.no_result_timeout("poll")
+
+    def test_no_result_timeout_by_check_list_is_clash_with_the_notice_and_no_message(self):
+        self.no_result_timeout("list")
+
+    def test_a_check_without_result_is_valid_and_sends_one(self):
+        self.merge_scene(S1)
+        got = self.ask()
+        self.assertNotIn("result", got)    # a model's ask leaves the key out
+        self.assertEqual(self.reply(got["id"], "ok", S1)["state"], "clear")
+        self.assertEqual(len(self.messages(ASKER, "check-result")), 1)
+
+    def test_no_result_when_nobody_is_asked_sends_nothing_either_way(self):
+        self.merge_scene()
+        for flag in (False, True):
+            self.assertEqual(self.ask(no_result=flag)["state"], "clear")
+        self.assertEqual(self.messages(ASKER), [])
 
     def test_one_wait_is_clash_at_once_and_a_later_ok_is_refused(self):
         self.merge_scene(S1, S2)
@@ -826,6 +875,19 @@ class Reader(CheckBase):
         del rec["overridden_by"]
         self.put(got["id"], json.dumps(rec).encode("utf-8"))
         self.assertIsNone(self.stored(got["id"]))
+
+    def test_result_is_a_boolean_or_the_check_is_unusable(self):
+        got, data = self.made()
+        for value in ("no", 1, 0, None, [], {}):
+            rec = json.loads(data)
+            rec["result"] = value
+            self.put(got["id"], json.dumps(rec).encode("utf-8"))
+            self.assertIsNone(self.stored(got["id"]), repr(value))
+        for value in (True, False):
+            rec = json.loads(data)
+            rec["result"] = value
+            self.put(got["id"], json.dumps(rec).encode("utf-8"))
+            self.assertIsNotNone(self.stored(got["id"]), repr(value))
 
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_a_link_instead_of_a_file(self):

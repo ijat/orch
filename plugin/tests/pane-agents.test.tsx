@@ -484,9 +484,9 @@ test('argv builders: exact argv, and null for any value that failed its pattern'
   expect(openArgv('/work/r', ME, false)).toEqual(['project-agents', 'open', '/work/r', '--caller', ME])
   expect(openArgv('/work/r', ME, false, { fresh: true })).toEqual(['project-agents', 'open', '/work/r', '--caller', ME, '--new'])
   expect(checkAskArgv('/work/r', { action: 'stop', flag: '--agent', value: id }, ME, false))
-    .toEqual(['project-agents', 'check', 'ask', '/work/r', '--for', 'stop', '--agent', id, '--caller', ME, '--json'])
+    .toEqual(['project-agents', 'check', 'ask', '/work/r', '--for', 'stop', '--agent', id, '--caller', ME, '--no-result', '--json'])
   expect(checkAskArgv('/work/r', { action: 'adopt', flag: '--session', value: OTHER }, ME, false))
-    .toEqual(['project-agents', 'check', 'ask', '/work/r', '--for', 'adopt', '--session', OTHER, '--caller', ME, '--json'])
+    .toEqual(['project-agents', 'check', 'ask', '/work/r', '--for', 'adopt', '--session', OTHER, '--caller', ME, '--no-result', '--json'])
   expect(overrideArgv(ck(1), ME)).toEqual(['project-agents', 'check', 'override', ck(1), '--caller', ME])
   for (const forged of ['--all', '-x', 'pa-0123', '', 'pa-0123456789AB', 'ck-000000000000']) {
     expect(focusArgv(forged)).toBeNull()

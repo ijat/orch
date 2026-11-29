@@ -1046,7 +1046,7 @@ const READ_VERBS = ['gate', 'list', 'poll']
 // What the pane ran besides its reads, as `<verb> <args…>` (after `project-agents`).
 const acts = (w: World) => paneRuns(w).filter(a => a[0] === 'project-agents' && !READ_VERBS.includes(a[1]!) && !(a[1] === 'check' && a[2] === 'list')).map(a => a.slice(1))
 const hasOverride = (w: World) => w.paRuns.some(a => a.includes('override'))
-const askStop = (n: number, repo: string) => ['check', 'ask', repo, '--for', 'stop', '--agent', paAid(n), '--caller', PA_ME, '--json']
+const askStop = (n: number, repo: string) => ['check', 'ask', repo, '--for', 'stop', '--agent', paAid(n), '--caller', PA_ME, '--no-result', '--json']
 
 // The mockup's world with an empty check list and a session whose permission mode is known; the pane is mounted and the runs cleared.
 async function actPane($: Engine, on: On) {
@@ -1388,7 +1388,7 @@ test('actions: adopt -> refused for a check -> ask -> adopt with the check; a re
   await press(`pa:adopt:${sid}`)
   expect(acts(w)).toEqual([
     ['adopt', sid, '--caller', PA_ME],
-    ['check', 'ask', '/home/u/lunecrypto', '--for', 'adopt', '--session', sid, '--caller', PA_ME, '--json'],
+    ['check', 'ask', '/home/u/lunecrypto', '--for', 'adopt', '--session', sid, '--caller', PA_ME, '--no-result', '--json'],
     ['adopt', sid, '--caller', PA_ME, '--check', CK],
   ])
   expect(await texts()).toContain("this session's permission mode is not known to orch yet (orch learns it from its hooked tool calls); nothing was sent")
