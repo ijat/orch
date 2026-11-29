@@ -73,6 +73,8 @@ type World = {
   preDeny: string | null // what the permission check (classic.PreToolUse, beneath the plugins) answers: a deny, or nothing
 }
 
+const STEP_RESULT = { turnId: 't1', index: 0, answer: 'hi', toolUses: [], stopReason: 'end_turn', usage: null }
+
 const count = (w: World, verb: string) => w.runs.filter(r => r[1] === verb).length
 const polls = (w: World) => w.runs.filter(r => r[1] === 'poll' && !r.some(a => a.startsWith('--ack=')))
 const acks = (w: World) => w.runs.filter(r => r[1] === 'poll' && r.some(a => a.startsWith('--ack='))).map(r => r.find(a => a.startsWith('--ack='))!)
@@ -151,6 +153,10 @@ function world(on: On): World & { clock: MockClock } {
   })
   on('classic.PermissionRequest', () => ({}))
   on('classic.Stop', () => ({ systemMessage: 'base' }) as never) // what the hook's result must equal
+  on('turn.step', async function* () { // the model's request beneath the mod: one text chunk, then the result
+    yield { kind: 'text' as const, index: 0, text: 'hi' }
+    return STEP_RESULT as never
+  })
   for (const name of ['PostToolUse', 'PostToolUseFailure', 'PermissionDenied'] as const) on(`classic.${name}`, () => ({}))
   on('classic.UserPromptSubmit', (_, e) => {
     w.seen.push(e)
@@ -533,6 +539,83 @@ async function ready($: Engine, on: On) {
   await tick(w)
   return w
 }
+
+// -- the opener's model and effort (D12)
+
+const stepIn = (model: string, effort: unknown, extra: object = {}) => ({ turnId: 't1', index: 0, model, effort, messageCount: 3, ...extra }) as never
+
+// A `turn.step` through the whole chain (world() puts one text chunk and STEP_RESULT beneath the mod).
+async function runStep($: Engine, input: object) {
+  const chunks: unknown[] = []
+  const stream = ($.turn as unknown as { step: (i: object) => AsyncGenerator<unknown, unknown> }).step(input)
+  let next = await stream.next()
+  while (!next.done) {
+    chunks.push(next.value)
+    next = await stream.next()
+  }
+  return { chunks, result: next.value }
+}
+
+const openRun = (w: World) => w.runs.filter(r => r[1] === 'open').at(-1)
+
+test('orch_open passes the live model and effort of the last main-loop step; explicit fields win per field', async ($, on) => {
+  const w = await ready($, on)
+  w.verb = () => ok('{"use":"agent","id":"pa-0123456789ab","opened":"new"}')
+  await runStep($, stepIn('claude-opus-5-5', 'high'))
+  await call($, OPEN_TOOL_FULL, { repo: '/p' })
+  expect(openRun(w)).toEqual(['project-agents', 'open', `--caller=${SID}`, '--model=claude-opus-5-5', '--effort=high', '--', '/p'])
+  await call($, OPEN_TOOL_FULL, { repo: '/p', model: 'sonnet' })
+  expect(openRun(w)).toEqual(['project-agents', 'open', `--caller=${SID}`, '--model=sonnet', '--effort=high', '--', '/p'])
+  await call($, OPEN_TOOL_FULL, { repo: '/p', effort: 'max' })
+  expect(openRun(w)).toEqual(['project-agents', 'open', `--caller=${SID}`, '--model=claude-opus-5-5', '--effort=max', '--', '/p'])
+})
+
+test('orch_open refuses an explicit model or effort of another form, and runs nothing', async ($, on) => {
+  const w = await ready($, on)
+  await runStep($, stepIn('claude-opus-5-5', 'high'))
+  const before = w.runs.length
+  for (const [input, text] of [
+    [{ model: '-x' }, /`model` must be/], [{ model: 'a b' }, /`model` must be/], [{ model: 'm'.repeat(81) }, /`model` must be/],
+    [{ model: '' }, /`model` must be/], [{ model: 7 }, /`model` must be/], [{ model: '--model=x\nb' }, /`model` must be/],
+    [{ effort: 'ultra' }, /`effort` must be/], [{ effort: 7 }, /`effort` must be/], [{ effort: '' }, /`effort` must be/],
+  ] as const) {
+    const got = (await call($, OPEN_TOOL_FULL, { repo: '/p', ...input })) as { isError?: boolean; text?: string }
+    expect([JSON.stringify(input), got.isError]).toEqual([JSON.stringify(input), true])
+    expect(got.text).toMatch(text)
+  }
+  expect(w.runs.slice(before).filter(r => r[1] === 'open')).toEqual([])
+  await call($, OPEN_TOOL_FULL, { repo: '/p', model: 'm'.repeat(80) }) // 80 is the longest
+  expect(openRun(w)?.includes(`--model=${'m'.repeat(80)}`)).toBe(true)
+})
+
+test('a live effort that is a number, or a model of another form, is left out', async ($, on) => {
+  const w = await ready($, on)
+  await runStep($, stepIn('claude-opus-5-5', 7))
+  await call($, OPEN_TOOL_FULL, { repo: '/p' })
+  expect(openRun(w)).toEqual(['project-agents', 'open', `--caller=${SID}`, '--model=claude-opus-5-5', '--', '/p'])
+  await runStep($, stepIn('-weird model', undefined))
+  await call($, OPEN_TOOL_FULL, { repo: '/p' })
+  expect(openRun(w)).toEqual(['project-agents', 'open', `--caller=${SID}`, '--', '/p'])
+})
+
+test('before any step the session\'s own model goes, and no effort', async ($, on) => {
+  const w = world(on)
+  on('session.model', () => ({ value: 'claude-sonnet-5-5' }))
+  await start($, w)
+  await tick(w)
+  await call($, OPEN_TOOL_FULL, { repo: '/p' })
+  expect(openRun(w)).toEqual(['project-agents', 'open', `--caller=${SID}`, '--model=claude-sonnet-5-5', '--', '/p'])
+})
+
+test('the turn.step hook rewrites nothing: chunks and result pass through; a subagent\'s step is not recorded', async ($, on) => {
+  const w = await ready($, on)
+  const seen = await runStep($, stepIn('claude-opus-5-5', 'high'))
+  expect(seen).toEqual({ chunks: [{ kind: 'text', index: 0, text: 'hi' }], result: STEP_RESULT })
+  const sub = await runStep($, stepIn('haiku', 'low', { agentId: 'sub1' }))
+  expect(sub).toEqual(seen)
+  await call($, OPEN_TOOL_FULL, { repo: '/p' })
+  expect(openRun(w)).toEqual(['project-agents', 'open', `--caller=${SID}`, '--model=claude-opus-5-5', '--effort=high', '--', '/p'])
+})
 
 test('orch_open runs `open` with --name=value options and `--` before the repo', async ($, on) => {
   const w = await ready($, on)

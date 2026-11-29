@@ -176,6 +176,12 @@ export const SEND_DESCRIPTION = [
   'Messages between sessions in different permission modes are held, not delivered; your user is told. Only the main thread of a session may call it.',
 ].join('\n')
 
+// What a new agent's model and effort may be (D12): the form `open` checks again. A model name starts with a letter or a digit
+// (never a dash, so no value reads as an option), is at most 80 characters and has no space.
+export const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,79}$/
+export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
+export type Live = { model?: string; effort?: string }
+
 export const OPEN_SCHEMA = {
   type: 'object',
   properties: {
@@ -183,6 +189,8 @@ export const OPEN_SCHEMA = {
     task: { type: 'string', description: 'A short key for the work (default "general")' },
     text: { type: 'string', description: "The agent's first task" },
     new: { type: 'boolean', description: 'Open an agent of its own even when other sessions run in that repository' },
+    model: { type: 'string', description: "Only when your user asked for a different model for this agent: a model alias (sonnet, opus) or full name. Leave it out otherwise: a new agent runs on your own model." },
+    effort: { type: 'string', enum: [...EFFORTS], description: "Only when your user asked for a different effort for this agent. Leave it out otherwise: a new agent runs on your own effort." },
   },
   required: ['repo'],
   additionalProperties: false,
@@ -218,8 +226,10 @@ function optionalText(input: Record<string, unknown>, key: string): string | und
   return value
 }
 
-// `open`'s argument list after the launcher (`project-agents open …`), or the reason the input is refused.
-export function openArgv(input: Record<string, unknown>, caller: string): Checked {
+// `open`'s argument list after the launcher (`project-agents open …`), or the reason the input is refused. `live` is the
+// model and effort of this session's own latest request (D12): used for a field the input leaves out, and left out when it
+// is not of the form `open` takes (a numeric effort, an odd model name). An explicit field of that form is refused instead.
+export function openArgv(input: Record<string, unknown>, caller: string, live: Live = {}): Checked {
   const repo = input.repo
   if (typeof repo !== 'string' || repo === '') return { ok: false, reason: '`repo` is required: the repository folder, a string' }
   if (repo.length > REPO_LIMIT) return { ok: false, reason: `\`repo\` is over ${REPO_LIMIT} characters` }
@@ -230,10 +240,20 @@ export function openArgv(input: Record<string, unknown>, caller: string): Checke
   if (typeof text === 'object') return { ok: false, reason: text.bad }
   if (text !== undefined && utf8Bytes(text) > TEXT_LIMIT) return { ok: false, reason: `\`text\` is over ${TEXT_LIMIT} bytes of UTF-8` }
   if (input.new !== undefined && typeof input.new !== 'boolean') return { ok: false, reason: '`new` must be true or false' }
+  if (input.model !== undefined && (typeof input.model !== 'string' || !MODEL_RE.test(input.model))) {
+    return { ok: false, reason: '`model` must be a model alias or name: letters, digits and . _ : [ ] -, starting with a letter or digit, at most 80 characters' }
+  }
+  if (input.effort !== undefined && !(EFFORTS as readonly unknown[]).includes(input.effort)) {
+    return { ok: false, reason: `\`effort\` must be one of ${EFFORTS.join(', ')}` }
+  }
+  const model = input.model ?? (typeof live.model === 'string' && MODEL_RE.test(live.model) ? live.model : undefined)
+  const effort = input.effort ?? (typeof live.effort === 'string' && (EFFORTS as readonly string[]).includes(live.effort) ? live.effort : undefined)
   const argv = ['project-agents', 'open', `--caller=${caller}`]
   if (task) argv.push(`--task=${task}`)
   if (text) argv.push(`--for=${text}`)
   if (input.new === true) argv.push('--new')
+  if (model !== undefined) argv.push(`--model=${model}`)
+  if (effort !== undefined) argv.push(`--effort=${effort}`)
   argv.push('--', repo)
   return { ok: true, argv }
 }

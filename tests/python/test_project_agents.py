@@ -505,6 +505,68 @@ class TestOpen(Env):
         self.assertEqual([u["session_id"] for u in got["unmanaged"]], [uid(50)])
         self.assertEqual(sorted(r["task"] for r in self.records().values()), ["x"])
 
+    # -- the opener's model and effort (D12) ------------------------------------------------------------------------
+
+    def program(self):
+        words = self.calls("ctl", "tab", "new")[-1]
+        return words[words.index("--") + 1:]
+
+    def test_a_new_agent_launches_with_the_given_model_and_effort(self):
+        got = self.open(self.proj, "--model=claude-opus-5-5", "--effort=high")
+        rec = self.rec(got["id"])
+        self.assertEqual(self.program()[self.program().index(self.claude):],
+                         [self.claude, "--session-id", rec["session_id"], "-n", "proj: general", "--model", "claude-opus-5-5",
+                          "--effort", "high", "--append-system-prompt-file", pa.ROLE_FILE])
+
+    def test_one_of_the_two_alone_and_none(self):
+        self.open(self.proj, "--task", "a", "--model", "sonnet")
+        words = self.program()
+        self.assertEqual(words[words.index("--model"):words.index("--model") + 2], ["--model", "sonnet"])
+        self.assertNotIn("--effort", words)
+        self.open(self.proj, "--task", "b", "--effort", "max")
+        words = self.program()
+        self.assertEqual(words[words.index("--effort"):words.index("--effort") + 2], ["--effort", "max"])
+        self.assertNotIn("--model", words)
+        self.open(self.proj, "--task", "c")
+        self.assertNotIn("--model", self.program())
+        self.assertNotIn("--effort", self.program())
+
+    def test_a_resume_reopen_gets_neither_and_an_open_failed_one_gets_both(self):
+        a = self.open(self.proj, "--task", "x")["id"]
+        self.report(a, "--state", "idle")
+        self.ok("project-agents", "close", a)
+        self.open(self.proj, "--task", "x", "--model", "sonnet", "--effort", "low")
+        words = self.program()
+        self.assertIn("--resume", words)
+        self.assertNotIn("--model", words)
+        self.assertNotIn("--effort", words)
+        # an open-failed record starts a session again: both go in
+        boom = terminal.TerminalError("failed", "tab new", "boom")
+        with mock.patch.object(terminal.Luneterm, "tab_new", side_effect=boom):
+            self.open(self.proj, "--task", "y", code=2)
+        self.open(self.proj, "--task", "y", "--model", "sonnet", "--effort", "low")
+        words = self.program()
+        self.assertIn("--session-id", words)
+        self.assertEqual((words[words.index("--model") + 1], words[words.index("--effort") + 1]), ("sonnet", "low"))
+
+    def test_use_agent_launches_nothing(self):
+        self.open(self.proj, "--task", "x")
+        before = len(self.calls("ctl", "tab", "new"))
+        got = self.open(self.proj, "--task", "x", "--model", "sonnet")
+        self.assertEqual(got["use"], "agent")
+        self.assertNotIn("opened", got)
+        self.assertEqual(len(self.calls("ctl", "tab", "new")), before)
+
+    def test_a_bad_model_or_effort_is_exit_2_with_nothing_written(self):
+        for flag in ("--model=-x", "--model=a b", "--model=" + "m" * 81, "--model=", "--model=a\nb", "--effort=ultra",
+                     "--effort=7", "--effort="):
+            err = self.open(self.proj, flag, code=2)
+            self.assertIn("nothing opened", err, flag)
+            self.assertEqual(self.records(), {}, flag)
+            self.assertEqual(self.branches(self.proj), [], flag)
+            self.assertEqual(self.calls("ctl", "tab", "new"), [], flag)
+        self.open(self.proj, "--model=" + "m" * 80)    # 80 is the longest
+
     def test_reopen_of_a_missing_folder_is_refused(self):
         rec = record(5, repo_root=self.proj, task="gone", cwd=os.path.join(self.tmp, "nope"), state="closed")
         with store.lock():

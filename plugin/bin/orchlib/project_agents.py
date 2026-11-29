@@ -2,7 +2,7 @@
 
     orch project-agents status [ID]                 one line per record, then the terminal
     orch project-agents list --json                 every record, with what is derived from it
-    orch project-agents open REPO [--task KEY] [--for TEXT | --for-file PATH] [--new] [--caller SID]
+    orch project-agents open REPO [--task KEY] [--for TEXT | --for-file PATH] [--new] [--model M] [--effort E] [--caller SID]
     orch project-agents adopt SID [--task KEY] [--caller SID] [--check CK]
     orch project-agents adopt --confirm --session SID
     orch project-agents adopt --self [--task KEY]
@@ -63,6 +63,8 @@ PA_EXEC = os.path.join(BIN, "orch-pa-exec")
 # The role text every opened agent starts with (D9): `--append-system-prompt-file` on a new and a resumed launch alike.
 ROLE_FILE = os.path.join(os.path.dirname(BIN), "skills", "project-agents", "agent.md")
 DATA_ROOT_VARS = ("ORCH_DIR", "ORCH_DATA")
+MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,79}")    # a new agent's --model (D12): never starts with a dash
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
 TAB_ID_RE = re.compile(r"0|[1-9][0-9]{0,19}")    # the plain decimal Luneterm gives a tab
 OFF_MESSAGE = "project agents are off: orch setting set project_agents auto"
 NO_TERMINAL_MESSAGE = "project agents work only in a supported terminal (Luneterm): %s"
@@ -516,6 +518,11 @@ def cmd_open(ns):
     key = ns.task
     if not pa_store.is_key(key):
         raise OrchError("not a task key ([a-z0-9][a-z0-9-]{0,47}): %.80r" % (key,), 2)
+    if ns.model is not None and not MODEL_RE.fullmatch(ns.model):
+        raise OrchError("--model %.80r is not a model name (letters, digits and . _ : [ ] -, starting with a letter or digit, "
+                        "at most 80 characters); nothing opened" % (ns.model,), 2)
+    if ns.effort is not None and ns.effort not in EFFORTS:
+        raise OrchError("--effort %.80r is not one of %s; nothing opened" % (ns.effort, ", ".join(EFFORTS)), 2)
     text = _read_for(ns)
     if text:    # D24: before the reservation, the owner edge, the worktree, the tab and the task file
         pa_store.require_known_class(caller)
@@ -556,6 +563,11 @@ def cmd_open(ns):
                 raise
             git_ran = True
         session = ["--session-id", rec["session_id"], "-n", rec["name"]] if fresh else ["--resume", rec["session_id"]]
+        if fresh:    # a session that starts now takes the opener's model and effort; a resumed one keeps its own (D12)
+            if ns.model is not None:
+                session += ["--model", ns.model]
+            if ns.effort is not None:
+                session += ["--effort", ns.effort]
         tab_id = drv.tab_new(rec["cwd"], rec["terminal"]["group"], rec["name"],
                              launch_argv(python, claude, rec["id"], session))
     except OrchError as exc:
@@ -1212,6 +1224,8 @@ def register(add):
     text.add_argument("--for", dest="for_text", default=None, metavar="TEXT")
     text.add_argument("--for-file", dest="for_file", default=None, metavar="PATH")
     p.add_argument("--new", action="store_true")
+    p.add_argument("--model", default=None, metavar="MODEL", help="the model of a new session (not a resume)")
+    p.add_argument("--effort", default=None, metavar="LEVEL", help="the effort of a new session (not a resume)")
     p.add_argument("--caller", default=None, metavar="SESSION_ID")
 
     p = verb("close", cmd_close, "close an agent's tab")
