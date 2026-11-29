@@ -176,17 +176,38 @@ class Liveness(Registry):
         ("S", "??", "interactive", False), ("S", "?", "interactive", False), ("S", "-", "interactive", False),
         ("R+", "ttys001", "interactive", True), ("S", "ttys003", "interactive", True), ("S", "pts/0", "interactive", True),
         ("S", "??", "headless", True), ("Ss", "??", None, True), ("R+", "ttys001", None, True),
+        # a session with no terminal that is not a terminal one: the measured `claude -p` row (S1), kind interactive,
+        # entrypoint sdk-cli, `ps` `Ss ??`; it is live whatever its tty, and gone when it is exiting
+        ("Ss", "??", "interactive", True, "sdk-cli"), ("S", "?", "interactive", True, "sdk-cli"),
+        ("Ss", "??", "interactive", True, None), ("Ss", "??", "interactive", True, "cli-ide"),
+        ("?Es", "??", "interactive", False, "sdk-cli"),
     ]
 
-    def one(self, stat, tty, kind, **alive_kw):
+    def one(self, stat, tty, kind, entrypoint="cli", **alive_kw):
+        """Each pid's file is written as Claude Code writes it: a `kind`, and for an interactive one the entrypoint."""
         self.clear()
-        self.put(101, **({} if kind is None else {"kind": kind}))
+        fields = {} if kind is None else {"kind": kind}
+        if entrypoint is not None and kind is not None:
+            fields["entrypoint"] = entrypoint
+        self.put(101, **fields)
         with alive(101, rows={101: (stat, tty)} if stat is not None else None, **alive_kw):
             return len(sessionfacts.read().live) == 1
 
     def test_each_row(self):
-        for stat, tty, kind, live in self.ROWS:
-            self.assertEqual(self.one(stat, tty, kind), live, (stat, tty, kind))
+        for stat, tty, kind, live, *entry in self.ROWS:
+            self.assertEqual(self.one(stat, tty, kind, *entry), live, (stat, tty, kind, entry))
+
+    def test_a_headless_claude_run_without_a_terminal_stays_live_and_asked(self):
+        """S1: `claude -p` (no terminal, kind interactive, entrypoint sdk-cli, `ps` `Ss ??`) is a live session: the asked
+        set keeps it, the unmanaged list shows it, and a second process of its id is a twin."""
+        repo = self.make_repo()
+        self.clear()
+        self.put(101, cwd=repo, kind="interactive", entrypoint="sdk-cli")
+        self.put(102, cwd=repo, kind="interactive", entrypoint="sdk-cli")
+        with alive(101, 102, rows={101: ("Ss", "??"), 102: ("Ss", "??")}):
+            facts = sessionfacts.read()
+            self.assertEqual(([e.pid for e in facts.live], facts.twins), ([101, 102], frozenset([MAIN])))
+            self.assertEqual([s["session_id"] for s in sessionfacts.unmanaged_in_main_checkout(repo, {})], [MAIN])
 
     def test_a_row_without_stat_and_tty_or_no_ps_reads_as_before(self):
         for kind in ("interactive", None):
@@ -196,23 +217,26 @@ class Liveness(Registry):
 
     def test_gone_reads_nothing_it_was_not_told(self):
         self.assertFalse(sessionfacts.gone(None, "interactive"))
-        self.assertFalse(sessionfacts.gone(usage.ProcFact(0.0, None, None), "interactive"))
-        self.assertFalse(sessionfacts.gone(usage.ProcFact(0.0, "", ""), "interactive"))
-        self.assertFalse(sessionfacts.gone(usage.ProcFact(0.0, "S", "??"), "Interactive"))    # a kind it does not know
-        self.assertFalse(sessionfacts.gone(usage.ProcFact(0.0, "S", "??"), 3))
-        self.assertTrue(sessionfacts.gone(usage.ProcFact(0.0, "S", "??"), "interactive"))
+        self.assertFalse(sessionfacts.gone(usage.ProcFact(0.0, None, None), "interactive", "cli"))
+        self.assertFalse(sessionfacts.gone(usage.ProcFact(0.0, "", ""), "interactive", "cli"))
+        self.assertFalse(sessionfacts.gone(usage.ProcFact(0.0, "S", "??"), "Interactive", "cli"))    # a kind it does not know
+        self.assertFalse(sessionfacts.gone(usage.ProcFact(0.0, "S", "??"), 3, "cli"))
+        self.assertFalse(sessionfacts.gone(usage.ProcFact(0.0, "S", "??"), "interactive"))    # no entrypoint: not a terminal one
+        self.assertFalse(sessionfacts.gone(usage.ProcFact(0.0, "S", "??"), "interactive", "sdk-cli"))
+        self.assertFalse(sessionfacts.gone(usage.ProcFact(0.0, "S", "??"), "interactive", "CLI"))
+        self.assertTrue(sessionfacts.gone(usage.ProcFact(0.0, "S", "??"), "interactive", "cli"))
 
     def test_a_kind_that_is_not_text_is_no_kind(self):
         self.clear()
-        self.put(101, kind=["interactive"])
+        self.put(101, kind=["interactive"], entrypoint="cli")
         with alive(101, rows={101: ("S", "??")}):
             self.assertEqual(len(sessionfacts.read().live), 1)
 
     def test_a_live_pid_and_a_stuck_one_of_one_session_are_no_twins(self):
         """L4: a resumed agent and the stuck process of its closed tab."""
         self.clear()
-        self.put(101, kind="interactive")
-        self.put(102, kind="interactive")
+        self.put(101, kind="interactive", entrypoint="cli")
+        self.put(102, kind="interactive", entrypoint="cli")
         with alive(101, 102, rows={101: ("?Es", "??"), 102: ("S+", "ttys004")}):
             facts = sessionfacts.read()
         self.assertEqual(([e.pid for e in facts.live], facts.twins), ([102], frozenset()))
@@ -223,16 +247,16 @@ class Liveness(Registry):
         """L1: the closed tab's claude is in the repo and is not listed as unmanaged."""
         repo = self.make_repo()
         self.clear()
-        self.put(101, cwd=repo, kind="interactive")
-        self.put(102, cwd=repo, kind="interactive", sessionId=OTHER)
+        self.put(101, cwd=repo, kind="interactive", entrypoint="cli")
+        self.put(102, cwd=repo, kind="interactive", entrypoint="cli", sessionId=OTHER)
         with alive(101, 102, rows={101: ("?Es", "??"), 102: ("S+", "ttys004")}):
             self.assertEqual([s["session_id"] for s in sessionfacts.unmanaged_in_main_checkout(repo, {})], [OTHER])
             self.assertEqual([s["session_id"] for s in sessionfacts.unmanaged(sessionfacts.read(), {})], [OTHER])
 
     def test_one_ps_run_and_an_entry_without_startedAt_is_not_asked_about(self):
         self.clear()
-        self.put(101, kind="interactive")
-        self.put(102, kind="interactive", drop=("startedAt",))
+        self.put(101, kind="interactive", entrypoint="cli")
+        self.put(102, kind="interactive", entrypoint="cli", drop=("startedAt",))
         seen = []
 
         def facts(asked, timeout=5):
@@ -341,7 +365,7 @@ class Listing(Registry):
         """L1: the closed tab's claude (`?Es ??`) is no unmanaged session in `list --json` and the pane."""
         self.put_records()
         with alive(*PIDS, rows={99990002: ("?Es", "??")}):
-            self.put(99990002, kind="interactive", sessionId=OTHER, cwd=base.XDIR + "/other")
+            self.put(99990002, kind="interactive", entrypoint="cli", sessionId=OTHER, cwd=base.XDIR + "/other")
             got = self.list()
         self.assertEqual(got["unmanaged"], [])
 

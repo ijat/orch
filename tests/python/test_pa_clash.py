@@ -37,12 +37,12 @@ class Facts(PABase):
 
     def session(self, session_id, cwd, name="probe", ps=None):
         """A live session in `cwd` (one registry file, its pid live). `ps`: the (STAT, TTY) of its `ps` row; with it the
-        entry is an interactive one, as Claude Code writes them."""
+        entry is a terminal one (kind interactive, entrypoint cli), as Claude Code writes them."""
         self.nextpid += 1
         self.pids[self.nextpid] = True
         entry = {"pid": self.nextpid, "sessionId": session_id, "cwd": cwd, "startedAt": 1767225600000, "name": name}
         if ps is not None:
-            entry["kind"] = "interactive"
+            entry.update(kind="interactive", entrypoint="cli")
             self.rows[self.nextpid] = ps
         with open(os.path.join(self.sessions, "%d.json" % self.nextpid), "w", encoding="utf-8", newline="\n") as fh:
             json.dump(entry, fh)
@@ -244,6 +244,20 @@ class Forget(Facts):
         got = self.facts("forget", {"agent": rec["id"]})
         self.assertEqual(self.ids(got), [rec["session_id"]])
         self.assertIn("works in", self.entry(got, rec["session_id"])["why"])
+
+    def test_a_headless_session_in_the_worktree_is_still_asked(self):
+        """S1: a `claude -p` run (kind interactive, entrypoint sdk-cli, `Ss ??`) works in the worktree forget removes: asked."""
+        rec, path = self.agent()
+        self.session(S_MAIN, path)
+        pid = self.nextpid
+        entry_file = os.path.join(self.sessions, "%d.json" % pid)
+        with open(entry_file, encoding="utf-8") as fh:
+            entry = json.load(fh)
+        entry.update(kind="interactive", entrypoint="sdk-cli")
+        with open(entry_file, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(entry, fh)
+        self.rows[pid] = ("Ss", "??")
+        self.assertEqual(self.ids(self.facts("forget", {"agent": rec["id"]})), [S_MAIN])
 
     def test_a_row_ps_could_not_read_still_asks(self):
         """A live session whose `ps` row carried no STAT or TTY is asked, as before."""
