@@ -51,7 +51,8 @@ const reports: { sid: string; args: string[] }[] = [] // one at a time, in event
 let draining = false
 let askOpen = false // an AskUserQuestion call of the main thread is unanswered
 let permTool: string | null = null // a permission dialog is open for this tool
-let idleSince: number | null = null // the idle period's start: the last main-thread turn.complete
+let idleSince: number | null = null // the idle period's start: the last main-thread turn.complete, or later (newIdlePeriod)
+let measuredId: string | null = null // the record id the idle clock belongs to (D17); null while the session is no managed agent
 let turnGen = 0
 let periodCompacted = false // the compaction of this idle period was tried
 let closeTried = false // a self-close of this idle period was tried
@@ -90,6 +91,7 @@ function debug($: EngineInterface, text: string) {
 
 function resetSession(id: string) {
   sessionId = id
+  measuredId = null
   noticeMax = null
   shownHeld.clear()
   submitted.clear()
@@ -199,15 +201,40 @@ async function ack($: EngineInterface, id: string, seq: number) {
   if (done === null) debug($, `ack of message ${seq} failed; it is retried on the next tick`)
 }
 
-// A rejected submit (a throw, or a `drop` answer) is not acked: the message comes again.
+// A new idle period (D17): it starts now, or not at all while a turn runs (that turn's end starts it). Both idle acts, the
+// compaction and the self-close, count from it, and each gets its one try in it again. The inputs: a turn end (noteTurnEnd),
+// the session becoming managed under a record id (tick), and every submit of this mod that entered.
+async function newIdlePeriod($: EngineInterface) {
+  const gen = turnGen
+  periodCompacted = false
+  closeTried = false
+  if (turnRunning) {
+    idleSince = null
+    return
+  }
+  const now = await $.clock.now()
+  if (gen === turnGen && !turnRunning) idleSince = now // a turn event meanwhile has decided it already
+}
+
+// A rejected submit (a throw, or a `drop` answer) is not acked: the message comes again. One that entered starts a new idle
+// period: its turn.start may come later, and until it does the session is not idle from before the submit.
 async function submit($: EngineInterface, text: string): Promise<boolean> {
+  let entered: boolean
   try {
     const result = await $.prompt.submit({ text })
-    return !(result && typeof result === 'object' && 'drop' in result && result.drop !== undefined)
+    entered = !(result && typeof result === 'object' && 'drop' in result && result.drop !== undefined)
   } catch (err) {
     debug($, `submit rejected: ${String(err)}`)
     return false
   }
+  if (entered) {
+    try {
+      await newIdlePeriod($)
+    } catch (err) {
+      debug($, `idle period not restarted: ${String(err)}`) // the submit entered all the same
+    }
+  }
+  return entered
 }
 
 async function deliver($: EngineInterface, id: string, poll: Poll) {
@@ -271,6 +298,11 @@ async function tick($: EngineInterface) {
     if (!known) flushEarly($, id)
     if (closing) return
     const self = poll.self
+    if (self === null) measuredId = null
+    else if (self.state !== 'adopting' && self.id !== measuredId) { // became managed, or under a new record id: its idle time counts from now
+      measuredId = self.id
+      await newIdlePeriod($)
+    }
     let step: Step = 'go'
     if (self !== null) {
       if (self.state === 'adopting') {
@@ -687,6 +719,7 @@ export async function startProjectAgents($: EngineInterface): Promise<void> {
   turnRunning = false
   submitting = false
   sessionId = null
+  measuredId = null
   noticeMax = null
   shownHeld.clear()
   submitted.clear()

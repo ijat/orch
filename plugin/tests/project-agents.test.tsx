@@ -662,6 +662,134 @@ test('a held message is shown once per (seq, reason), never submitted', async ($
   expect(acks(w)).toEqual([])
 })
 
+// -- the idle period starts when the session becomes managed and at each submit (D17)
+
+const NEW_ID = 'pa-aaaaaaaaaaaa'
+
+test('D17: L8 replayed: an adopted session idle since before the adoption is not compacted or closed until its own idle time has passed', async ($, on) => {
+  const w = world(on)
+  let phase: 'none' | 'adopting' | 'adopted' = 'none'
+  w.poll = () => pollOut(phase === 'none' ? {} : { me: { origin: 'adopted', state: phase === 'adopting' ? 'adopting' : 'idle', served: true } })
+  w.setting = () => ok('5\n')
+  await start($, w)
+  await tick(w)
+  await turn($, w) // T0: the last turn end
+  await idleFor(w, 88 * 60_000) // self null for 88 minutes: no idle work for a session that is no project agent
+  expect([w.compacts, closes(w).length]).toEqual([0, 0])
+  phase = 'adopting'
+  await tick(w)
+  expect(w.runs.filter(r => r[1] === 'adopt')).toHaveLength(1) // the mod's own confirm
+  expect(w.compacts).toBe(0)
+  phase = 'adopted' // T1
+  await idleFor(w, 112_000)
+  expect([w.compacts, closes(w).length]).toEqual([0, 0]) // the old mod compacted on the first tick after T1
+  await idleFor(w, 16_000)
+  expect(w.compacts).toBe(1)
+  await idleFor(w, 160_000) // 4 min 48 s after T1
+  expect(closes(w)).toEqual([]) // the old mod closed at the floor
+  await idleFor(w, 24_000)
+  expect(closes(w)).toEqual([['project-agents', 'close', AGENT, '--self']])
+  expect(w.compacts).toBe(1) // once
+})
+
+test('D17: a new record id (a re-adoption after a release) starts a new period; the adopting state does not', async ($, on) => {
+  const w = world(on)
+  let me: Me | null = { origin: 'opened', id: AGENT }
+  w.poll = () => pollOut({ me })
+  w.setting = () => fail(1) // no close here
+  await start($, w)
+  await tick(w)
+  await turn($, w)
+  await idleFor(w, 128_000)
+  expect(w.compacts).toBe(1)
+  me = null // released
+  await tick(w)
+  me = { origin: 'adopted', id: NEW_ID, state: 'adopting', served: true }
+  await idleFor(w, 40_000) // five ticks `adopting`: not a new period yet
+  me = { origin: 'adopted', id: NEW_ID, state: 'idle', served: true } // the new record; its period starts at this tick
+  await tick(w)
+  await idleFor(w, 104_000)
+  expect(w.compacts).toBe(1) // not 40 s earlier (adopting counted) and not at once (the old period's flag)
+  await idleFor(w, 24_000)
+  expect(w.compacts).toBe(2)
+})
+
+test('D17: the same record id keeps its period across polls', async ($, on) => {
+  const w = world(on)
+  w.poll = () => pollOut({ me: { origin: 'opened' } })
+  w.setting = () => fail(1)
+  await start($, w)
+  await tick(w)
+  await turn($, w)
+  await idleFor(w, 128_000)
+  expect(w.compacts).toBe(1)
+  await idleFor(w, 300_000)
+  expect(w.compacts).toBe(1) // ticks of one record id restart nothing
+})
+
+test('D17: an inbox message submitted at T2 with no turn after it: no compaction before T2 + 120 s, no close before T2 + 5 min', async ($, on) => {
+  const w = world(on)
+  let list: Msg[] = []
+  w.poll = () => pollOut({ me: { origin: 'opened' }, inbox: list })
+  w.ack = () => {
+    list = []
+    return pollOut({ me: { origin: 'opened' } })
+  }
+  w.setting = () => ok('5\n')
+  await start($, w)
+  await tick(w)
+  await turn($, w) // T0
+  await idleFor(w, 104_000)
+  list = [{ seq: 1, at: '2026-11-29T07:20Z', text: 'hello' }]
+  await tick(w) // T2: submitted, acked, and no turn.start follows (the mock engine runs none)
+  expect(w.submits).toHaveLength(1)
+  await idleFor(w, 104_000)
+  expect(w.compacts).toBe(0) // the old mod compacted at T0 + 120 s
+  await idleFor(w, 16_000)
+  expect(w.compacts).toBe(1)
+  await idleFor(w, 160_000) // T2 + 4 min 48 s
+  expect(closes(w)).toEqual([])
+  await idleFor(w, 24_000)
+  expect(closes(w)).toEqual([['project-agents', 'close', AGENT, '--self']])
+})
+
+test('D17: the role text, when it enters, starts a new period', async ($, on) => {
+  const w = world(on)
+  w.files.set(ROLE_FILE, 'R')
+  w.poll = () => pollOut({ me: { origin: 'adopted', served: true } })
+  w.setting = () => fail(1)
+  let refuse = true
+  w.submit = text => (refuse ? { drop: 'no' } : { text })
+  await start($, w)
+  await tick(w) // the period starts here; the role text is refused
+  await idleFor(w, 8_000)
+  expect(w.submits).toHaveLength(2)
+  refuse = false
+  await tick(w) // the role text enters: a new period
+  expect(w.submits).toHaveLength(3)
+  await idleFor(w, 104_000)
+  expect(w.compacts).toBe(0) // counted from the first tick it would have been at T + 120 s, already past
+  await idleFor(w, 16_000)
+  expect(w.compacts).toBe(1)
+})
+
+test('D17: a first task that enters starts a new period', async ($, on) => {
+  const f = fresh(on, { cls: 'prompting', held: true })
+  const v = f.w
+  v.setting = () => fail(1)
+  await start($, v)
+  await tick(v)
+  await idleFor(v, 96_000) // the task is held: nothing submitted
+  expect(v.submits.filter(t => t !== PRIMER)).toEqual([])
+  f.h.held = false
+  await tick(v) // the first task enters
+  expect(v.submits.some(t => t.endsWith('\n\ndo the thing'))).toBe(true)
+  await idleFor(v, 104_000)
+  expect(v.compacts).toBe(0) // without the reset it would have compacted at 120 s after the first tick
+  await idleFor(v, 24_000)
+  expect(v.compacts).toBe(1)
+})
+
 // -- the tools ------------------------------------------------------------------------------------
 
 const call = ($: Engine, tool: string, input: Record<string, unknown>, extra: object = {}) => $.tool.call({ tool, ...input, ...extra } as never)
