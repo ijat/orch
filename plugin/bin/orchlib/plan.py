@@ -514,7 +514,10 @@ GATE_ASK_RE = re.compile(r"\b(?:final|full|whole|entire|project|repo)[- ](?:test
 # a whole-suite run written as a command in a backtick span (a step's own targeted tests name a path, package or filter)
 _FLAGS = r"(?:\s+-[\w-]+)*"
 SUITE_CMD_RES = tuple(re.compile(r, re.I) for r in (
-    r"^(?:(?:bash|sh)\s+)?(?:\./)?(?:[\w.~-]+/)*[\w.-]*gate[\w.-]*\.sh(?:\s.*)?$",                     # a gate script, any flags
+    # a gate script (`gate` opens the basename or follows `-`/`_`/`.`, so aggregate.sh does not match), with flags and their
+    # values only: a first argument that is not a flag, or a path or file name among the values, makes it a targeted run
+    r"^(?:(?:bash|sh)\s+)?(?:\./)?(?:[\w.~-]+/)*(?:[\w.]*[-_.])?gate(?:[-_.][\w.-]*)?\.sh"
+    r"(?:\s+-\S*(?:\s+(?:-\S*|\"[^\"]*\"|'[^']*'|(?![\w.-]*\.[A-Za-z]\w{0,4}(?:\s|$))[^\s/\\]+))*)?\s*$",
     r"^(?:make|just)\s+(?:ci|check|gate|test)s?" + _FLAGS + r"$",
     r"^(?:pnpm|npm|yarn)(?:\s+run)?\s+(?:check|ci|gate|test)" + _FLAGS + r"$",
     r"^cargo\s+test(?:\s+(?:--workspace|--all|--all-targets|--all-features|--release|--locked|--offline|-q|--quiet))*$",

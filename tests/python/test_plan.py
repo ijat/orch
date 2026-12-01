@@ -411,7 +411,9 @@ class TestCheck(unittest.TestCase):
         base = fixture("standard.md")
         for cmd in ("scripts/gate.sh --fast", "bash scripts/dump-gate.sh", "make test", "just ci", "pnpm run check", "npm test",
                     "cargo test --workspace", "cargo test", "pytest", "pytest -q", "python3 -m unittest discover -s tests",
-                    "go test ./...", "dotnet test", "cd x && make check"):
+                    "go test ./...", "dotnet test", "cd x && make check",
+                    "scripts/pixel-gate.sh --base d8fbfd6", 'scripts/pixel-gate.sh --base "$(git merge-base HEAD main)"',
+                    "scripts/pixel-gate.sh --allow <ids\u2026>", "./scripts/gate.sh", "gate.sh", "scripts/dump-gate.sh --fast"):
             for field, old in (("done when", "- done when: the views test passes."),):
                 w = self.suite_warns(base.replace(old, "- done when: `%s` passes." % cmd))
                 self.assertEqual(len(w), 1, cmd)
@@ -425,7 +427,9 @@ class TestCheck(unittest.TestCase):
         old = "- done when: the views test passes."
         for cmd in ("python3 -m unittest tests.python.test_brief", "cargo test -p foo", "pnpm vitest run src/a.test.ts",
                     "pytest tests/test_a.py", "pytest -k login", "python3 -m unittest discover -s tests -p 'test_a.py'", "go test ./pkg/auth", "make test-unit", "npm test -- a.test.js",
-                    "dotnet test App.Tests.csproj", "cargo test login"):
+                    "dotnet test App.Tests.csproj", "cargo test login",
+                    "scripts/aggregate.sh", "scripts/propagate.sh --all", "./gate.sh tests/test_a.py", "scripts/gate.sh test_a.py",
+                    "scripts/gate.sh --only tests/test_a.py", "scripts/investigate.sh"):
             self.assertEqual(self.suite_warns(base.replace(old, "- done when: `%s` passes." % cmd)), [], cmd)
         # prose outside backticks never triggers the matcher
         self.assertEqual(self.suite_warns(base.replace(old, "- done when: make test passes and pytest is green.")), [])
