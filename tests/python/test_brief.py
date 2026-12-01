@@ -75,6 +75,14 @@ class BriefBase(GitBase):
         wr(os.path.join(self.d, "sketches", "step-1.md"), "# sketch\n")
         self.plan_sketch = self.plan_text.replace("- sketch: none", "- sketch: sketches/step-1.md")
 
+    def jr(self, reviewer, rnd, check=False, **extra):
+        # a journal line as the brief reader would have bound it (the CLI refuses one without its brief)
+        rec = dict(kind="review_round", reviewer=reviewer, round=rnd, blockers=0, should_fix=0, nits=0, verdict="pass", **extra)
+        if check:
+            rec["check"] = True
+        with open(os.path.join(self.d, "journal.jsonl"), "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec) + "\n")
+
     def fixture_plan(self, name):
         text = rd(os.path.join(FIX, name))
         return text.replace("@@SHA@@", self.base_sha).replace("/home/u/Projects/myapp", self.repo)
@@ -187,14 +195,14 @@ class TestSpawnPrompt(BriefBase):
                       self.last_out)
 
     def test_the_first_security_review_is_never_offered_a_resume_whatever_its_number(self):
-        # `orch brief security` numbers a late first security review from the code counter (review_round 1/3 -> r2):
+        # a late first security review can carry any number (`--round 2`):
         # there is still no security reviewer to resume
         flags = ("--tier", "opus/high", "--escalation", "none", "--tradeoff", "t")
         self.brief("review", *flags)
         self.cmd_ok("journal", "review_round", "reviewer=code", "round:=1", "blockers:=0", "should_fix:=0", "nits:=0",
                     "verdict=pass")
         self.set_field(review_round="1/3")
-        path, _ = self.brief("security", *flags)
+        path, _ = self.brief("security", "--round", "2", *flags)
         self.assertEqual(os.path.basename(path), "review-security-r2.md")
         self.assertNotIn("orch: next work", self.last_out)
         self.assertNotIn("reused", self.last_out)
@@ -865,8 +873,11 @@ class TestReviewBrief(BriefBase):
         self.cmd_ok("journal", "review_round", "reviewer=security", "round:=1", "blockers:=0", "should_fix:=0", "nits:=0", "verdict=pass")
         self.assertEqual(self.journal_lines(self.d)[-1]["sha"], self.tip_sha())
 
-    def test_round_defaults_from_status_and_can_be_set(self):
-        self.set_field(review_round="1/3")
+    def test_round_defaults_from_the_journal_and_can_be_set(self):
+        path, text = self.brief("review")
+        self.assertEqual(os.path.basename(path), "review-code-r1.md")      # no journal lines: round 1
+        self.jr("code", 1)
+        self.set_field(review_round="2/3")                                 # status says 2: the journal says 1 -> round 2
         path, text = self.brief("review")
         self.assertEqual(os.path.basename(path), "review-code-r2.md")
         self.assertIn("- round: 2", text)
@@ -874,6 +885,25 @@ class TestReviewBrief(BriefBase):
         self.assertEqual(os.path.basename(path), "review-code-r3.md")
         self.assertIn("at least 1", self.refused(1, "review", "--round", "0"))
         self.assertIn("takes no positional", self.refused(1, "review", "2"))
+
+    def test_the_round_ignores_status_review_round_either_way(self):
+        self.jr("code", 1)
+        self.set_field(review_round="3/3")
+        path, _ = self.brief("review")
+        self.assertEqual(os.path.basename(path), "review-code-r2.md")
+        self.set_field(review_round="0/3")
+        path, _ = self.brief("review")
+        self.assertEqual(os.path.basename(path), "review-code-r2.md")
+
+    def test_each_reviewer_counts_its_own_rounds_and_checks_never_count(self):
+        self.jr("code", 1)
+        self.jr("code", 2)
+        self.jr("code", 3, check=True)                                  # a check line never counts
+        self.jr("security", 1)
+        path, _ = self.brief("review")
+        self.assertEqual(os.path.basename(path), "review-code-r3.md")
+        path, _ = self.brief("security")
+        self.assertEqual(os.path.basename(path), "review-security-r2.md")
 
     def test_range_option_resolves_the_right_side(self):
         sha = self.tip_sha()
@@ -1069,6 +1099,18 @@ class TestProgramReviewBrief(BriefBase):
         _, text = self.brief("review")
         self.assertIn("- range: %s..%s" % (first, sha), text)
         self.assertIn("- milestone: 5", text)
+
+    def test_the_round_counts_only_the_current_milestones_lines(self):
+        self.program(2)
+        self.jr("code", 1, milestone=2)
+        self.jr("code", 2, milestone=2)
+        self.jr("code", 9, milestone=5)                                    # another milestone's line never counts
+        path, _ = self.brief("review")
+        self.assertEqual(os.path.basename(path), "review-code-m02-r3.md")
+        self.commit(self.wt, "more.txt", "x\n")
+        self.program(5)                                                    # M2's rounds do not count in M5; its own line does
+        path, _ = self.brief("review")
+        self.assertEqual(os.path.basename(path), "review-code-m05-r10.md")
 
     def test_reader_binds_each_milestone_to_its_own_brief(self):
         self.program(2)
