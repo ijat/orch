@@ -403,20 +403,20 @@ Never lower a `boundary` or `sensitive` step's tier for budget or usage pressure
 
 ### Cost and latency
 
-Dollar medians below were recorded before the Sonnet cache-read correction of 2026-11-04, so Sonnet's are overstated.
+The benchmark column and every cell marked old were recorded by 2026-10-22, before the Sonnet cache-read correction of 2026-11-04, so Sonnet's are overstated. Cells not marked old are implementer runs since 2026-11-20, recomputed 2026-12-01.
 
 | Tier | Benchmark $/run · wall (admitted tasks; replays) | Real spawns, recorded medians | Same tokens vs Sonnet |
 |---|---|---|---|
 | `haiku/medium` | $0.022 · 94 s; $0.079 · 222 s | none yet | 0.07–0.36× by context (+ its extra turns) |
-| `sonnet/medium` | $0.161 · 47 s; $0.444 · 191 s | 9 runs: 34 requests, $0.91, 5.6 min | 1× (fewer tokens) |
-| `sonnet/high` | $0.219 · 71 s; $0.536 · 235 s | 193 runs: 66 requests, 193K peak, $2.35, 13.6 min (p75 41) | 1× |
-| `opus/medium` | — | 133 runs: 84 requests, 245K peak, $4.74, 27 min (p75 50) | 2× |
-| `opus/high` | — | 33 runs: 122 requests, 287K peak, $10.06 | 2×; ~2× `opus/medium` per spawn |
-| `fable/high` | — | 2 runs | ~3.1× at Fable 5.2 prices (3.9× at 5.1's); turns can run many minutes |
+| `sonnet/medium` | $0.161 · 47 s; $0.444 · 191 s | 9 runs: 34 requests, $0.91, 5.6 min (old; 1 run since 2026-11-20) | 1× (fewer tokens) |
+| `sonnet/high` | $0.219 · 71 s; $0.536 · 235 s | 361 runs: 55 requests, 192K peak, $1.95; 13.6 min (p75 41) (minutes old) | 1× |
+| `opus/medium` | — | 118 runs: 52 requests, 165K peak, $3.32; 27 min (p75 50) (minutes old) | 2× |
+| `opus/high` | — | 24 runs: 76 requests, 179K peak, $4.33 | 2×; ~2× `opus/medium` per spawn |
+| `fable/high` | — | 2 runs (old; none since 2026-11-20) | ~3.1× at Fable 5.2 prices (3.9× at 5.1's); turns can run many minutes |
 
 "Recorded" is transcript usage at list prices (`role-cost.py`'s method). 47% of implementer requests
 are logged with a placeholder output count, so the dollars are lower bounds, and Opus's per-spawn
-figures carry its harder steps. Minutes come from journal `return.duration_ms`.
+figures carry its harder steps. Minutes come from journal `return.duration_ms`, which has been null since 2026-11-20, so the minutes are old. Not-old cells: `python3 plugin/bin/role-cost.py --since 2026-11-20` (runs, median requests, median peak, role rows `orch-implementer`); median $ is the median of the same script's per-run costs.
 
 ### Tell the user
 
