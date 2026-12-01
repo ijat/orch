@@ -511,6 +511,34 @@ GATE_ASK_RE = re.compile(r"\b(?:final|full|whole|entire|project|repo)[- ](?:test
                          r"|\bthe gate (?:is |stays |passes|green)|\bgate (?:is |stays )?green\b|\ball tests\b", re.I)
 
 
+# a whole-suite run written as a command in a backtick span (a step's own targeted tests name a path, package or filter)
+_FLAGS = r"(?:\s+-[\w-]+)*"
+SUITE_CMD_RES = tuple(re.compile(r, re.I) for r in (
+    # a gate script (`gate` opens the basename or follows `-`/`_`/`.`, so aggregate.sh does not match), with flags and their
+    # values only: a first argument that is not a flag, or a path or file name among the values, makes it a targeted run
+    r"^(?:(?:bash|sh)\s+)?(?:\./)?(?:[\w.~-]+/)*(?:[\w.]*[-_.])?gate(?:[-_.][\w.-]*)?\.sh"
+    r"(?:\s+-\S*(?:\s+(?:-\S*|\"[^\"]*\"|'[^']*'|(?![\w.-]*\.[A-Za-z]\w{0,4}(?:\s|$))[^\s/\\]+))*)?\s*$",
+    r"^(?:make|just)\s+(?:ci|check|gate|test)s?" + _FLAGS + r"$",
+    r"^(?:pnpm|npm|yarn)(?:\s+run)?\s+(?:check|ci|gate|test)" + _FLAGS + r"$",
+    r"^cargo\s+test(?:\s+(?:--workspace|--all|--all-targets|--all-features|--release|--locked|--offline|-q|--quiet))*$",
+    r"^(?:python3?\s+-m\s+)?pytest" + _FLAGS + r"$",
+    r"^python3?\s+-m\s+unittest\s+discover\b(?!.*\s(?:-p|-k|--pattern)\b).*$",           # `-p`/`-k` filter it to a few tests
+    r"^go\s+test" + _FLAGS + r"\s+\./\.\.\." + _FLAGS + r"$",
+    r"^dotnet\s+test(?:\s+(?:-c|--configuration)\s+\w+|\s+--?(?:no-build|no-restore|nologo))*$",
+))
+_SPAN_RE = re.compile(r"`([^`\n]+)`")
+
+
+def whole_suite_command(text):
+    """The first backticked command in `text` that runs a whole suite or gate, or None. Prose never matches."""
+    for span in _SPAN_RE.findall(text or ""):
+        for part in re.split(r"\s*(?:&&|\|\||;)\s*", span.strip().lstrip("$").strip()):
+            part = part.strip()
+            if any(r.match(part) for r in SUITE_CMD_RES):
+                return part
+    return None
+
+
 def check_plan(plan, lite=False):
     """[(level, message)] with level FAIL or WARN."""
     out = []
@@ -563,6 +591,17 @@ def check_plan(plan, lite=False):
             out.append(("WARN", "step %s: `done when` asks for the whole gate (%s); the orchestrator runs the gate, so "
                         "name the step's own targeted tests, or add `full-gate: <why>` if this step must run it"
                         % (st.id, m.group(0))))
+        elif st.field_text("full-gate") is None:
+            cmd = whole_suite_command("\n".join(st.field_text(f) or "" for f in ("do", "contract", "done when")))
+            if cmd:
+                out.append(("WARN", "step %s: `%s` runs the whole suite; the orchestrator runs the gate \u2014 name the step's "
+                            "targeted tests, or add `full-gate: <why>`" % (st.id, cmd)))
+    ver = plan.find("verification")
+    for sub in (ver.subs if ver is not None else ()):
+        if "per step" in sub.title.lower():
+            cmd = whole_suite_command(plan.block(sub.start + 1, sub.end))
+            if cmd:
+                out.append(("WARN", "Verification \u203a Per step: `%s` runs the whole suite per step; move it to Final gate" % cmd))
     if not plan.planned_against:
         out.append(("WARN", "no `planned against:` header (brief freshness checks will say unknown)"))
     if summary is not None and plan.steps:

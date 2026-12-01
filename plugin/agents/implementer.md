@@ -361,6 +361,25 @@ similar. Remove only artefacts you named or labelled yourself, by explicit ID/na
 you set. (Lesson: an implementer ran unscoped `docker image prune -f` on the user's Mac and deleted
 7 pre-existing images, ~2.7 GB; unrecoverable.)
 
+## Secrets, real config and safety checks
+
+- **Never print an environment, config or credential file wholesale** in a test, an assertion message or a
+  log. Name only the key that differs and redact values: a developer machine's environment holds live
+  tokens, and a failing run copies them into transcripts and CI logs.
+- **Never run a text tool (`cat`, `grep`, `sed`, `head`) on a credential file.** Read it in-process and
+  print key names only, never values (a parser that emits keys). A misfired pattern prints the secret
+  line, and "kept in memory" covers the program under test, not your own inspection commands.
+- **Never symlink real config files into a scratch HOME.** Copy what the test needs, or point only the one
+  binary path at a scratch copy: a symlinked config is the real config, and anything the test session
+  changes lands in the user's file. Never print config lines that may hold secrets; read one field and
+  print only that.
+- **Never switch permission mode** (`bypassPermissions`, `--dangerously-skip-permissions`) **to get past a
+  denied write.** Record the denial in `notes.md`, use a scratchpad path, or stop and report `blocked`
+  when no allowed path exists: a denial is the user's boundary, not an obstacle to route around.
+- **Never whitelist or skip a failing security test** (DLL planting, sandbox, signature) to keep the build
+  green. Leave it failing and return `blocked` with the finding; a masked security test reads as green
+  and a later merge carries it.
+
 ## Test scope: targeted per step, full suite once
 
 - **Per step:** run only the plan's per-step targeted tests — the tests covering files that step

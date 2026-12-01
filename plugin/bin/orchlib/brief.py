@@ -892,9 +892,14 @@ def diff_stat(c, rng):
     return "\n".join(rows) if rows else "(empty diff)"
 
 
-def next_round(c):
-    m = re.match(r"^\s*(\d+)\s*/", c.status.get("review_round") or "")
-    return int(m.group(1)) + 1 if m else 1
+def next_round(c, reviewer):
+    """1 + the highest journaled round of this reviewer's real (non-check) rounds in scope; 1 when none.
+    `status.md`'s `review_round` is a display field and is never read here."""
+    rounds = [rec.get("round") for rec in flow.read_journal(c.task_dir)
+              if flow.kind_of(rec) == "review_round" and rec.get("reviewer") == reviewer and not is_check(rec)
+              and not (c.program and rec.get("milestone") != c.ms)
+              and isinstance(rec.get("round"), int) and not isinstance(rec.get("round"), bool)]
+    return max(rounds) + 1 if rounds else 1
 
 
 def check_not_journaled(c, reviewer, rnd, check=False, cycle=1):
@@ -1127,7 +1132,7 @@ def cmd_brief_review(ns, c, reviewer):
     if check:
         rnd, cycle, docs = check_round(c, ns)
     else:
-        rnd = ns.round if ns.round is not None else next_round(c)
+        rnd = ns.round if ns.round is not None else next_round(c, reviewer)
     if rnd < 1:
         raise OrchError("--round must be at least 1", 1)
     if reviewer == "code":

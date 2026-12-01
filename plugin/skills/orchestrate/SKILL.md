@@ -898,7 +898,7 @@ yourself. `pre-existing:` findings are not routed (step 9), are not in the journ
    N — it refuses. A check never takes a round number of its own, so the next real round is N+1 whether or not checks
    came between.
 5. Increment `review_round` in `status.md` for each real round, never for a check; log it
-   (`orch set review_round=<n>/3 --log "<round n>"`).
+   (`orch set review_round=<n>/3 --log "<round n>"`); the brief numbers its round from the journal, so `review_round` is a display field set after the brief.
 
 After cycle 3 of a round with a blocker still open, **stop**: the cycle cap is never raised and you spend no pass of your own on it. Park a question (`orch ask`) whose options name the disputed or stuck finding; Fable happens only if the user picks it there. Once the user has answered (`orch answer`), `orch brief review` briefs round N+1 over the open blocker (§ Review loops, at the cap).
 
