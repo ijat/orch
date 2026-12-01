@@ -404,6 +404,54 @@ class TestCheck(unittest.TestCase):
         self.assertNotEqual(both, orig_ask)
         self.assertEqual(self.gate_warns(both), [])
 
+    def suite_warns(self, text):
+        return [m for m in self.warns(text) if "runs the whole suite" in m]
+
+    def test_warn_whole_suite_command_in_a_step(self):
+        base = fixture("standard.md")
+        for cmd in ("scripts/gate.sh --fast", "bash scripts/dump-gate.sh", "make test", "just ci", "pnpm run check", "npm test",
+                    "cargo test --workspace", "cargo test", "pytest", "pytest -q", "python3 -m unittest discover -s tests",
+                    "go test ./...", "dotnet test", "cd x && make check"):
+            for field, old in (("done when", "- done when: the views test passes."),):
+                w = self.suite_warns(base.replace(old, "- done when: `%s` passes." % cmd))
+                self.assertEqual(len(w), 1, cmd)
+                self.assertIn("step 3: `", w[0])
+                self.assertIn("full-gate: <why>", w[0])
+        w = self.suite_warns(base.replace("- do: write the password check.", "- do: write the check; run `make test` after.", 1))
+        self.assertEqual(len(w), 1, w)
+
+    def test_no_whole_suite_warn_for_targeted_commands_prose_or_full_gate(self):
+        base = fixture("standard.md")
+        old = "- done when: the views test passes."
+        for cmd in ("python3 -m unittest tests.python.test_brief", "cargo test -p foo", "pnpm vitest run src/a.test.ts",
+                    "pytest tests/test_a.py", "pytest -k login", "python3 -m unittest discover -s tests -p 'test_a.py'", "go test ./pkg/auth", "make test-unit", "npm test -- a.test.js",
+                    "dotnet test App.Tests.csproj", "cargo test login"):
+            self.assertEqual(self.suite_warns(base.replace(old, "- done when: `%s` passes." % cmd)), [], cmd)
+        # prose outside backticks never triggers the matcher
+        self.assertEqual(self.suite_warns(base.replace(old, "- done when: make test passes and pytest is green.")), [])
+        self.assertEqual(self.suite_warns(base.replace(old, "- done when: `x` passes.\n- full-gate: why\n- tier: x").replace("`x`", "`make test`")), [])
+        ok = base.replace(old, "- done when: `make test` passes.\n- full-gate: this step changes the gate.")
+        self.assertEqual(self.suite_warns(ok), [])
+
+    def test_the_prose_gate_warn_and_the_command_warn_print_one_line_per_step(self):
+        base = fixture("standard.md")
+        both = base.replace("- done when: the views test passes.", "- done when: final gate green via `make test`.")
+        self.assertEqual(len(self.gate_warns(both)), 1)
+        self.assertEqual(self.suite_warns(both), [])
+
+    def test_warn_whole_suite_command_in_per_step_verification(self):
+        base = fixture("standard.md")
+        text = base.replace("Run from the repo root.\n", "Run from the repo root. A step commits only after `scripts/gate.sh --fast` passes.\n", 1)
+        w = self.suite_warns(text)
+        self.assertEqual(len(w), 1, w)
+        self.assertIn("Verification \u203a Per step: `scripts/gate.sh --fast` runs the whole suite per step", w[0])
+        # the same command in Final gate, Findings and Files never warns
+        gate = base.replace("`pytest -q` and `ruff check src`.", "`scripts/gate.sh --fast` and `make test`.")
+        self.assertEqual(self.suite_warns(gate), [])
+        self.assertEqual(self.suite_warns(base.replace("## Findings\n", "## Findings\n\nThe `scripts/gate.sh` and `make test` exist.\n", 1)), [])
+        self.assertEqual(self.suite_warns(base.replace("## Files and areas touched\n", "## Files and areas touched\n\n`make test`\n", 1)), [])
+        self.assertEqual(self.suite_warns(base), [])
+
     def test_full_gate_is_a_known_field(self):
         text = fixture("standard.md").replace("- done when: the views test passes.", "- done when: x.\n- full-gate: why")
         st = [s for s in pl.parse_plan(text).steps if s.id == "3"][0]
