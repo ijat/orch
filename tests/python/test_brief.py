@@ -80,7 +80,7 @@ class BriefBase(GitBase):
         rec = dict(kind="review_round", reviewer=reviewer, round=rnd, blockers=0, should_fix=0, nits=0, verdict="pass", **extra)
         if check:
             rec["check"] = True
-        with open(os.path.join(self.d, "journal.jsonl"), "a", encoding="utf-8") as fh:
+        with open(os.path.join(self.d, "journal.jsonl"), "a", encoding="utf-8", newline="\n") as fh:
             fh.write(json.dumps(rec) + "\n")
 
     def fixture_plan(self, name):
