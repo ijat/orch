@@ -14,8 +14,9 @@ import {
   CHANGE_WAKE_TEXT, MULTI_SEP, answerText, asksBecause, changeAnswerOf, changeArgv, changeEffects, differs, isSent, kindOf, listWindow, navList, sendPairs,
   sentEntry, staleChange, unconfirmedParent, isLastToAsk, visibilityOf,
   COMPACT_SEND_NOTE, COMPACT_TOOL, COMPACT_TOOL_FULL, COMPACT_WAKE_TEXT, busyReason,
+  FRESH_NAMES, NO_FRESH, nextFresh, parseFresh,
 } from './lib'
-import type { ItemState, MdLine, MemoryState } from './lib'
+import type { FreshName, FreshSettings, ItemState, MdLine, MemoryState } from './lib'
 import { noteTurnEnd } from '../pa/register'
 import { parseGate, parsePoll, sanitize } from '../pa/lib'
 import type { Gate } from '../pa/lib'
@@ -98,6 +99,9 @@ const paRepo = atom({ plugin: 'orch', key: 'paRepo' } as const, null as string |
 const paBanner = atom({ plugin: 'orch', key: 'paBanner' } as const, null as string | null, { shape: 'pa-banner-1' })
 // A More-tab setting press the CLI refused: its row and the first line (shown until the next press or the next opening of More).
 const paSettingError = atom({ plugin: 'orch', key: 'paSettingError' } as const, null as { name: SettingName; line: string } | null, { shape: 'pa-setting-error-1' })
+// The More tab's Session section (fresh start and instructions): the five values, and a refused press's line (like paSettingError).
+const freshSettings = atom({ plugin: 'orch', key: 'freshSettings' } as const, NO_FRESH, { shape: 'fresh-settings-1' })
+const freshSettingError = atom({ plugin: 'orch', key: 'freshSettingError' } as const, null as { name: FreshName; line: string } | null, { shape: 'fresh-setting-error-1' })
 // The one action in flight (kept for the drawing; `paCurrent` is the truth, set before any await) and the line a finished one leaves
 // under its row until the next action.
 const paActionAtom = atom({ plugin: 'orch', key: 'paAction' } as const, null as PaAction | null, { shape: 'pa-action-1' })
@@ -962,6 +966,33 @@ async function loadPaSettings($: EngineInterface) {
     else next.idleMin = value as number
   }
   await update($, paSettings, s => ({ ...(s ?? NO_SETTINGS), ...next }))
+}
+
+// `orch setting get` of the five Session settings (in parallel); a read that fails or prints something else leaves its value as it was.
+async function loadFreshSettings($: EngineInterface) {
+  const where = await whereIsOrch($)
+  if (!where) return
+  const got = await Promise.all(FRESH_NAMES.map(async name => ({ name, ran: await paRun($, where, ['setting', 'get', name]) })))
+  const next: Partial<FreshSettings> = {}
+  for (const { name, ran } of got) {
+    if (!ran.ok) continue
+    const value = parseFresh(name, ran.stdout)
+    if (value !== null) next[name] = value
+  }
+  await update($, freshSettings, s => ({ ...(s ?? NO_FRESH), ...next }))
+}
+
+// A press on a Session row: set the next value through the CLI (argv array), then read the five again. A value not read (`?`) takes no press.
+async function pressFreshSetting($: EngineInterface, name: FreshName) {
+  const where = await whereIsOrch($)
+  if (!where) return
+  const current = ((await read($, freshSettings)) ?? NO_FRESH)[name]
+  if (current === null) return
+  await update($, freshSettingError, () => null)
+  const ran = await paExec($, where, ['setting', 'set', name, nextFresh(name, current)], RUN_TIMEOUT_MS)
+  if ('timedOut' in ran) await update($, freshSettingError, () => ({ name, line: sanitize(ran.error, 200) }))
+  else if (ran.exitCode !== 0) await update($, freshSettingError, () => ({ name, line: refusalLine(ran.stderr) || `exit ${ran.exitCode}` }))
+  await loadFreshSettings($)
 }
 
 // The repo root of this session's folder (one git call): the card's scope rule for "a new session in the same repo".
@@ -2594,12 +2625,15 @@ export const registerPane: Register = on => {
     let uiRows: Awaited<ReturnType<typeof settingRows>> = []
     // The Project agents settings (More only): the stored values and the gate's note (D14); nothing is read while More is shut.
     let paMore: { settings: PaSettings; gate: Gate | null; error: { name: SettingName; line: string } | null } | null = null
+    // The Session settings (More only): fresh start and where orch's instructions come from.
+    let freshMore: { settings: FreshSettings; error: { name: FreshName; line: string } | null } | null = null
     if (openTab === 'more') {
       await ensureLoaded($)
       uiFormat = await formatRow($)
       uiPills = await pillsRow($)
       uiRows = await settingRows($)
       paMore = { settings: (await read($, paSettings)) ?? NO_SETTINGS, gate: await read($, paGate), error: await read($, paSettingError) }
+      freshMore = { settings: (await read($, freshSettings)) ?? NO_FRESH, error: await read($, freshSettingError) }
     }
 
     // The Doctor section: problems only, fix text dim beneath; none -> one success line.
@@ -2645,12 +2679,30 @@ export const registerPane: Register = on => {
       ]
     }
 
+    // The Session rows: fresh start on resume and at checkpoints, the no-task button, the size that counts as big, where the
+    // instructions come from. Each press sets the next value (`orch setting set`).
+    const freshRows = (m: NonNullable<typeof freshMore>): RenderChildren[] => {
+      const v = m.settings
+      const refused = (name: FreshName) => (m.error?.name === name ? m.error.line : null)
+      const show = (name: FreshName, text: (value: string | number) => string) => (v[name] === null ? '?' : text(v[name]!))
+      const row = (key: string, label: string, name: FreshName, note: string | null, text: (value: string | number) => string = String) =>
+        choice(key, label, show(name, text), refused(name) ?? note, () => pressFreshSetting($, name))
+      return [
+        row('fresh-set:resume', 'Fresh start on resume', 'fresh_resume', 'a big session with a cold cache starts again from its task (off | suggest | auto)'),
+        row('fresh-set:checkpoint', 'Fresh start at checkpoints', 'fresh_checkpoint', 'the orchestrator may ask for it between steps (off | suggest | auto)'),
+        row('fresh-set:adhoc', 'Fresh-start button', 'fresh_adhoc', 'a button for a session without a task; never automatic'),
+        row('fresh-set:threshold', 'Big session from', 'fresh_threshold_k', 'context size that counts as big', n => `${n}K tokens`),
+        row('fresh-set:instructions', 'orch instructions', 'instructions', 'inject: SessionStart adds them | file: the CLAUDE.md block'),
+      ]
+    }
+
     // The More tab: one titled divider per section, each section's rows indented. `spaced` puts a blank row between rows.
     const moreTab = () => {
       const index = indexRows()
       const sections: { title: string; rows: RenderChildren[]; spaced?: boolean }[] = [
         ...(index.length > 0 ? [{ title: 'Index', rows: index }] : []),
         ...(paMore ? [{ title: 'Project agents', spaced: true, rows: paSettingRows(paMore) }] : []),
+        ...(freshMore ? [{ title: 'Session', spaced: true, rows: freshRows(freshMore) }] : []),
         {
           title: 'Advanced options',
           spaced: true,
@@ -2715,11 +2767,13 @@ export const registerPane: Register = on => {
             // returns. Folding runs none. Mythos first, as before.
             if (opening) {
               await update($, paSettingError, () => null)   // a refused press's line lasts until the settings are read again
+              await update($, freshSettingError, () => null)
               void ensureLoaded($)    // orch-ui's stored settings
               void loadMythos($)      // the CLI's value, in case it changed since the last look
               void loadAgentDocs($)
               void loadMemory($)
               void loadPaSettings($)  // the Project agents settings (D3)
+              void loadFreshSettings($)  // the Session settings
             }
           }}>
             <Text bold={openTab === t.id ? true : undefined} underline={openTab === t.id ? true : undefined}

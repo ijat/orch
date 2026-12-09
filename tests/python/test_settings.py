@@ -140,6 +140,52 @@ class TestSetting(core.Base):
             self.assertIn("value not allowed for project_agent_idle_min, project_agents_max",
                           str(doctor.check_settings_orch(None)))
 
+    def check_choice(self, name, default, values, bad):
+        """default, each valid value round-trips, a bad one (or none) exits 1 and changes nothing."""
+        self.assertEqual(self.get(name), default + "\n")
+        self.assertFalse(os.path.exists(self.file()))
+        for value in values:
+            self.assertEqual(self.ok("setting", "set", name, value)[0], value + "\n")
+            self.assertEqual((self.get(name), self.stored()[name]), (value + "\n", value))
+        before = self.stored()
+        for value in bad:
+            self.assertIn("must be one of: " + " | ".join(values), self.refuse(1, "setting", "set", name, value), value)
+        self.refuse(1, "setting", "set", name)
+        self.assertEqual(self.stored(), before)
+
+    def test_fresh_resume(self):
+        self.check_choice("fresh_resume", "auto", ("off", "suggest", "auto"), ("on", "AUTO", "offer", ""))
+
+    def test_fresh_checkpoint(self):
+        self.check_choice("fresh_checkpoint", "auto", ("off", "suggest", "auto"), ("on", "Suggest", "offer", ""))
+
+    def test_fresh_adhoc(self):
+        self.check_choice("fresh_adhoc", "on", ("on", "off"), ("auto", "yes", "ON", ""))
+
+    def test_instructions(self):
+        self.check_choice("instructions", "inject", ("inject", "file"), ("on", "Inject", "both", ""))
+
+    def test_fresh_threshold_k(self):
+        self.assertEqual(self.get("fresh_threshold_k"), "250\n")
+        self.assertFalse(os.path.exists(self.file()))
+        for value in (50, 150, 900):
+            self.assertEqual(self.ok("setting", "set", "fresh_threshold_k", str(value))[0], "%d\n" % value)
+            self.assertIs(type(self.stored()["fresh_threshold_k"]), int)
+            self.assertEqual((self.stored()["fresh_threshold_k"], self.get("fresh_threshold_k")), (value, "%d\n" % value))
+        before = self.stored()
+        for value in ("49", "901", "x", "250.0", "-1", "+250", " 250", "", "1" * 5000):
+            self.assertIn("must be an integer from 50 to 900", self.refuse(1, "setting", "set", "fresh_threshold_k", value), value)
+        self.refuse(1, "setting", "set", "fresh_threshold_k")
+        self.assertEqual(self.stored(), before)
+
+    def test_a_stored_fresh_value_that_is_not_allowed_reads_as_the_default(self):
+        for name, default, bad in (("fresh_resume", "auto", ("on", True, 3)), ("fresh_checkpoint", "auto", ("offer", None)),
+                                   ("fresh_adhoc", "on", ("auto", False)), ("instructions", "inject", ("both", 1)),
+                                   ("fresh_threshold_k", "250", ("250", 49, 901, True))):
+            for value in bad:
+                self.write({name: value})
+                self.assertEqual(self.get(name), default + "\n", (name, value))
+
     def test_unknown_name_and_bad_values_exit_1(self):
         self.assertIn("unknown setting", self.refuse(1, "setting", "get", "nope"))
         self.assertIn("unknown setting", self.refuse(1, "setting", "set", "nope", "on"))

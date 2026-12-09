@@ -107,6 +107,9 @@ type World = {
   paRuns: string[][]; paFull: string[][]; gitRuns: string[][]; gitOut: string | null
   // The More tab's Project agents settings (step 5): `setting set project_agent*` fails when `paSetRefuses`; `paOnSet` runs after a
   // set that worked (a test makes the gate follow the value); `paSettingHang` holds every `setting get project_agent*` until it settles.
+  // The Session settings (fresh start, instructions): the CLI's stored values (defaults as the CLI's), every `setting get|set` of
+  // them in `freshRuns` (not in `settingRuns`), and whether a `set` fails.
+  fresh: Record<string, string>; freshRuns: string[][]; freshRefuses?: boolean
   paSetRefuses?: boolean; paOnSet?: (name: string, value: string) => void; paSettingHang?: Promise<unknown>
   // The verbs of the actions (close, focus, release, adopt, open, check ask|override), answered by this when set; it may return a
   // promise (a call that waits) or throw (a call that times out). Recorded in `paRuns` like the reads.
@@ -147,6 +150,7 @@ function world(on: On, result: Ran = { exitCode: 0, stdout: OUTPUT, stderr: '' }
     doctorRuns: [], doctor: { exitCode: 0, stdout: '', stderr: '' }, doctorFixed: { exitCode: 0, stdout: '', stderr: '' },
     files: new Set(['/home/u/.claude/orch-data/bin/orch-index', 'C:/home/u/.claude/orch-data/bin/orch-index.exe']), uname: 'Darwin arm64\n',
     paRuns: [], paFull: [], gitRuns: [], gitOut: '/proj/.git\n',
+    fresh: { fresh_resume: 'auto', fresh_checkpoint: 'auto', fresh_adhoc: 'on', fresh_threshold_k: '250', instructions: 'inject' }, freshRuns: [],
   }
   mock.env(on, env)
   // A test host that is not Windows resolves `C:/…` against the working directory: compare from the drive letter on.
@@ -242,6 +246,16 @@ function world(on: On, result: Ran = { exitCode: 0, stdout: OUTPUT, stderr: '' }
       w.docsRuns.push([...e.argv])
       if (!w.docsFails) w.agentDocs = verb === 'enable' ? 'on' : 'off'
       return { value: { exitCode: w.docsFails ? 1 : 0, stdout: w.docsFails ? '' : `wrote a hook\n${w.docsOut}\n`, stderr: w.docsFails ? 'orch: could not write the hooks\n' : '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    if (e.argv.includes('setting') && /^(fresh_|instructions$)/.test(e.argv[e.argv.indexOf('setting') + 2] ?? '')) {
+      const [verb, name, value] = e.argv.slice(e.argv.indexOf('setting') + 1)
+      w.freshRuns.push([...e.argv])
+      if (verb === 'set') {
+        if (w.freshRefuses) return out({ exitCode: 1, stdout: '', stderr: 'orch: setting is not writable here\n' })
+        w.fresh[name!] = value!
+        return out({ exitCode: 0, stdout: `${value}\n`, stderr: '' })
+      }
+      return out({ exitCode: 0, stdout: `${w.fresh[name!]}\n`, stderr: '' })
     }
     if (e.argv.includes('setting')) {
       // `orch setting get|set mythos_review`: the CLI's own file, here a field of the world.
@@ -4713,13 +4727,13 @@ test('a section with nothing to show has no divider', async ($, on) => {
   await ui.unmount()
 })
 
-test('the More tab is sectioned: Index, Advanced options, orch-ui, Doctor, About, a blank row each side', async ($, on) => {
+test('the More tab is sectioned: Index, Project agents, Session, Advanced options, orch-ui, Doctor, About, a blank row each side', async ($, on) => {
   const ui = await layoutPane($, on, [PROGRAM])
   await ui.press({ key: 'tab:more' })
   const all = await drawnRows(ui)
   const card = all.slice(all.lastIndexOf('╭'))
   const dividers = card.flatMap((r, i) => (r.startsWith('── ') ? [{ r, i }] : []))
-  expect(dividers.map(d => d.r.replace(/ ─+$/, '').slice(3))).toEqual(['Index', 'Project agents', 'Advanced options', 'orch-ui', 'Doctor', 'About'])
+  expect(dividers.map(d => d.r.replace(/ ─+$/, '').slice(3))).toEqual(['Index', 'Project agents', 'Session', 'Advanced options', 'orch-ui', 'Doctor', 'About'])
   for (const d of dividers) {
     expect(d.r).toHaveLength(56)
     expect(card[d.i - 1]).toBe('')
@@ -4728,10 +4742,10 @@ test('the More tab is sectioned: Index, Advanced options, orch-ui, Doctor, About
     expect(card[d.i + 2]).not.toBe('')
   }
   // Notes stay, one blank row between rows; the two About rows stay together.
-  const opts = card.slice(dividers[2]!.i, dividers[3]!.i)
+  const opts = card.slice(dividers[3]!.i, dividers[4]!.i)
   expect(opts[2]).toMatch(/^\[x\] AI summaries/)
   expect(opts.slice(3, 6)).toEqual(['off shows the original text', '', expect.stringMatching(/^\[ \] Auto-answer/)])
-  expect(card.slice(dividers[5]!.i + 2, -1).map(r => r.split(' ')[0])).toEqual(['orch', 'orch-index'])
+  expect(card.slice(dividers[6]!.i + 2, -1).map(r => r.split(' ')[0])).toEqual(['orch', 'orch-index'])
   await ui.unmount()
 })
 
@@ -4741,7 +4755,7 @@ test('the Index section is drawn only when it has rows', async ($, on) => {
   const ui = await $.ui.mount(PANE60('terminal'))
   await ui.press({ key: 'tab:more' })
   const all = await drawnRows(ui)
-  expect(all.filter(r => r.startsWith('── ')).map(r => r.replace(/ ─+$/, '').slice(3))).toEqual(['Project agents', 'Advanced options', 'orch-ui', 'Doctor'])
+  expect(all.filter(r => r.startsWith('── ')).map(r => r.replace(/ ─+$/, '').slice(3))).toEqual(['Project agents', 'Session', 'Advanced options', 'orch-ui', 'Doctor'])
   await ui.unmount()
 })
 
@@ -4771,6 +4785,55 @@ test('More: the three Project agents rows show the settings; each press runs `se
   await ui.press({ key: 'pa-set:idle' })                       // 30 -> 60
   expect(w.paRuns).toContainEqual(['setting', 'set', 'project_agent_idle_min', '60'])
   expect(await buttonText(ui, 'pa-set:idle')).toBe('Close after idle: 60 min')
+  await ui.unmount()
+})
+
+test('More: the five Session rows show the settings; each press runs `setting set` with the next value', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab:more' })
+  expect(await buttonText(ui, 'fresh-set:resume')).toBe('Fresh start on resume: auto')
+  expect(await buttonText(ui, 'fresh-set:checkpoint')).toBe('Fresh start at checkpoints: auto')
+  expect(await buttonText(ui, 'fresh-set:adhoc')).toBe('Fresh-start button: on')
+  expect(await buttonText(ui, 'fresh-set:threshold')).toBe('Big session from: 250K tokens')
+  expect(await buttonText(ui, 'fresh-set:instructions')).toBe('orch instructions: inject')
+  const sets = () => w.freshRuns.filter(a => a[2] === 'set')
+  await ui.press({ key: 'fresh-set:resume' })                  // auto -> off
+  expect(sets().at(-1)![0]).toBe(ORCH)                         // an argv array through the one orch path
+  expect(sets().at(-1)!.slice(-3)).toEqual(['set', 'fresh_resume', 'off'])
+  expect(await buttonText(ui, 'fresh-set:resume')).toBe('Fresh start on resume: off')
+  await ui.press({ key: 'fresh-set:resume' })                  // off -> suggest
+  expect(sets().at(-1)!.slice(-3)).toEqual(['set', 'fresh_resume', 'suggest'])
+  await ui.press({ key: 'fresh-set:checkpoint' })              // auto -> off
+  expect(sets().at(-1)!.slice(-3)).toEqual(['set', 'fresh_checkpoint', 'off'])
+  await ui.press({ key: 'fresh-set:adhoc' })                   // on -> off
+  expect(sets().at(-1)!.slice(-3)).toEqual(['set', 'fresh_adhoc', 'off'])
+  await ui.press({ key: 'fresh-set:threshold' })               // 250 -> 400
+  expect(sets().at(-1)!.slice(-3)).toEqual(['set', 'fresh_threshold_k', '400'])
+  expect(await buttonText(ui, 'fresh-set:threshold')).toBe('Big session from: 400K tokens')
+  await ui.press({ key: 'fresh-set:threshold' })               // 400 -> 150
+  expect(sets().at(-1)!.slice(-3)).toEqual(['set', 'fresh_threshold_k', '150'])
+  await ui.press({ key: 'fresh-set:instructions' })            // inject -> file
+  expect(sets().at(-1)!.slice(-3)).toEqual(['set', 'instructions', 'file'])
+  expect(await buttonText(ui, 'fresh-set:instructions')).toBe('orch instructions: file')
+  expect(w.fresh).toEqual({ fresh_resume: 'suggest', fresh_checkpoint: 'off', fresh_adhoc: 'off', fresh_threshold_k: '150', instructions: 'file' })
+  await ui.unmount()
+})
+
+test('More: an unreadable Session setting shows ? and takes no press; a refused press shows its line', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.fresh.fresh_adhoc = 'maybe'
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab:more' })
+  expect(await buttonText(ui, 'fresh-set:adhoc')).toBe('Fresh-start button: ?')
+  await ui.press({ key: 'fresh-set:adhoc' })
+  expect(w.freshRuns.some(a => a[2] === 'set')).toBe(false)
+  w.freshRefuses = true
+  await ui.press({ key: 'fresh-set:resume' })
+  expect(await paTexts(ui)).toContain('setting is not writable here')
+  expect(await buttonText(ui, 'fresh-set:resume')).toBe('Fresh start on resume: auto')
   await ui.unmount()
 })
 

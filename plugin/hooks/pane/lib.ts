@@ -1077,3 +1077,40 @@ export function askContext(tasks: readonly StatusTask[], limit = 60000): string 
   }
   return last
 }
+
+// -- session settings (fresh start, instructions) -------------------------------------------------------
+// The five settings of the More tab's Session section. Each is read with `orch setting get` and changed with `orch setting set`;
+// the CLI is the truth, the pane only shows the value and presses to the next one.
+
+export type FreshName = 'fresh_resume' | 'fresh_checkpoint' | 'fresh_adhoc' | 'fresh_threshold_k' | 'instructions'
+export const FRESH_NAMES: FreshName[] = ['fresh_resume', 'fresh_checkpoint', 'fresh_adhoc', 'fresh_threshold_k', 'instructions']
+// The value of each (null until a read gave one): a word, or the threshold in thousands of tokens.
+export type FreshSettings = Record<FreshName, string | number | null>
+export const NO_FRESH: FreshSettings = { fresh_resume: null, fresh_checkpoint: null, fresh_adhoc: null, fresh_threshold_k: null, instructions: null }
+
+// The words each setting allows, in the order a press cycles through them; the threshold has presets instead.
+const FRESH_WORDS: Record<Exclude<FreshName, 'fresh_threshold_k'>, string[]> = {
+  fresh_resume: ['off', 'suggest', 'auto'],
+  fresh_checkpoint: ['off', 'suggest', 'auto'],
+  fresh_adhoc: ['on', 'off'],
+  instructions: ['inject', 'file'],
+}
+const FRESH_THRESHOLDS = [150, 250, 400]
+
+// `orch setting get <name>`'s stdout; null when it is not a value of that setting.
+export function parseFresh(name: FreshName, stdout: string): string | number | null {
+  const text = stdout.trim()
+  if (name === 'fresh_threshold_k') return /^[0-9]{1,4}$/.test(text) ? Number(text) : null
+  return FRESH_WORDS[name].includes(text) ? text : null
+}
+
+// The value the next press sets: the next word; a threshold goes to the first preset above it, past the last to the first.
+export function nextFresh(name: FreshName, current: string | number | null): string {
+  if (name === 'fresh_threshold_k') {
+    const n = typeof current === 'number' ? current : Number(current)
+    const above = Number.isFinite(n) ? FRESH_THRESHOLDS.find(s => s > n) : undefined
+    return String(above ?? FRESH_THRESHOLDS[0]!)
+  }
+  const words = FRESH_WORDS[name]
+  return words[(words.indexOf(String(current)) + 1) % words.length]!
+}
