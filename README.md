@@ -76,15 +76,18 @@ Two optional steps make it work better:
 Without it, orch can't tell how close you are to the limit, so it runs slower the whole time and can't pause
 or resume on its own.
 
-**2. Let Claude offer it.** A skill only loads when you ask for it by name. To have Claude offer orch for
-bigger tasks, and pick up pending work when you say "resume", add its rules to `~/.claude/CLAUDE.md`:
+**2. Let Claude offer it.** Nothing to install: orch's rules (offer orch for bigger tasks, pick up pending work when
+you say "resume") are added to every session when it starts, so `~/.claude/CLAUDE.md` stays yours. To have them in
+your file instead, switch the setting and write the block:
 
 ```bash
+orch setting set instructions file                             # or More › Session › "orch instructions" in the pane
 ~/.claude/orch-data/bin/orch install-instructions --dry-run   # show the change
 ~/.claude/orch-data/bin/orch install-instructions             # write it (keeps a backup)
 ```
 
-The rules sit in a marked block: a re-run updates it, and `--uninstall` removes it.
+The rules sit in a marked block: a re-run updates it, and `--uninstall` removes it. With the block already in your
+file, nothing is added at session start, so the rules are never there twice.
 
 ## 🚀 Use
 
@@ -120,6 +123,25 @@ The pane sits beside the chat and shows each task:
 It opens by itself when you start a session in a repo with an active task. Its More tab holds the settings,
 including the "orch-ui" section for the optional mod that redraws the orchestrator's longer replies in a cleaner
 layout. That mod is off by default, and each redraw costs one model call.
+
+**Fresh start.** A big session whose prompt cache has gone cold is expensive to carry on: the next message re-reads
+all of it. orch-pane can start a new conversation from the task's files instead. It does this on the terminal only
+(in the desktop app and VS Code it shows a toast instead), the old conversation stays and is named for `/resume`,
+and it never happens while an agent or a spawn is running, or more than once per task step. The settings are in the
+More tab's **Session** section (`orch setting set <name> <value>` is the same thing):
+
+| Setting | Values (default first) | What it does |
+|---|---|---|
+| `fresh_resume` | `auto`, `suggest`, `off` | A session resumed at or above the size below with a cold cache (the prompt cache's recorded expiry, else the transcript idle for over an hour) starts fresh before your first prompt and runs `orch resume` on its task. `suggest` shows a button and a toast instead. |
+| `fresh_checkpoint` | `auto`, `suggest`, `off` | The orchestrator can ask for a fresh start at a checkpoint (the `fresh_when_idle` tool); the pane swaps when the turn ends. At a plan gate it only offers. `compact_when_idle` stays for smaller sessions or when this is off. |
+| `fresh_adhoc` | `on`, `off` | For a session with no task: a big one shows the button "Start fresh with my last messages" in the pane. Never automatic. |
+| `fresh_threshold_k` | `250` (50 to 900; the pane cycles 150, 250, 400) | The context size, in thousands of tokens, that counts as big. |
+| `instructions` | `inject`, `file` | Where orch's rules come from (step 2 above). |
+
+A fresh start inside a task carries none of your messages: the new conversation holds one note from orch that says
+what happened and tells Claude to run `orch resume <task>`, whose packet also lists any agent an earlier session left
+running, with the commits and uncommitted files in its worktree, so work is continued, not restarted. The button
+for a session with no task carries up to five of your last messages, marked as already handled.
 
 Prefer a browser? `orch dashboard --serve` serves a read-only page on `127.0.0.1:8765`.
 
