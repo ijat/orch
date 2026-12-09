@@ -36,7 +36,7 @@ reason; never block. Record
   reviewer (roadmaps, plans written at `fable/high`, plans whose Summary names an `undo:` artifact) and the approval are unchanged.
 - **At the gate**, add one line: the implement/review loop is cheaper in a fresh session (`/clear`,
   then "resume <repo>/<slug>") since this one carries the whole planning conversation; staying keeps
-  it at hand. Their choice. A resumed session stays in interactive mode and under the same boundary.
+  it at hand; orch-pane starts fresh by itself when a resumed big session has gone cold. Their choice. A resumed session stays in interactive mode and under the same boundary.
 - **Program mode:** you write `roadmap.md`; milestone `plan.md`s are spawned per `PROGRAM.md` unless
   the user asks you to write one.
 - **Later plan revisions** (an implementer's `plan_flag`, a blocker, user feedback): you append them.

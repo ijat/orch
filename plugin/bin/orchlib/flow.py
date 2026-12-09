@@ -281,6 +281,7 @@ def cmd_spawn(ns, extra):
         out.append(rec("spawn", [("role", "=", role), ("agent", "=", ns.agent), ("tier", "=", ns.tier),
                                  ("steps", ":=", json.dumps(steps)), ("usage_5h", ":=", json.dumps(u5)),
                                  ("usage_7d", ":=", json.dumps(u7))] + ([("head", "=", head)] if head else [])
+                                 + ([("session", "=", st.driver_session_id())] if st.driver_session_id() else [])
                                  + ([("reused", ":=", "true")] if ns.reused else [])
                                  + ([("agent_id", "=", ns.agent_id)] if ns.agent_id is not None else [])
                                  + ([("brief_mtime", ":=", json.dumps(brief_seen))] if brief_seen is not None else [])

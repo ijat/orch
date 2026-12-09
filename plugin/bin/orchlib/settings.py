@@ -42,6 +42,13 @@ SETTINGS = {
     # How many agents orch may have open at once, and the idle minutes after which one is closed.
     "project_agents_max": (6, IntRange(1, 20)),
     "project_agent_idle_min": (30, IntRange(5, 1440)),
+    # Fresh start (a session's own cleanup): when the pane may swap a big, cold session for a fresh one seeded from the task.
+    "fresh_resume": ("auto", ("off", "suggest", "auto")),        # at a resumed session's start
+    "fresh_checkpoint": ("auto", ("off", "suggest", "auto")),    # at an orchestrator checkpoint (fresh_when_idle)
+    "fresh_adhoc": ("on", ("on", "off")),                        # the no-task button (never automatic)
+    "fresh_threshold_k": (250, IntRange(50, 900)),               # "big" = this many thousand tokens or more
+    # Where orch's instructions reach a session: SessionStart's additionalContext, or the CLAUDE.md block (install-instructions).
+    "instructions": ("inject", ("inject", "file")),
 }
 BAD_VALUE_EXITS_2 = ("project_agents", "project_agents_max", "project_agent_idle_min")
 

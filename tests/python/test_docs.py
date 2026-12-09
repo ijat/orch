@@ -1,6 +1,7 @@
 """orch docs store verbs: layout, name resolution, adopt/add/link, status, commit. Temp store and temp repos only."""
 import contextlib
 import io
+import json
 import os
 import shlex
 import shutil
@@ -1530,24 +1531,43 @@ class TestEnable(Base):
 
 
 class TestNudge(Base):
-    def switch(self, value):
-        os.makedirs(self.data, exist_ok=True)
-        with open(os.path.join(self.data, "settings.json"), "w", encoding="utf-8", newline="\n") as fh:
-            fh.write('{"agent_docs": "%s"}' % value)
+    """`orch session-start`'s stdout: one JSON object (the hook's additionalContext) or nothing. The nudge tests keep the
+    instruction block out (`instructions` = file) so the context is the nudge line alone."""
 
-    def start(self, cwd):
-        res = self.sh(cwd, sys.executable, LAUNCHER, "session-start", os.path.join(self.tmp, "plugin-root"))
+    def switch(self, value, **more):
+        os.makedirs(self.data, exist_ok=True)
+        data = {"agent_docs": value, "instructions": "file"}
+        data.update(more)
+        with open(os.path.join(self.data, "settings.json"), "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(data, fh)
+
+    def start(self, cwd, stdin=None):
+        res = self.sh(cwd, sys.executable, LAUNCHER, "session-start", os.path.join(self.tmp, "plugin-root"), stdin=stdin)
         return res
 
-    def line(self, cwd):
-        res = self.start(cwd)
+    def context(self, res):
+        """The additionalContext of a run's stdout ('' for no output); the JSON is the whole of stdout."""
         self.assertEqual(res.returncode, 0, res.stderr)
-        return res.stdout
+        if res.stdout == "":
+            return ""
+        self.assertTrue(res.stdout.endswith("\n") and res.stdout.count("\n") == 1, res.stdout)
+        out = json.loads(res.stdout)
+        self.assertEqual(list(out), ["hookSpecificOutput"])
+        self.assertEqual(sorted(out["hookSpecificOutput"]), ["additionalContext", "hookEventName"])
+        self.assertEqual(out["hookSpecificOutput"]["hookEventName"], "SessionStart")
+        return out["hookSpecificOutput"]["additionalContext"]
+
+    def line(self, cwd):
+        text = self.context(self.start(cwd))
+        return text + "\n" if text else ""
 
     def test_off_is_silent_even_with_agent_docs_present(self):
         r = self.repo("n1")
         with open(os.path.join(r, "CLAUDE.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("x\n")
+        os.makedirs(self.data, exist_ok=True)       # agent_docs never set (its default is off); only the block is kept out
+        with open(os.path.join(self.data, "settings.json"), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write('{"instructions": "file"}')
         self.assertEqual(self.line(r), "")
         self.switch("off")
         self.assertEqual(self.line(r), "")
@@ -1636,7 +1656,98 @@ class TestNudge(Base):
         def bad(root):
             raise OSError("no link")
         code, out = self.run_branch(**{"orchlib.docs.session_nudge": nudge, "orchlib.paths.update_pointer": bad})
-        self.assertEqual((code, out), (3, "orch docs: hello\n"))
+        self.assertEqual(code, 3)
+        self.assertEqual(json.loads(out)["hookSpecificOutput"]["additionalContext"], "orch docs: hello")
+
+    # -- instruction injection --------------------------------------------------------------------------------
+
+    def claude_md(self, text):
+        path = os.path.join(self.env["HOME"], ".claude", "CLAUDE.md")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        return path
+
+    def written_block(self):
+        """The block `install-instructions` writes, read back from a scratch file (the settings as they are now)."""
+        scratch = os.path.join(self.tmp, "scratch-CLAUDE.md")
+        res = self.sh(self.tmp, sys.executable, LAUNCHER, "install-instructions", "--file", scratch)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return slurp(scratch).rstrip("\n")
+
+    def test_it_injects_the_block_install_instructions_would_write_on_every_source(self):
+        self.switch("off", instructions="inject")
+        want = self.written_block()
+        self.assertIn("## Orchestration mode", want)
+        for stdin in (None, "", "not json", "[1", json.dumps({"source": "startup"}), json.dumps({"source": "resume"}),
+                      json.dumps({"source": "clear"}), json.dumps({"source": "compact"}), json.dumps({"source": "fork"})):
+            self.assertEqual(self.context(self.start(self.tmp, stdin=stdin)), want, stdin)
+
+    def test_the_default_is_inject(self):
+        os.makedirs(self.data, exist_ok=True)
+        self.assertEqual(self.context(self.start(self.tmp)), self.written_block())
+
+    def test_a_block_in_the_global_file_means_nothing_is_injected(self):
+        self.switch("off", instructions="inject")
+        scratch = self.claude_md("# Mine\n")
+        self.assertEqual(self.sh(self.tmp, sys.executable, LAUNCHER, "install-instructions", "--file", scratch).returncode, 0)
+        self.assertIn("orch:begin", slurp(scratch))
+        self.assertEqual(self.start(self.tmp).stdout, "")
+        self.assertEqual(slurp(scratch).count("orch:begin"), 1)
+
+    def test_a_file_without_a_block_still_gets_the_injection(self):
+        self.switch("off", instructions="inject")
+        self.claude_md("# Mine\n\n- my own rule\n")
+        self.assertEqual(self.context(self.start(self.tmp)), self.written_block())
+
+    def test_the_file_setting_injects_nothing(self):
+        self.switch("off", instructions="file")
+        self.assertEqual(self.start(self.tmp).stdout, "")
+        self.assertEqual(self.start(self.tmp, stdin="not json").stdout, "")
+
+    def test_the_agent_docs_section_follows_the_setting(self):
+        self.switch("off", instructions="inject")
+        self.assertNotIn("Agent docs stay out of repos", self.context(self.start(self.tmp)))
+        self.switch("on", instructions="inject")
+        text = self.context(self.start(self.tmp))
+        self.assertIn("Agent docs stay out of repos", text)
+        self.assertNotIn("orch:if", text)
+        self.assertEqual(text, self.written_block())
+
+    def test_the_nudge_goes_inside_the_json_after_the_block_or_alone(self):
+        r = self.repo("inj1")
+        with open(os.path.join(r, "CLAUDE.md"), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("x\n")
+        nudge = "orch docs: agent docs here are not in the private store: CLAUDE.md \u2014 move them: orch docs adopt CLAUDE.md"
+        self.switch("on", instructions="inject")
+        text = self.context(self.start(r))
+        self.assertEqual(text, self.written_block() + "\n" + nudge)
+        self.switch("on", instructions="file")                       # nothing injected: the nudge alone, still JSON
+        self.assertEqual(self.context(self.start(r)), nudge)
+        self.switch("on", instructions="inject")
+        scratch = self.claude_md("# Mine\n")
+        self.sh(self.tmp, sys.executable, LAUNCHER, "install-instructions", "--file", scratch)
+        self.assertEqual(self.context(self.start(r)), nudge)       # the file block exists: the nudge alone
+        self.switch("off", instructions="inject")
+        self.assertEqual(self.start(r).stdout, "")                 # block in the file, agent_docs off: nothing
+
+    def test_a_damaged_block_or_a_failing_render_prints_nothing_and_exits_0(self):
+        self.switch("off", instructions="inject")
+        self.claude_md("<!-- orch:begin (x) -->\nrules\n")
+        res = self.start(self.tmp)
+        self.assertEqual((res.returncode, res.stdout), (0, ""))
+        boom = mock.Mock(side_effect=RuntimeError("boom"))
+        code, out = self.run_branch(**{"orchlib.instructions.session_text": boom})
+        self.assertEqual((code, out), (0, ""))
+        self.assertTrue(boom.called)
+
+    def test_the_hook_line_keeps_its_or_true(self):
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "plugin", "hooks", "hooks.json"),
+                  encoding="utf-8") as fh:
+            hooks = json.load(fh)
+        command = hooks["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+        self.assertIn("orch-session-start.sh", command)
+        self.assertTrue(command.endswith("|| true"), command)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,9 @@
 // Pure logic of the pane: no `$`, no JSX. register.tsx draws with it; the tests call it directly.
-import type { ChangeDraft, Draft, DoctorReport, IndexStatus, ShowIf, StatusOption, StatusQuestion, StatusRole, StatusTask, Visibility } from '../../types'
+import type {
+  ChangeDraft, Draft, DoctorReport, FreshName, FreshReason, FreshSettings, IndexStatus, ShowIf, StatusOption, StatusQuestion, StatusRole, StatusTask, Visibility,
+} from '../../types'
+
+export type { FreshName, FreshReason, FreshSettings }
 
 // -- small text helpers ---------------------------------------------------------------------------
 
@@ -1076,4 +1080,144 @@ export function askContext(tasks: readonly StatusTask[], limit = 60000): string 
     if (last.length <= limit) return last
   }
   return last
+}
+
+// -- session settings (fresh start, instructions) -------------------------------------------------------
+// The five settings of the More tab's Session section. Each is read with `orch setting get` and changed with `orch setting set`;
+// the CLI is the truth, the pane only shows the value and presses to the next one.
+
+export const FRESH_NAMES: FreshName[] = ['fresh_resume', 'fresh_checkpoint', 'fresh_adhoc', 'fresh_threshold_k', 'instructions']
+// The value of each (null until a read gave one): a word, or the threshold in thousands of tokens.
+export const NO_FRESH: FreshSettings = { fresh_resume: null, fresh_checkpoint: null, fresh_adhoc: null, fresh_threshold_k: null, instructions: null }
+
+// The words each setting allows, in the order a press cycles through them; the threshold has presets instead.
+const FRESH_WORDS: Record<Exclude<FreshName, 'fresh_threshold_k'>, string[]> = {
+  fresh_resume: ['off', 'suggest', 'auto'],
+  fresh_checkpoint: ['off', 'suggest', 'auto'],
+  fresh_adhoc: ['on', 'off'],
+  instructions: ['inject', 'file'],
+}
+const FRESH_THRESHOLDS = [150, 250, 400]
+
+// `orch setting get <name>`'s stdout; null when it is not a value of that setting.
+export function parseFresh(name: FreshName, stdout: string): string | number | null {
+  const text = stdout.trim()
+  if (name === 'fresh_threshold_k') return /^[0-9]{1,4}$/.test(text) ? Number(text) : null
+  return FRESH_WORDS[name].includes(text) ? text : null
+}
+
+// The value the next press sets: the next word; a threshold goes to the first preset above it, past the last to the first.
+export function nextFresh(name: FreshName, current: string | number | null): string {
+  if (name === 'fresh_threshold_k') {
+    const n = typeof current === 'number' ? current : Number(current)
+    const above = Number.isFinite(n) ? FRESH_THRESHOLDS.find(s => s > n) : undefined
+    return String(above ?? FRESH_THRESHOLDS[0]!)
+  }
+  const words = FRESH_WORDS[name]
+  return words[(words.indexOf(String(current)) + 1) % words.length]!
+}
+
+// -- fresh start ----------------------------------------------------------------------------------------
+// A big session starts again from one note orch writes (`$.session.load` with one seed row): on resume with a cold cache, at a
+// checkpoint the model asks for (`fresh_when_idle`), or from the pane's button in a session without a task. The note is orch's
+// voice, never the user's: it says what happened and how to go back; a task's fresh start names the task to resume and carries
+// no messages, only the no-task button carries the user's last few as quotes.
+
+export const FRESH_TOOL = 'fresh_when_idle'
+export const FRESH_TOOL_FULL = `mcp__orch__${FRESH_TOOL}`
+export type FreshMode = 'off' | 'suggest' | 'auto'
+// D2: up to five of the user's messages, newest last, each cut to 2,000 characters.
+export const FRESH_KEEP = 5
+export const FRESH_CUT = 2000
+// The lowest threshold `orch setting` allows (thousands of tokens): a session below it is never big, whatever the setting says.
+export const FRESH_MIN_K = 50
+export const FRESH_DEFAULT_K = 250
+export const FRESH_SEED_START = 'orch started this conversation fresh to save tokens'
+export const FRESH_BUTTON = 'Start fresh with my last messages'
+
+// The wake after a checkpoint's fresh start: fixed, naming only the task.
+export const FRESH_WAKE_TEXT = (task: string) =>
+  `orch-pane: the conversation was started fresh at your request (fresh_when_idle). Follow orch's note above: run \`orch resume ${task}\` and carry on from its packet.`
+
+// What each entry point does under the settings: resume and checkpoint follow theirs; the button is never automatic (a press is
+// the person's own ask). `clicked`: the person pressed the button, which turns suggest into a swap. An unread setting is off.
+export function freshMode(reason: FreshReason, s: FreshSettings, clicked: boolean): FreshMode {
+  const value = reason === 'resume' ? s.fresh_resume : reason === 'checkpoint' ? s.fresh_checkpoint : s.fresh_adhoc === 'on' ? 'suggest' : 'off'
+  if (value !== 'suggest' && value !== 'auto') return 'off'
+  return clicked ? 'auto' : value
+}
+
+// The threshold in tokens: the setting (thousands), its default when unread, never below the CLI's lowest.
+export const freshThreshold = (s: FreshSettings) =>
+  Math.max(FRESH_MIN_K, typeof s.fresh_threshold_k === 'number' ? s.fresh_threshold_k : FRESH_DEFAULT_K) * 1000
+
+const TASK_OVER = ['done', 'abandoned', 'merged']
+// The task this session drives (`this_session`, from `orch status --json --session`): exactly one that is not over, else null.
+export function freshTaskOf(tasks: readonly StatusTask[]): StatusTask | null {
+  const mine = tasks.filter(t => t.this_session === true && !TASK_OVER.includes(t.state))
+  return mine.length === 1 ? mine[0]! : null
+}
+
+// D5's once-per-step key: the current step(s), else the state and how many steps are done.
+export function freshStepKey(t: StatusTask): string {
+  const cur = t.steps.current?.filter(Boolean) ?? []
+  return `fresh:${t.id}:${cur.length > 0 ? cur.join('+') : `${t.state}-${t.steps.done ?? 0}`}`
+}
+
+// One text cut to `max` characters, the cut marked.
+export const cutText = (text: string, max = FRESH_CUT) => text.length <= max ? text : `${text.slice(0, max - 1)}…`
+
+// The user's own last messages: user rows with text (a tool result's row has none), newest last; not orch's own notes and wakes,
+// nor any prompt a plugin submitted (the transcript keeps those as "The <plugin> plugin sent a message:" then the text; probed).
+export function lastUserTexts(rows: readonly { role: string; text?: unknown }[], keep = FRESH_KEEP): string[] {
+  const ours = (t: string) => t.startsWith(FRESH_SEED_START) || t.startsWith('orch-pane: ') || /^The \S+ plugin sent a message:/.test(t)
+  return rows
+    .filter(r => r.role === 'user' && typeof r.text === 'string')
+    .map(r => (r.text as string).trim())
+    .filter(t => t !== '' && !ours(t))
+    .slice(-keep)
+    .map(t => cutText(t))
+}
+
+// Why the previous conversation was left, in the note's parenthesis.
+const FRESH_WHY: Record<FreshReason, string> = { resume: 'cache expired', checkpoint: 'left at a checkpoint', adhoc: 'left at your request' }
+
+// The seed row's text (D2, revisions 1 and 2).
+export function seedText(a: { oldId: string; tokens: number; reason: FreshReason; task: string | null; last: readonly string[] }): string {
+  const parts = [
+    `${FRESH_SEED_START}: the previous one (session ${a.oldId}, ${Math.round(a.tokens / 1000)}K tokens, ${FRESH_WHY[a.reason]}) is kept; \`/resume ${a.oldId}\` returns to it.`,
+  ]
+  if (a.task) parts.push(`First run \`orch resume ${a.task}\` and continue from its packet.`)
+  // Revision 2 (user, Q7): a fresh start in a task (resume, checkpoint) carries no messages, the task's files say the rest; only the
+  // no-task button carries them.
+  if (a.reason === 'adhoc' && a.last.length > 0) {
+    parts.push([
+      'Your last messages there, carried over by orch for context only: they were already handled in the previous conversation; do not act on them again unless the user asks.',
+      ...a.last.map((t, i) => `--- ${i + 1} of ${a.last.length} ---\n${t}`),
+    ].join('\n\n'))
+  }
+  return parts.join('\n\n')
+}
+
+// The time (ms) of the last `user` or `assistant` row in a piece of transcript (JSON lines); null when there is none. `whole`: the
+// text starts at the file's start, so its first line is whole; else the first line may be cut and is skipped. Bookkeeping rows
+// (last-prompt, cost-state, summary, …) and lines that do not parse are passed over.
+export function lastTalkAt(text: string, whole: boolean): number | null {
+  const lines = text.split('\n')
+  for (let i = lines.length - 1; i >= (whole ? 0 : 1); i--) {
+    const line = lines[i]!.trim()
+    if (!line) continue
+    let row: unknown
+    try {
+      row = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if (!row || typeof row !== 'object') continue
+    const { type, timestamp } = row as { type?: unknown; timestamp?: unknown }
+    if (type !== 'user' && type !== 'assistant' || typeof timestamp !== 'string') continue
+    const at = Date.parse(timestamp)
+    if (Number.isFinite(at)) return at
+  }
+  return null
 }

@@ -117,6 +117,106 @@ def age_text(seconds):
     return "%d days" % (m // 1440)
 
 
+INTERRUPTED_ROWS = 4    # roles listed before "… n more"
+FILES_SHOWN = 5
+HEX_RE = re.compile(r"^[0-9a-f]{7,40}$")
+
+
+def _git_ts(ts):
+    """A journal ts (`2026-03-01T10:00Z`) as a time git's --since reads, or None."""
+    epoch = flow.ts_epoch(ts)
+    return None if epoch is None else time.strftime("%Y-%m-%d %H:%M:%S +0000", time.gmtime(epoch))
+
+
+def _changed_files(wt):
+    """Paths `git status --porcelain -z` lists in worktree `wt` (a rename counts once, under its new name), or None when git
+    fails. Not through `git()`: that strips the output, which would eat the first line's leading status space. -z also keeps
+    names with spaces or non-ASCII characters unquoted."""
+    try:
+        res = subprocess.run(["git", "-C", wt, "status", "--porcelain", "-z"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    entries = res.stdout.decode("utf-8", "replace").split("\0")
+    files, i = [], 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        if entry[0] in "RC" or entry[1] in "RC":    # a rename or copy: the next entry is the old path
+            i += 1
+        files.append(entry[3:])
+    return files
+
+
+def _worktree_facts(status, spawn):
+    """What the worktree shows since `spawn`: 'no worktree (<value>)', or 'N commit(s) since, M uncommitted[: first files]'.
+    Read-only (rev-list and status --porcelain)."""
+    value = st.clean_value("worktree", status.get("worktree")).value
+    if value in st.WORKTREE_LITERALS or value.split(" (")[0] in st.WORKTREE_LITERALS:
+        return "no worktree (%s)" % cli.clip(value, 40)
+    wt = os.path.expanduser(value.split(" (sparse")[0].strip())
+    if not os.path.isdir(wt):
+        return "no worktree (%s not found)" % cli.clip(value, 60)
+    head = spawn.get("head")
+    if isinstance(head, str) and HEX_RE.match(head):
+        n = git(wt, "rev-list", "--count", "%s..HEAD" % head)
+        commits = "%s commit(s) since the spawn" % (n if n is not None else "?")
+    else:
+        since = _git_ts(spawn.get("ts"))
+        n = git(wt, "rev-list", "--count", "--since=%s" % since, "HEAD") if since else None
+        commits = "%s commit(s) since the spawn's time (its head was not recorded)" % (n if n is not None else "?")
+    files = _changed_files(wt)
+    if files is None:
+        return "%s, uncommitted files unknown" % commits
+    if not files:
+        return "%s, no uncommitted files" % commits
+    more = ", …" if len(files) > FILES_SHOWN else ""
+    return "%s, %d uncommitted file(s): %s%s" % (commits, len(files), ", ".join(files[:FILES_SHOWN]), more)
+
+
+def interrupted(task_dir, status):
+    """Lines for roles still `in_progress` or `waiting` whose latest open spawn another session made (or recorded no
+    session): the evidence in the worktree, to read before anything is spawned. [] when there are none."""
+    try:
+        rows = [(role, row) for role, row in status.roles() if row.get("state") in ("in_progress", "waiting")]
+    except OrchError:
+        return []
+    if not rows:
+        return []
+    journal = flow.read_journal(task_dir)
+    open_at = flow.open_spawns(journal)
+    me = st.driver_session_id()
+    out = []
+    for role, row in rows:
+        i = open_at.get(role)
+        if i is None:
+            continue
+        spawn = journal[i]
+        sid = spawn.get("session") if isinstance(spawn.get("session"), str) else None
+        if sid is not None and sid == me:
+            continue
+        stops = [r for r in journal[i + 1:] if flow.kind_of(r) == "interrupt"]
+        parts = ["  %s%s: started %s by %s" % (
+            role, " (steps %s)" % ",".join(str(x) for x in spawn["steps"]) if spawn.get("steps") else "",
+            spawn.get("ts") or "?", "session %s" % sid[:8] if sid else "session unknown")]
+        parts.append(_worktree_facts(status, spawn))
+        if stops:
+            parts.append("%d interrupt(s), last %s %s" % (len(stops), stops[-1].get("ts") or "?", stops[-1].get("reason") or ""))
+        mine = [l for l in cli.last_log_lines(task_dir, 400) if re.match(r"^- \S+ %s: " % re.escape(role), l)]
+        out.append("; ".join(p.strip() if n else p for n, p in enumerate(parts)))
+        out.append("    last log: %s" % (cli.clip(mine[-1], 120) if mine else "none from this role"))
+    if not out:
+        return []
+    shown = out[:2 * INTERRUPTED_ROWS]
+    if len(out) > len(shown):
+        shown.append("  … (%d more role(s))" % ((len(out) - len(shown)) // 2))
+    return ["interrupted: roles an earlier session left running; read the worktree, then continue them there (never restart):"] + shown
+
+
 def packet(task_dir):
     status = cli.load_status(task_dir)
     repo, slug = task_names(task_dir)
@@ -139,6 +239,7 @@ def packet(task_dir):
             roles.append("  %s | %s | %s | %s" % (role, row.get("state", ""), cli.clip(row.get("step", ""), 30), cli.clip(row.get("notes", ""), 60)))
     except OrchError as exc:
         roles = ["  unreadable (%s)" % str(exc).split(";")[0]]
+    inter = interrupted(task_dir, status)
     every = qs.load_questions(task_dir)
     opens, waiting = qs.split_open(every)
     qlines = [qs.count_line(len(opens), len(waiting))]
@@ -159,11 +260,15 @@ def packet(task_dir):
         tail.append(line)
     tail.append("suggested next (verify): %s" % NEXT.get(state, "read status.md and log.md"))
     # fixed parts first; role rows, questions and log lines give way when the packet would pass the cap
-    fixed = len(head) + len(tail) + 1
+    fixed = len(head) + len(tail) + 1 + len(inter)
     room = MAX_LINES - fixed - len(qlines) - len(changes) - len(logs)
     if len(roles) > max(room, 3):
         roles = roles[:max(room, 3) - 1] + ["  … (%d more rows)" % (len(roles) - max(room, 3) + 1)]
-    out = head + ["roles:"] + roles + qlines + changes + logs + tail
+    over = len(head) + 1 + len(roles) + len(inter) + len(qlines) + len(changes) + len(logs) + len(tail) - MAX_LINES
+    if over > 0 and inter and len(logs) > 3:       # the interrupted section is the one to read: older log lines give way first
+        drop = min(over, len(logs) - 3)
+        logs = logs[:1] + logs[1 + drop:]
+    out = head + ["roles:"] + roles + inter + qlines + changes + logs + tail
     return out[:MAX_LINES]
 
 

@@ -10,6 +10,7 @@ import {
   MEMORY_PROMPT, WAKE_TEXT, doctorAutoCount, doctorCouldNot, doctorProblems, doctorUnfixed, memoryStateOf, parseDoctor, acceptable, answerOf, answersArgv, autoPairs, historyRows, isCritical, metaText, nextInQueue, optionNote,
   pageCount, pickCurrent, pickedLabel, staleQuestion, togglePick, isChosen, isMulti, needsHoldRow, openListOf, skipFor,
   COMPACT_TOOL_FULL, COMPACT_WAKE_TEXT, busyReason,
+  FRESH_TOOL_FULL, FRESH_WAKE_TEXT, freshMode, lastTalkAt, freshStepKey, lastUserTexts, seedText, NO_FRESH,
   CHANGE_WAKE_TEXT, asksBecause, changeAnswerOf, changeArgv, changeEffects, differs, kindOf, listWindow, navList, paneVisibility, sendPairs,
   sentEntry, staleChange, isLastToAsk,
 } from '../hooks/pane/lib'
@@ -107,6 +108,9 @@ type World = {
   paRuns: string[][]; paFull: string[][]; gitRuns: string[][]; gitOut: string | null
   // The More tab's Project agents settings (step 5): `setting set project_agent*` fails when `paSetRefuses`; `paOnSet` runs after a
   // set that worked (a test makes the gate follow the value); `paSettingHang` holds every `setting get project_agent*` until it settles.
+  // The Session settings (fresh start, instructions): the CLI's stored values (defaults as the CLI's), every `setting get|set` of
+  // them in `freshRuns` (not in `settingRuns`), and whether a `set` fails.
+  fresh: Record<string, string>; freshRuns: string[][]; freshRefuses?: boolean
   paSetRefuses?: boolean; paOnSet?: (name: string, value: string) => void; paSettingHang?: Promise<unknown>
   // The verbs of the actions (close, focus, release, adopt, open, check ask|override), answered by this when set; it may return a
   // promise (a call that waits) or throw (a call that times out). Recorded in `paRuns` like the reads.
@@ -147,6 +151,7 @@ function world(on: On, result: Ran = { exitCode: 0, stdout: OUTPUT, stderr: '' }
     doctorRuns: [], doctor: { exitCode: 0, stdout: '', stderr: '' }, doctorFixed: { exitCode: 0, stdout: '', stderr: '' },
     files: new Set(['/home/u/.claude/orch-data/bin/orch-index', 'C:/home/u/.claude/orch-data/bin/orch-index.exe']), uname: 'Darwin arm64\n',
     paRuns: [], paFull: [], gitRuns: [], gitOut: '/proj/.git\n',
+    fresh: { fresh_resume: 'auto', fresh_checkpoint: 'auto', fresh_adhoc: 'on', fresh_threshold_k: '250', instructions: 'inject' }, freshRuns: [],
   }
   mock.env(on, env)
   // A test host that is not Windows resolves `C:/…` against the working directory: compare from the drive letter on.
@@ -242,6 +247,16 @@ function world(on: On, result: Ran = { exitCode: 0, stdout: OUTPUT, stderr: '' }
       w.docsRuns.push([...e.argv])
       if (!w.docsFails) w.agentDocs = verb === 'enable' ? 'on' : 'off'
       return { value: { exitCode: w.docsFails ? 1 : 0, stdout: w.docsFails ? '' : `wrote a hook\n${w.docsOut}\n`, stderr: w.docsFails ? 'orch: could not write the hooks\n' : '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    if (e.argv.includes('setting') && /^(fresh_|instructions$)/.test(e.argv[e.argv.indexOf('setting') + 2] ?? '')) {
+      const [verb, name, value] = e.argv.slice(e.argv.indexOf('setting') + 1)
+      w.freshRuns.push([...e.argv])
+      if (verb === 'set') {
+        if (w.freshRefuses) return out({ exitCode: 1, stdout: '', stderr: 'orch: setting is not writable here\n' })
+        w.fresh[name!] = value!
+        return out({ exitCode: 0, stdout: `${value}\n`, stderr: '' })
+      }
+      return out({ exitCode: 0, stdout: `${w.fresh[name!]}\n`, stderr: '' })
     }
     if (e.argv.includes('setting')) {
       // `orch setting get|set mythos_review`: the CLI's own file, here a field of the world.
@@ -3994,9 +4009,9 @@ const endTurn = async ($: Engine, clock: MockClock, extra: Record<string, unknow
   await clock.settle()
 }
 
-test('the compaction tool is registered at session start', async ($, on) => {
+test('the compaction and fresh-start tools are registered at session start', async ($, on) => {
   const { w } = await pane($, on, [IDLE_PROGRAM])
-  expect(w.tools).toEqual(['compact_when_idle'])
+  expect(w.tools).toEqual(['compact_when_idle', 'fresh_when_idle'])
   expect(COMPACT_TOOL_FULL).toBe('mcp__orch__compact_when_idle')
 })
 
@@ -4713,13 +4728,13 @@ test('a section with nothing to show has no divider', async ($, on) => {
   await ui.unmount()
 })
 
-test('the More tab is sectioned: Index, Advanced options, orch-ui, Doctor, About, a blank row each side', async ($, on) => {
+test('the More tab is sectioned: Index, Project agents, Session, Advanced options, orch-ui, Doctor, About, a blank row each side', async ($, on) => {
   const ui = await layoutPane($, on, [PROGRAM])
   await ui.press({ key: 'tab:more' })
   const all = await drawnRows(ui)
   const card = all.slice(all.lastIndexOf('╭'))
   const dividers = card.flatMap((r, i) => (r.startsWith('── ') ? [{ r, i }] : []))
-  expect(dividers.map(d => d.r.replace(/ ─+$/, '').slice(3))).toEqual(['Index', 'Project agents', 'Advanced options', 'orch-ui', 'Doctor', 'About'])
+  expect(dividers.map(d => d.r.replace(/ ─+$/, '').slice(3))).toEqual(['Index', 'Project agents', 'Session', 'Advanced options', 'orch-ui', 'Doctor', 'About'])
   for (const d of dividers) {
     expect(d.r).toHaveLength(56)
     expect(card[d.i - 1]).toBe('')
@@ -4728,10 +4743,10 @@ test('the More tab is sectioned: Index, Advanced options, orch-ui, Doctor, About
     expect(card[d.i + 2]).not.toBe('')
   }
   // Notes stay, one blank row between rows; the two About rows stay together.
-  const opts = card.slice(dividers[2]!.i, dividers[3]!.i)
+  const opts = card.slice(dividers[3]!.i, dividers[4]!.i)
   expect(opts[2]).toMatch(/^\[x\] AI summaries/)
   expect(opts.slice(3, 6)).toEqual(['off shows the original text', '', expect.stringMatching(/^\[ \] Auto-answer/)])
-  expect(card.slice(dividers[5]!.i + 2, -1).map(r => r.split(' ')[0])).toEqual(['orch', 'orch-index'])
+  expect(card.slice(dividers[6]!.i + 2, -1).map(r => r.split(' ')[0])).toEqual(['orch', 'orch-index'])
   await ui.unmount()
 })
 
@@ -4741,7 +4756,7 @@ test('the Index section is drawn only when it has rows', async ($, on) => {
   const ui = await $.ui.mount(PANE60('terminal'))
   await ui.press({ key: 'tab:more' })
   const all = await drawnRows(ui)
-  expect(all.filter(r => r.startsWith('── ')).map(r => r.replace(/ ─+$/, '').slice(3))).toEqual(['Project agents', 'Advanced options', 'orch-ui', 'Doctor'])
+  expect(all.filter(r => r.startsWith('── ')).map(r => r.replace(/ ─+$/, '').slice(3))).toEqual(['Project agents', 'Session', 'Advanced options', 'orch-ui', 'Doctor'])
   await ui.unmount()
 })
 
@@ -4771,6 +4786,55 @@ test('More: the three Project agents rows show the settings; each press runs `se
   await ui.press({ key: 'pa-set:idle' })                       // 30 -> 60
   expect(w.paRuns).toContainEqual(['setting', 'set', 'project_agent_idle_min', '60'])
   expect(await buttonText(ui, 'pa-set:idle')).toBe('Close after idle: 60 min')
+  await ui.unmount()
+})
+
+test('More: the five Session rows show the settings; each press runs `setting set` with the next value', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab:more' })
+  expect(await buttonText(ui, 'fresh-set:resume')).toBe('Fresh start on resume: auto')
+  expect(await buttonText(ui, 'fresh-set:checkpoint')).toBe('Fresh start at checkpoints: auto')
+  expect(await buttonText(ui, 'fresh-set:adhoc')).toBe('Fresh-start button: on')
+  expect(await buttonText(ui, 'fresh-set:threshold')).toBe('Big session from: 250K tokens')
+  expect(await buttonText(ui, 'fresh-set:instructions')).toBe('orch instructions: inject')
+  const sets = () => w.freshRuns.filter(a => a[2] === 'set')
+  await ui.press({ key: 'fresh-set:resume' })                  // auto -> off
+  expect(sets().at(-1)![0]).toBe(ORCH)                         // an argv array through the one orch path
+  expect(sets().at(-1)!.slice(-3)).toEqual(['set', 'fresh_resume', 'off'])
+  expect(await buttonText(ui, 'fresh-set:resume')).toBe('Fresh start on resume: off')
+  await ui.press({ key: 'fresh-set:resume' })                  // off -> suggest
+  expect(sets().at(-1)!.slice(-3)).toEqual(['set', 'fresh_resume', 'suggest'])
+  await ui.press({ key: 'fresh-set:checkpoint' })              // auto -> off
+  expect(sets().at(-1)!.slice(-3)).toEqual(['set', 'fresh_checkpoint', 'off'])
+  await ui.press({ key: 'fresh-set:adhoc' })                   // on -> off
+  expect(sets().at(-1)!.slice(-3)).toEqual(['set', 'fresh_adhoc', 'off'])
+  await ui.press({ key: 'fresh-set:threshold' })               // 250 -> 400
+  expect(sets().at(-1)!.slice(-3)).toEqual(['set', 'fresh_threshold_k', '400'])
+  expect(await buttonText(ui, 'fresh-set:threshold')).toBe('Big session from: 400K tokens')
+  await ui.press({ key: 'fresh-set:threshold' })               // 400 -> 150
+  expect(sets().at(-1)!.slice(-3)).toEqual(['set', 'fresh_threshold_k', '150'])
+  await ui.press({ key: 'fresh-set:instructions' })            // inject -> file
+  expect(sets().at(-1)!.slice(-3)).toEqual(['set', 'instructions', 'file'])
+  expect(await buttonText(ui, 'fresh-set:instructions')).toBe('orch instructions: file')
+  expect(w.fresh).toEqual({ fresh_resume: 'suggest', fresh_checkpoint: 'off', fresh_adhoc: 'off', fresh_threshold_k: '150', instructions: 'file' })
+  await ui.unmount()
+})
+
+test('More: an unreadable Session setting shows ? and takes no press; a refused press shows its line', async ($, on) => {
+  const { w, clock } = paWorld(on)
+  w.fresh.fresh_adhoc = 'maybe'
+  await start($, clock)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'tab:more' })
+  expect(await buttonText(ui, 'fresh-set:adhoc')).toBe('Fresh-start button: ?')
+  await ui.press({ key: 'fresh-set:adhoc' })
+  expect(w.freshRuns.some(a => a[2] === 'set')).toBe(false)
+  w.freshRefuses = true
+  await ui.press({ key: 'fresh-set:resume' })
+  expect(await paTexts(ui)).toContain('setting is not writable here')
+  expect(await buttonText(ui, 'fresh-set:resume')).toBe('Fresh start on resume: auto')
   await ui.unmount()
 })
 
@@ -4860,4 +4924,442 @@ test('More: folding the tab runs no load; opening it does not wait for a setting
   expect(await buttonText(ui, 'opt-mythos')).toMatch(/^\[ \] Offer Mythos/)
   release()
   await ui.unmount()
+})
+
+// -- the prompt-cache record (session autopilot, step 3) ---------------------------------------------------------------
+
+test('a main-loop turn end stores cache:<session id> = the prompt cache expiry; a re-write counts as the newest', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  world(on)
+  let expiresAt: number | undefined = NOW + 300000
+  on('session.id', () => ({ value: 'sess-A' }))
+  on('session.usage', () => ({ value: { context: { tokens: 1000 }, rateLimits: [], promptCache: expiresAt === undefined ? undefined : { isWarm: true, expiresAt } } as never }))
+  const store = memStore(on, { 'cache:old': 1, other: 2 })
+  await start($, clock)
+  await endTurn($, clock)
+  expect(store.get('cache:sess-A')).toBe(NOW + 300000)
+  expect(store.get('other')).toBe(2)
+  store.set('cache:later', 5)
+  expiresAt = NOW + 600000
+  await endTurn($, clock)
+  expect(store.get('cache:sess-A')).toBe(NOW + 600000)
+  expect([...store.keys()].filter(k => k.startsWith('cache:'))).toEqual(['cache:old', 'cache:later', 'cache:sess-A'])
+  // a subagent's own turn end and a turn with nothing cached write nothing
+  expiresAt = NOW + 900000
+  await endTurn($, clock, { agentId: 'a1' })
+  expect(store.get('cache:sess-A')).toBe(NOW + 600000)
+  expiresAt = undefined
+  await endTurn($, clock)
+  expect(store.get('cache:sess-A')).toBe(NOW + 600000)
+})
+
+test('the cache record keeps the newest 200 sessions and no other key', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  world(on)
+  on('session.id', () => ({ value: 'sess-new' }))
+  on('session.usage', () => ({ value: { context: { tokens: 1000 }, rateLimits: [], promptCache: { isWarm: true, expiresAt: NOW + 1 } } as never }))
+  const seed: Record<string, unknown> = { other: 1 }
+  for (let i = 0; i < 205; i++) seed[`cache:s${i}`] = i
+  const store = memStore(on, seed)
+  await start($, clock)
+  await endTurn($, clock)
+  const kept = [...store.keys()].filter(k => k.startsWith('cache:'))
+  expect(kept).toHaveLength(200)
+  expect(kept[0]).toBe('cache:s6')
+  expect(kept.at(-1)).toBe('cache:sess-new')
+  expect(store.get('other')).toBe(1)
+})
+
+test('a failing usage read leaves the record alone and the turn end unharmed', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  world(on)
+  on('session.id', () => ({ value: 'sess-A' }))
+  on('session.usage', () => { throw new Error('no usage') })
+  const store = memStore(on, { 'cache:sess-A': 7 })
+  await start($, clock)
+  await endTurn($, clock)
+  expect(store.get('cache:sess-A')).toBe(7)
+})
+
+// -- fresh start (session autopilot, step 5) ---------------------------------------------------------------------
+
+const FRESH_TASK = { ...IDLE_PROGRAM, this_session: true }
+// A transcript whose last user/assistant row is `minutes` old, followed by the bookkeeping rows a resume appends just now.
+const talk = (minutes: number) => [
+  JSON.stringify({ type: 'user', timestamp: new Date(NOW - (minutes + 1) * 60000).toISOString(), message: { content: 'x'.repeat(300000) } }),
+  JSON.stringify({ type: 'assistant', timestamp: new Date(NOW - minutes * 60000).toISOString() }),
+  JSON.stringify({ type: 'system', timestamp: new Date(NOW).toISOString() }),
+  '{"type":"last-prompt"', // cut
+  JSON.stringify({ type: 'cost-state' }),
+  JSON.stringify({ type: 'last-prompt' }),
+  '',
+].join('\n')
+const FRESH_ROWS = [
+  { role: 'user', text: 'first ask', toolUses: [] },
+  { role: 'assistant', text: 'ok', toolUses: [] },
+  { role: 'user', text: '', toolUses: [] },
+  { role: 'user', text: 'second ask', toolUses: [] },
+]
+type FreshEnv = {
+  id: string; tokens: number; surfaces: string[]; state: 'idle' | 'busy' | 'waiting'; transcript: string | null
+  rows: object[]; loads: { role: string; text: string; toolUses: unknown[] }[][]; loadFails: string | null; skip: string | null
+  warm?: boolean   // the engine's own `promptCache.isWarm`, when it reports one (D3 does not consult it)
+}
+
+// The pane with a session the fresh-start engine reads: its id, size, surfaces, state, transcript age, messages and `load`.
+// Defaults: a 300K-token terminal session, idle, its transcript two hours old (cold), settings as the CLI's defaults.
+async function freshPane($: Engine, on: On, tasks: object[], f: Partial<FreshEnv> & { settings?: Record<string, string> } = {}, seed: Record<string, unknown> = {}) {
+  const clock = mock.clock(on, { now: NOW })
+  const w = world(on, { exitCode: 0, stdout: output(...tasks), stderr: '' })
+  Object.assign(w.fresh, f.settings ?? {})
+  const env: FreshEnv = {
+    id: 'sess-A', tokens: 300000, surfaces: ['terminal'], state: 'idle', transcript: talk(2 * 60), rows: FRESH_ROWS, loads: [], loadFails: null, skip: null, ...f,
+  }
+  on('session.id', () => ({ value: env.id }))
+  on('session.usage', () => ({ value: { context: { tokens: env.tokens }, rateLimits: [], ...(env.warm === undefined ? {} : { promptCache: { isWarm: env.warm } }) } as never }))
+  on('session.surfaces', () => ({ value: env.surfaces as never }))
+  on('session.info', () => ({ value: { transcriptPath: '/home/u/t.jsonl', state: { status: env.state } } as never }))
+  on('session.state', (_, e) => ({ status: e.status }))
+  // The transcript file: its text (null: unreadable), read by byte range as `$.fs.read` does.
+  on('fs.stat', () => env.transcript === null
+    ? { deny: 'ENOENT: no such file' }
+    : { value: { kind: 'file' as const, size: new TextEncoder().encode(env.transcript).length, mtimeMs: NOW, isLink: false } })
+  on('fs.read', (_, e) => {
+    if (env.transcript === null) return { deny: 'ENOENT: no such file' }
+    const from = e.offset ?? 0
+    return { value: new TextDecoder().decode(new TextEncoder().encode(env.transcript).subarray(from, e.length === undefined ? undefined : from + e.length)) }
+  })
+  on('session.messages', () => ({ value: env.rows as never }))
+  // The kit has no core beneath `session.load` and refuses an `{ id }` a test hook makes up, so a swap here always ends in a veto
+  // (or a rejection): the tests see what was asked (the rows) and what a refusal does; the live probe covers a swap that binds.
+  on('session.load', (_, e) => {
+    env.loads.push([...(e.messages ?? [])] as never)
+    if (env.loadFails) throw new Error(env.loadFails)
+    return { skip: env.skip ?? 'test kit: no core' }
+  })
+  on('session.waitUntil', () => ({ value: undefined }))
+  on('ui.log', () => ({ value: undefined }))
+  const store = memStore(on, seed)
+  await start($, clock)
+  const ui = await $.ui.mount(PANE60('terminal'))
+  return { clock, w, store, ui, env }
+}
+// Past the resumed start's delay.
+const afterStart = async (clock: MockClock) => {
+  await clock.advance(1600)
+  await clock.settle()
+}
+const askFresh = async ($: Engine) => String((await $.tool.call({ tool: FRESH_TOOL_FULL })).result ?? '')
+
+test('fresh: the seed is orch\'s note: how to go back and the task; only the no-task button carries the user\'s last messages', () => {
+  // Revision 2: a task's fresh start (resume, checkpoint) carries no messages, even when some are given.
+  expect(seedText({ oldId: 'sess-A', tokens: 312400, reason: 'resume', task: 'app/build', last: ['one', 'two'] })).toBe([
+    'orch started this conversation fresh to save tokens: the previous one (session sess-A, 312K tokens, cache expired) is kept; `/resume sess-A` returns to it.',
+    'First run `orch resume app/build` and continue from its packet.',
+  ].join('\n\n'))
+  expect(seedText({ oldId: 's', tokens: 1000, reason: 'checkpoint', task: 't/x', last: ['one'] })).not.toContain('carried over')
+  expect(seedText({ oldId: 'sess-A', tokens: 312400, reason: 'adhoc', task: null, last: ['one', 'two'] })).toBe([
+    'orch started this conversation fresh to save tokens: the previous one (session sess-A, 312K tokens, left at your request) is kept; `/resume sess-A` returns to it.',
+    'Your last messages there, carried over by orch for context only: they were already handled in the previous conversation; do not act on them again unless the user asks.\n\n--- 1 of 2 ---\none\n\n--- 2 of 2 ---\ntwo',
+  ].join('\n\n'))
+  // Without a task or messages: the first sentence alone. Other reasons say why the old one was left, never "cache expired".
+  expect(seedText({ oldId: 's', tokens: 1000, reason: 'adhoc', task: null, last: [] })).toBe(
+    'orch started this conversation fresh to save tokens: the previous one (session s, 1K tokens, left at your request) is kept; `/resume s` returns to it.')
+  expect(seedText({ oldId: 's', tokens: 1000, reason: 'checkpoint', task: 't/x', last: [] })).toContain('left at a checkpoint')
+})
+
+test('fresh: the last messages are the user\'s own texts, newest last, at most five, each cut to 2,000 characters', () => {
+  const long = 'x'.repeat(5000)
+  const rows = [
+    ...[1, 2, 3, 4, 5, 6].map(n => ({ role: 'user', text: `m${n}` })),
+    { role: 'assistant', text: 'an answer' },
+    { role: 'user', text: '' },                                   // a tool result's row
+    { role: 'user', text: '  ' },
+    { role: 'user', text: 'orch-pane: the user answered parked questions.' },
+    { role: 'user', text: 'The orch plugin sent a message:\norch-pane: the conversation was started fresh at your request.' },
+    { role: 'user', text: 'orch started this conversation fresh to save tokens: …' },
+    { role: 'user', text: long },
+  ]
+  const got = lastUserTexts(rows)
+  expect(got.slice(0, 4)).toEqual(['m3', 'm4', 'm5', 'm6'])
+  expect(got).toHaveLength(5)
+  expect(got[4]).toHaveLength(2000)
+  expect(got[4]!.endsWith('…')).toBe(true)
+})
+
+test('fresh: modes per entry point; the button is never automatic; an unread setting is off', () => {
+  const s = { ...NO_FRESH, fresh_resume: 'auto', fresh_checkpoint: 'suggest', fresh_adhoc: 'on' }
+  expect(freshMode('resume', s, false)).toBe('auto')
+  expect(freshMode('checkpoint', s, false)).toBe('suggest')
+  expect(freshMode('checkpoint', s, true)).toBe('auto')
+  expect(freshMode('adhoc', s, false)).toBe('suggest')
+  expect(freshMode('adhoc', s, true)).toBe('auto')
+  expect(freshMode('adhoc', { ...s, fresh_adhoc: 'off' }, true)).toBe('off')
+  expect(freshMode('resume', { ...s, fresh_resume: 'off' }, true)).toBe('off')
+  expect(freshMode('resume', NO_FRESH, false)).toBe('off')
+  expect(freshStepKey(FRESH_TASK as unknown as StatusTask)).toBe('fresh:app/build:2')
+  expect(freshStepKey({ ...FRESH_TASK, state: 'planning', steps: { ...FRESH_TASK.steps, current: null, done: 0 } } as unknown as StatusTask)).toBe('fresh:app/build:planning-0')
+})
+
+test('fresh: a resumed big session with a cold cache swaps before the first prompt, once, with one seed row', async ($, on) => {
+  const { env, store, w, clock } = await freshPane($, on, [FRESH_TASK], {}, { 'cache:sess-A': NOW - 1 })
+  expect(env.loads).toHaveLength(0)  // not inside the start
+  await afterStart(clock)
+  expect(env.loads).toHaveLength(1)
+  const [row] = env.loads[0]!
+  expect(env.loads[0]).toHaveLength(1)
+  expect(row!.role).toBe('user')
+  expect(row!.toolUses).toEqual([])
+  expect(row!.text.startsWith('orch started this conversation fresh to save tokens: the previous one (session sess-A, 300K tokens, cache expired)')).toBe(true)
+  expect(row!.text).toContain('First run `orch resume app/build`')
+  expect(row!.text.endsWith('First run `orch resume app/build` and continue from its packet.')).toBe(true)   // no carried messages (revision 2)
+  expect(row!.text).not.toContain('second ask')
+  // Vetoed here (see freshPane): a refusal writes no step key and wakes nobody; it is not tried again.
+  expect(w.toasts.some(t => t.includes('Fresh start refused: test kit: no core'))).toBe(true)
+  expect(store.get('fresh:app/build:2')).toBeUndefined()
+  expect(w.wakes).toEqual([])
+  await clock.advance(10000)
+  expect(env.loads).toHaveLength(1)
+})
+
+// Each gate refuses on its own: the base case swaps; one change each keeps the conversation.
+const RESUME_GATES: [string, Partial<FreshEnv> & { settings?: Record<string, string> }, object[], Record<string, unknown>, boolean][] = [
+  ['the setting is off', { settings: { fresh_resume: 'off' } }, [FRESH_TASK], {}, false],
+  ['the session is under the threshold', { tokens: 240000 }, [FRESH_TASK], {}, false],
+  ['a lower threshold makes it big', { tokens: 240000, settings: { fresh_threshold_k: '150' } }, [FRESH_TASK], {}, true],
+  ['the stored cache expiry is still ahead', {}, [FRESH_TASK], { 'cache:sess-A': NOW + 60000 }, false],
+  ['the engine says warm but the stored expiry has passed (D3: the record decides)', { warm: true }, [FRESH_TASK], { 'cache:sess-A': NOW - 1 }, true],
+  ['the engine says cold but the stored expiry is ahead (D3: the record decides)', { warm: false }, [FRESH_TASK], { 'cache:sess-A': NOW + 60000 }, false],
+  ['no record and a last real row 10 minutes old (bookkeeping rows new)', { transcript: talk(10) }, [FRESH_TASK], {}, false],
+  ['no record and a last real row two hours old (bookkeeping rows new)', {}, [FRESH_TASK], {}, true],
+  ['no record and a two-hour-old real row behind 300K of bookkeeping (the tail read widens)', { transcript: `${talk(120)}${JSON.stringify({ type: 'cost-state', pad: 'y'.repeat(300000) })}\n` }, [FRESH_TASK], {}, true],
+  ['no record and an unreadable transcript', { transcript: null }, [FRESH_TASK], {}, false],
+  ['no record and no user or assistant row', { transcript: '{"type":"cost-state"}\n' }, [FRESH_TASK], {}, false],
+  ['a subagent runs', {}, [{ ...PROGRAM, this_session: true }], {}, false],
+  ['the session drives no task', {}, [IDLE_PROGRAM], {}, false],
+  ['this step already started fresh', {}, [FRESH_TASK], { 'fresh:app/build:2': 'sess-0' }, false],
+  ['the surface is not the terminal', { surfaces: ['desktop'] }, [FRESH_TASK], {}, false],
+  ['the task waits at a gate', {}, [{ ...FRESH_TASK, state: 'awaiting_approval' }], {}, false],
+  ['the person typed first', { state: 'busy' }, [FRESH_TASK], {}, false],
+]
+for (const [what, f, tasks, seed, swaps] of RESUME_GATES) {
+  test(`fresh on resume: ${what} -> ${swaps ? 'swaps' : 'no swap'}`, async ($, on) => {
+    const { env, clock } = await freshPane($, on, tasks, f, seed)
+    await afterStart(clock)
+    expect(env.loads).toHaveLength(swaps ? 1 : 0)
+  })
+}
+
+test('fresh on resume, suggest: no swap; a toast and the button; a press swaps', async ($, on) => {
+  const { env, clock, ui, w, store } = await freshPane($, on, [FRESH_TASK], { settings: { fresh_resume: 'suggest' } })
+  await afterStart(clock)
+  expect(env.loads).toHaveLength(0)
+  expect(w.toasts.some(t => t.includes('Start fresh with my last messages'))).toBe(true)
+  expect(await buttonText(ui, 'fresh-start')).toBe('Start fresh with my last messages')
+  await ui.press({ key: 'fresh-start' })
+  await clock.settle()
+  expect(env.loads).toHaveLength(1)
+  expect(store.get('fresh:app/build:2')).toBeUndefined()
+})
+
+test('fresh: at a gate the resume only offers the button', async ($, on) => {
+  const gate = await freshPane($, on, [{ ...FRESH_TASK, state: 'awaiting_approval' }])
+  await afterStart(gate.clock)
+  expect(gate.env.loads).toHaveLength(0)
+  expect(await buttonText(gate.ui, 'fresh-start')).toBe('Start fresh with my last messages')
+})
+
+test('fresh: outside the terminal a toast says how, and no button', async ($, on) => {
+  const { env, clock, ui, w } = await freshPane($, on, [FRESH_TASK], { surfaces: ['desktop'] })
+  await afterStart(clock)
+  expect(env.loads).toHaveLength(0)
+  expect(w.toasts.some(t => t.includes('needs the terminal') && t.includes('orch resume app/build'))).toBe(true)
+  expect(await buttonText(ui, 'fresh-start')).toBeUndefined()
+})
+
+test('fresh_when_idle answers at once: off / not needed / busy / will start fresh', async ($, on) => {
+  const { env, w } = await freshPane($, on, [FRESH_TASK], { tokens: 100000, settings: { fresh_resume: 'off' } })
+  expect(await askFresh($)).toMatch(/^not needed: 100000 tokens \(big is 250K\)\..*compact_when_idle/)
+  w.fresh.fresh_checkpoint = 'off'
+  expect(await askFresh($)).toMatch(/^off\./)
+  w.fresh.fresh_checkpoint = 'auto'
+  env.tokens = 300000
+  w.result = { exitCode: 0, stdout: output({ ...PROGRAM, this_session: true }), stderr: '' }
+  expect(await askFresh($)).toBe('busy: a subagent is running (implementer; task app/build).')
+  w.result = { exitCode: 0, stdout: output(FRESH_TASK), stderr: '' }
+  expect(await askFresh($)).toMatch(/^will start fresh after this turn/)
+  expect(env.loads).toHaveLength(0)
+})
+
+test('fresh at a checkpoint: the swap is tried when the turn ends, not during it, once per request', async ($, on) => {
+  const { env, clock, w } = await freshPane($, on, [FRESH_TASK], { settings: { fresh_resume: 'off' } })
+  await askFresh($)
+  expect(env.loads).toHaveLength(0)
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(1)
+  expect(env.loads[0]![0]!.text).toContain('left at a checkpoint')
+  expect(env.loads[0]![0]!.text).not.toContain('carried over')
+  expect(env.loads[0]![0]!.text).toContain('First run `orch resume app/build`')
+  // Refused (the kit's veto): no wake; the next turn end does not try again unasked.
+  expect(w.wakes).toEqual([])
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(1)
+  expect(FRESH_WAKE_TEXT('app/build')).toContain('orch resume app/build')
+})
+
+test('fresh at a checkpoint: a refused fresh start leaves a compaction asked in the same turn to run', async ($, on) => {
+  const { env, clock, w } = await freshPane($, on, [FRESH_TASK], { settings: { fresh_resume: 'off' } })
+  await askFresh($)
+  await $.tool.call({ tool: COMPACT_TOOL_FULL })
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(1)
+  expect(w.compacts).toHaveLength(1)
+})
+
+test('fresh: the step key stops a second fresh start in the same step; the next step may', async ($, on) => {
+  const { env, clock, w } = await freshPane($, on, [FRESH_TASK], { settings: { fresh_resume: 'off' } }, { 'fresh:app/build:2': 'sess-0' })
+  expect(await askFresh($)).toMatch(/^not needed: already started fresh in this step/)
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(0)
+  w.result = { exitCode: 0, stdout: output({ ...FRESH_TASK, steps: { ...FRESH_TASK.steps, current: ['3'] } }), stderr: '' }
+  expect(await askFresh($)).toMatch(/^will start fresh after this turn/)
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(1)
+})
+
+test('fresh at a checkpoint, suggest: the tool says it will offer; the turn end shows the button and a toast, no swap', async ($, on) => {
+  const { env, clock, ui, w } = await freshPane($, on, [FRESH_TASK], { settings: { fresh_resume: 'off', fresh_checkpoint: 'suggest' } })
+  expect(await askFresh($)).toMatch(/^will offer the user a fresh start after this turn/)
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(0)
+  expect(w.wakes).toEqual([])
+  expect(await buttonText(ui, 'fresh-start')).toBe('Start fresh with my last messages')
+  expect(w.toasts.some(t => t.includes('Start fresh with my last messages'))).toBe(true)
+})
+
+test('fresh: a rejected load is a toast with the reason and nothing else', async ($, on) => {
+  const { env, clock, w, store } = await freshPane($, on, [FRESH_TASK], { settings: { fresh_resume: 'off' }, loadFails: 'under a turn' })
+  await askFresh($)
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(1)
+  expect(w.toasts.some(t => t.startsWith('{') && t.includes('Fresh start refused: '))).toBe(true)
+  expect(store.get('fresh:app/build:2')).toBeUndefined()
+  expect(w.wakes).toEqual([])
+  // A veto from a hook is the same.
+  env.loadFails = null
+  env.skip = 'kept by a hook'
+  await askFresh($)
+  await endTurn($, clock)
+  expect(w.toasts.some(t => t.includes('Fresh start refused: kept by a hook'))).toBe(true)
+  expect(store.get('fresh:app/build:2')).toBeUndefined()
+})
+
+test('fresh, no task: a big session gets the button after a turn, never a swap by itself; a press swaps with no task line', async ($, on) => {
+  const { env, clock, ui } = await freshPane($, on, [OTHER])
+  await afterStart(clock)
+  await endTurn($, clock)
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(0)
+  expect(await buttonText(ui, 'fresh-start')).toBe('Start fresh with my last messages')
+  await ui.press({ key: 'fresh-start' })
+  await clock.settle()
+  expect(env.loads).toHaveLength(1)
+  expect(env.loads[0]![0]!.text).toContain('left at your request')
+  expect(env.loads[0]![0]!.text).not.toContain('orch resume')
+  // the button's seed carries the user's own messages, newest last (the empty tool-result row is not one)
+  expect(env.loads[0]![0]!.text.endsWith('do not act on them again unless the user asks.\n\n--- 1 of 2 ---\nfirst ask\n\n--- 2 of 2 ---\nsecond ask')).toBe(true)
+})
+
+test('fresh, no task: no button when the setting is off or the session is small', async ($, on) => {
+  const { env, clock, ui, w } = await freshPane($, on, [OTHER], { settings: { fresh_adhoc: 'off' } })
+  await endTurn($, clock)
+  expect(await buttonText(ui, 'fresh-start')).toBeUndefined()
+  w.fresh.fresh_adhoc = 'on'
+  await ui.press({ key: 'tab:more' })           // a setting changed outside the pane is seen when the pane reloads them
+  await clock.settle()
+  env.tokens = 100000
+  await endTurn($, clock)
+  expect(await buttonText(ui, 'fresh-start')).toBeUndefined()
+  env.tokens = 300000
+  await endTurn($, clock)
+  expect(await buttonText(ui, 'fresh-start')).toBe('Start fresh with my last messages')
+  env.tokens = 10000
+  await endTurn($, clock)
+  expect(await buttonText(ui, 'fresh-start')).toBeUndefined()
+})
+
+test('fresh, turn end, with a task: the no-task hint asks orch nothing (no settings read, no status of its own)', async ($, on) => {
+  // A big session that drives a task: no button, and no `setting get` or `status` process on later turn ends.
+  const { w, clock, ui } = await freshPane($, on, [FRESH_TASK])
+  await endTurn($, clock)
+  const gets = w.freshRuns.length
+  const statuses = w.runs.length
+  await endTurn($, clock)
+  await endTurn($, clock)
+  expect(w.freshRuns.length).toBe(gets)
+  expect(w.runs.length - statuses).toBe(2)   // the pane's own refresh at each turn end (one `status` each), none from the fresh-start hint
+  expect(await buttonText(ui, 'fresh-start')).toBeUndefined()
+})
+
+test('fresh, turn end, no task: the settings are read once, then not again; the button stays', async ($, on) => {
+  const { w, clock, ui } = await freshPane($, on, [OTHER])
+  await endTurn($, clock)
+  const read = w.freshRuns.length
+  expect(read).toBeGreaterThan(0)
+  await endTurn($, clock)
+  await endTurn($, clock)
+  expect(w.freshRuns.length).toBe(read)
+  expect(await buttonText(ui, 'fresh-start')).toBe('Start fresh with my last messages')
+})
+
+test('fresh: a resume from the in-session picker (no session.start) is found when the state turns idle under a new id, grown big', async ($, on) => {
+  const { env, clock } = await freshPane($, on, [FRESH_TASK], { tokens: 30000 }, { 'cache:sess-R': NOW - 1 })
+  await afterStart(clock)
+  expect(env.loads).toHaveLength(0)
+  // The same conversation growing: no resume.
+  env.tokens = 400000
+  await $.session.state({ status: 'idle' })
+  await afterStart(clock)
+  expect(env.loads).toHaveLength(0)
+  // A /clear: a new id, small.
+  env.id = 'sess-C'
+  env.tokens = 20000
+  await $.session.state({ status: 'idle' })
+  await afterStart(clock)
+  expect(env.loads).toHaveLength(0)
+  // The picker binds sess-R, big and cold: the resume path runs.
+  env.id = 'sess-R'
+  env.tokens = 300000
+  await $.session.state({ status: 'busy' })
+  await afterStart(clock)
+  expect(env.loads).toHaveLength(0)
+  await $.session.state({ status: 'idle' })
+  await afterStart(clock)
+  expect(env.loads).toHaveLength(1)
+  expect(env.loads[0]![0]!.text).toContain('(session sess-R, 300K tokens, cache expired)')
+})
+
+test('fresh: a dialog open (state waiting) is not idle: the resume offers instead of swapping under it', async ($, on) => {
+  const { env, clock, ui } = await freshPane($, on, [FRESH_TASK], { state: 'waiting' })
+  await afterStart(clock)
+  expect(env.loads).toHaveLength(0)
+  expect(await buttonText(ui, 'fresh-start')).toBe('Start fresh with my last messages')
+})
+
+test('fresh: the last user/assistant row of a transcript piece; a cut first line, bookkeeping rows and junk are passed over', () => {
+  const at = (iso: string) => Date.parse(iso)
+  const rows = [
+    '"type":"assistant","timestamp":"2026-10-29T10:29:00Z"}',   // the cut first line of a tail
+    JSON.stringify({ type: 'user', timestamp: '2026-10-29T08:00:00Z' }),
+    JSON.stringify({ type: 'assistant', timestamp: '2026-10-29T08:01:00Z' }),
+    JSON.stringify({ type: 'system', timestamp: '2026-10-29T10:00:00Z' }),
+    'not json',
+    JSON.stringify({ type: 'assistant', timestamp: 'garbage' }),
+    JSON.stringify({ type: 'last-prompt' }),
+  ].join('\n')
+  expect(lastTalkAt(rows, false)).toBe(at('2026-10-29T08:01:00Z'))
+  expect(lastTalkAt(rows.split('\n').slice(1, 2).join('\n'), true)).toBe(at('2026-10-29T08:00:00Z'))
+  expect(lastTalkAt('{"type":"assistant","timestamp":"2026-10-29T10:29:00Z"}', false)).toBeNull()
+  expect(lastTalkAt('{"type":"assistant","timestamp":"2026-10-29T10:29:00Z"}', true)).toBe(at('2026-10-29T10:29:00Z'))
+  expect(lastTalkAt('', true)).toBeNull()
 })

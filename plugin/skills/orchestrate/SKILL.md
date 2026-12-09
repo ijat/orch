@@ -497,10 +497,18 @@ only when nothing independent is left, `orch checkpoint --ask` lists the first 1
 parked: tell the user, in a line, that they are waiting in orch-pane, end the turn, and when the answers arrive (the panel
 runs `orch answers`) repeat for the rest.
 
-**Requested compaction (optional).** Only at a checkpoint, only if the orch-pane tool `mcp__orch__compact_when_idle` is in
-your tool list (ToolSearch it if deferred), and only when no subagent runs and no spawn is in flight. Call it with `instructions`
-naming what the summary must keep (the task directory, the current step, open decisions), then end the turn: the pane compacts
-once, between turns, and wakes you. Afterwards re-read the state from `orch` (`orch resume`, `orch status --json`, `status.md`,
+**Fresh start or compaction (optional).** Only at a checkpoint, only if the orch-pane tool `mcp__orch__fresh_when_idle` or
+`mcp__orch__compact_when_idle` is in your tool list (ToolSearch it if deferred), and only when no subagent runs and no spawn is
+in flight. Call `fresh_when_idle` first (no arguments); it answers at once:
+- `will start fresh after this turn`: end the turn. The pane replaces the conversation by one note from orch (the old one stays
+  resumable with `/resume`) and wakes you; run `orch resume <repo>/<slug>` and continue from its packet. `will offer the user a
+  fresh start`: carry on, the user decides.
+- `not needed: …` (a small session, or a fresh start already made in this step) or `off`: call `compact_when_idle` instead, with
+  `instructions` naming what the summary must keep (the task directory, the current step, open decisions), then end the turn: the
+  pane compacts once, between turns, and wakes you.
+- `busy: …`: nothing changes; carry on.
+
+Afterwards (a fresh start or a compaction) re-read the state from `orch` (`orch resume`, `orch status --json`, `status.md`,
 `log.md`) and trust that, not memory. A refusal (it says why) is not retried before the next checkpoint. No tool, or a refusal,
 changes nothing: carry on as without it.
 
@@ -633,6 +641,10 @@ names other work is that work, not a resume. The outcomes:
 If a task matches this work, `orch resume <repo>/<slug>` prints a packet (its one write is the `driver_session` field of `status.md`, so
 the pane shows the task for this session; times are kept); read it (an old layout it can't read: `status.md` and `log.md`) before anything else, tell the user where things
 stand, and resume from the last incomplete step. Never restart a half-done task or make a second dir for it.
+If the packet has an `interrupted:` section (roles an earlier session left `in_progress` or `waiting`, each with the commits
+since the spawn, the uncommitted files and its last log line), read it before any spawn: continue each such role from its
+worktree, never from scratch: `orch brief` again for its step with `--extra` naming that worktree state, then re-spawn it. Never
+re-spawn it before the packet has been read.
 
 ### 3. Create the task directory
 
@@ -686,7 +698,8 @@ written.** Show its Summary, every decision marked `needs user`, and the impleme
 
 Before asking: `orch set task_state=awaiting_approval --log "plan ready"`. Add one line to the question:
 if they answer more than about an hour later, a fresh session (`/clear`, then "resume <repo>/<slug>") is
-cheaper than replying here (the prompt cache has expired).
+cheaper than replying here (the prompt cache has expired); orch-pane starts fresh by itself when a resumed big session
+has gone cold.
 
 ### 5. Security check — by rule, no question
 

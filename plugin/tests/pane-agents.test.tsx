@@ -9,6 +9,7 @@ import {
   repoOf, sameRepo,
 } from '../hooks/pane/agents'
 import type { ModelInput, PaSettings } from '../hooks/pane/agents'
+import { nextFresh, parseFresh } from '../hooks/pane/lib'
 import type { StatusTask } from '../types'
 
 // The pure half of the Project agents card (M5 step 2): parsers, scope and tree, row words, header, alerts, checks,
@@ -473,6 +474,26 @@ test('nextValue: the next step, an outside value to the first step above, past t
   expect(parseSetting('project_agents', 'maybe')).toBeNull()
   expect(parseSetting('project_agents_max', '6\n')).toBe(6)
   expect(parseSetting('project_agent_idle_min', '--all')).toBeNull()
+})
+
+test('Session settings: the next word, the next preset above a threshold, and what a read accepts', () => {
+  expect(nextFresh('fresh_resume', 'auto')).toBe('off')
+  expect(nextFresh('fresh_resume', 'off')).toBe('suggest')
+  expect(nextFresh('fresh_checkpoint', 'suggest')).toBe('auto')
+  expect(nextFresh('fresh_adhoc', 'on')).toBe('off')
+  expect(nextFresh('fresh_adhoc', 'off')).toBe('on')
+  expect(nextFresh('instructions', 'inject')).toBe('file')
+  expect(nextFresh('instructions', 'file')).toBe('inject')
+  expect(nextFresh('fresh_threshold_k', 150)).toBe('250')
+  expect(nextFresh('fresh_threshold_k', 250)).toBe('400')
+  expect(nextFresh('fresh_threshold_k', 400)).toBe('150')
+  expect(nextFresh('fresh_threshold_k', 300)).toBe('400')
+  expect(parseFresh('fresh_resume', 'suggest\n')).toBe('suggest')
+  expect(parseFresh('fresh_resume', 'offer')).toBeNull()
+  expect(parseFresh('fresh_adhoc', 'on\n')).toBe('on')
+  expect(parseFresh('instructions', 'both')).toBeNull()
+  expect(parseFresh('fresh_threshold_k', '250\n')).toBe(250)
+  expect(parseFresh('fresh_threshold_k', '--all')).toBeNull()
 })
 
 // -- add (D12) ---------------------------------------------------------------------------------------------------------------

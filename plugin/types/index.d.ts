@@ -308,6 +308,12 @@ export type PaData = {
 export type PaSettings = { mode: 'auto' | 'offer' | 'off' | null; max: number | null; idleMin: number | null }
 export type SettingName = 'project_agents' | 'project_agents_max' | 'project_agent_idle_min'
 
+// The More tab's Session section: the five settings (the value of each, null until a read gave one: a word, or the threshold in
+// thousands of tokens), and why a fresh start happens (resume, a checkpoint, or the no-task button).
+export type FreshName = 'fresh_resume' | 'fresh_checkpoint' | 'fresh_adhoc' | 'fresh_threshold_k' | 'instructions'
+export type FreshSettings = Record<FreshName, string | number | null>
+export type FreshReason = 'resume' | 'checkpoint' | 'adhoc'
+
 // The one action in flight: the verb a press runs (without its `--check`), and the route through a clash check it may take.
 export type CheckTarget = { action: 'stop' | 'adopt' | 'forget' | 'merge' | 'push'; flag: '--agent' | '--session' | '--branch'; value: string }
 export type VerbSpec =
@@ -448,6 +454,11 @@ declare module 'claude-code' {
       paSettingError: Shaped<{ name: SettingName; line: string } | null>
       paAction: Shaped<PaAction | null>
       paResult: Shaped<PaResult | null>
+      // The More tab's Session section (fresh start, instructions): the five values and a refused press's line; and the pane's
+      // "Start fresh" offer (why and the size it was made at), null when there is none
+      freshSettings: Shaped<FreshSettings>
+      freshSettingError: Shaped<{ name: FreshName; line: string } | null>
+      freshOffer: Shaped<{ reason: FreshReason; tokens: number; task: string | null } | null>
       // orch-ui
       fmtOn: boolean
       fmtPills: boolean

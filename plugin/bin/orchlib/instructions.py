@@ -62,6 +62,22 @@ def default_file():
     return os.path.join(user_home(), ".claude", "CLAUDE.md")
 
 
+def session_text():
+    """What SessionStart adds to a session's context: the managed block as `install-instructions` would write it, when the
+    setting `instructions` is `inject` and the global CLAUDE.md (default_file) has no block; else None. A damaged file
+    raises OrchError (the hook prints nothing then)."""
+    if settings.get("instructions") != "inject":
+        return None
+    try:
+        with open(default_file(), encoding="utf-8") as fh:
+            lines = fh.read().split("\n")
+    except FileNotFoundError:
+        lines = []
+    if block_span(lines) is not None:
+        return None
+    return "\n".join(block_lines())
+
+
 def block_span(lines):
     """(start, end) line indexes of the marked block, end exclusive; None when there is none."""
     begins = [i for i, l in enumerate(lines) if l.startswith(BEGIN)]
