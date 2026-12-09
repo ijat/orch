@@ -42,6 +42,6 @@ test('both mods start in the one session.start', async ($, on) => {
   const w = world(on)
   await start($, w)
   expect(w.commands).toEqual([])
-  expect(w.tools).toEqual(['compact_when_idle'])
+  expect(w.tools).toEqual(['compact_when_idle', 'fresh_when_idle'])
   expect(w.logs.some(l => l.includes('session start failed'))).toBe(false)
 })

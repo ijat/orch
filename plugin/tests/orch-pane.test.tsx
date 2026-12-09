@@ -10,6 +10,7 @@ import {
   MEMORY_PROMPT, WAKE_TEXT, doctorAutoCount, doctorCouldNot, doctorProblems, doctorUnfixed, memoryStateOf, parseDoctor, acceptable, answerOf, answersArgv, autoPairs, historyRows, isCritical, metaText, nextInQueue, optionNote,
   pageCount, pickCurrent, pickedLabel, staleQuestion, togglePick, isChosen, isMulti, needsHoldRow, openListOf, skipFor,
   COMPACT_TOOL_FULL, COMPACT_WAKE_TEXT, busyReason,
+  FRESH_TOOL_FULL, FRESH_WAKE_TEXT, freshMode, freshStepKey, lastUserTexts, seedText, NO_FRESH,
   CHANGE_WAKE_TEXT, asksBecause, changeAnswerOf, changeArgv, changeEffects, differs, kindOf, listWindow, navList, paneVisibility, sendPairs,
   sentEntry, staleChange, isLastToAsk,
 } from '../hooks/pane/lib'
@@ -4008,9 +4009,9 @@ const endTurn = async ($: Engine, clock: MockClock, extra: Record<string, unknow
   await clock.settle()
 }
 
-test('the compaction tool is registered at session start', async ($, on) => {
+test('the compaction and fresh-start tools are registered at session start', async ($, on) => {
   const { w } = await pane($, on, [IDLE_PROGRAM])
-  expect(w.tools).toEqual(['compact_when_idle'])
+  expect(w.tools).toEqual(['compact_when_idle', 'fresh_when_idle'])
   expect(COMPACT_TOOL_FULL).toBe('mcp__orch__compact_when_idle')
 })
 
@@ -4978,4 +4979,311 @@ test('a failing usage read leaves the record alone and the turn end unharmed', a
   await start($, clock)
   await endTurn($, clock)
   expect(store.get('cache:sess-A')).toBe(7)
+})
+
+// -- fresh start (session autopilot, step 5) ---------------------------------------------------------------------
+
+const FRESH_TASK = { ...IDLE_PROGRAM, this_session: true }
+const FRESH_ROWS = [
+  { role: 'user', text: 'first ask', toolUses: [] },
+  { role: 'assistant', text: 'ok', toolUses: [] },
+  { role: 'user', text: '', toolUses: [] },
+  { role: 'user', text: 'second ask', toolUses: [] },
+]
+type FreshEnv = {
+  id: string; tokens: number; surfaces: string[]; state: 'idle' | 'busy' | 'waiting'; mtimeMs: number
+  rows: object[]; loads: { role: string; text: string; toolUses: unknown[] }[][]; loadFails: string | null; skip: string | null
+}
+
+// The pane with a session the fresh-start engine reads: its id, size, surfaces, state, transcript age, messages and `load`.
+// Defaults: a 300K-token terminal session, idle, its transcript two hours old (cold), settings as the CLI's defaults.
+async function freshPane($: Engine, on: On, tasks: object[], f: Partial<FreshEnv> & { settings?: Record<string, string> } = {}, seed: Record<string, unknown> = {}) {
+  const clock = mock.clock(on, { now: NOW })
+  const w = world(on, { exitCode: 0, stdout: output(...tasks), stderr: '' })
+  Object.assign(w.fresh, f.settings ?? {})
+  const env: FreshEnv = {
+    id: 'sess-A', tokens: 300000, surfaces: ['terminal'], state: 'idle', mtimeMs: NOW - 2 * 3600000, rows: FRESH_ROWS, loads: [], loadFails: null, skip: null, ...f,
+  }
+  on('session.id', () => ({ value: env.id }))
+  on('session.usage', () => ({ value: { context: { tokens: env.tokens }, rateLimits: [] } as never }))
+  on('session.surfaces', () => ({ value: env.surfaces as never }))
+  on('session.info', () => ({ value: { transcriptPath: '/home/u/t.jsonl', state: { status: env.state } } as never }))
+  on('session.state', (_, e) => ({ status: e.status }))
+  on('fs.stat', () => ({ value: { kind: 'file', size: 1, mtimeMs: env.mtimeMs, isLink: false } as never }))
+  on('session.messages', () => ({ value: env.rows as never }))
+  // The kit has no core beneath `session.load` and refuses an `{ id }` a test hook makes up, so a swap here always ends in a veto
+  // (or a rejection): the tests see what was asked (the rows) and what a refusal does; the live probe covers a swap that binds.
+  on('session.load', (_, e) => {
+    env.loads.push([...(e.messages ?? [])] as never)
+    if (env.loadFails) throw new Error(env.loadFails)
+    return { skip: env.skip ?? 'test kit: no core' }
+  })
+  on('session.waitUntil', () => ({ value: undefined }))
+  on('ui.log', () => ({ value: undefined }))
+  const store = memStore(on, seed)
+  await start($, clock)
+  const ui = await $.ui.mount(PANE60('terminal'))
+  return { clock, w, store, ui, env }
+}
+// Past the resumed start's delay.
+const afterStart = async (clock: MockClock) => {
+  await clock.advance(1600)
+  await clock.settle()
+}
+const askFresh = async ($: Engine) => String((await $.tool.call({ tool: FRESH_TOOL_FULL })).result ?? '')
+
+test('fresh: the seed is orch\'s note: how to go back, the task, and the user\'s last messages as carried quotes', () => {
+  const text = seedText({ oldId: 'sess-A', tokens: 312400, reason: 'resume', task: 'app/build', last: ['one', 'two'] })
+  expect(text).toBe([
+    'orch started this conversation fresh to save tokens: the previous one (session sess-A, 312K tokens, cache expired) is kept; `/resume sess-A` returns to it.',
+    'First run `orch resume app/build` and continue from its packet.',
+    'Your last messages there, carried over by orch:\n\n--- 1 of 2 ---\none\n\n--- 2 of 2 ---\ntwo',
+  ].join('\n\n'))
+  // Without a task or messages: the first sentence alone. Other reasons say why the old one was left, never "cache expired".
+  expect(seedText({ oldId: 's', tokens: 1000, reason: 'adhoc', task: null, last: [] })).toBe(
+    'orch started this conversation fresh to save tokens: the previous one (session s, 1K tokens, left at your request) is kept; `/resume s` returns to it.')
+  expect(seedText({ oldId: 's', tokens: 1000, reason: 'checkpoint', task: 't/x', last: [] })).toContain('left at a checkpoint')
+})
+
+test('fresh: the last messages are the user\'s own texts, newest last, at most five, each cut to 2,000 characters', () => {
+  const long = 'x'.repeat(5000)
+  const rows = [
+    ...[1, 2, 3, 4, 5, 6].map(n => ({ role: 'user', text: `m${n}` })),
+    { role: 'assistant', text: 'an answer' },
+    { role: 'user', text: '' },                                   // a tool result's row
+    { role: 'user', text: '  ' },
+    { role: 'user', text: 'orch-pane: the user answered parked questions.' },
+    { role: 'user', text: 'orch started this conversation fresh to save tokens: …' },
+    { role: 'user', text: long },
+  ]
+  const got = lastUserTexts(rows)
+  expect(got.slice(0, 4)).toEqual(['m3', 'm4', 'm5', 'm6'])
+  expect(got).toHaveLength(5)
+  expect(got[4]).toHaveLength(2000)
+  expect(got[4]!.endsWith('…')).toBe(true)
+})
+
+test('fresh: modes per entry point; the button is never automatic; an unread setting is off', () => {
+  const s = { ...NO_FRESH, fresh_resume: 'auto', fresh_checkpoint: 'suggest', fresh_adhoc: 'on' }
+  expect(freshMode('resume', s, false)).toBe('auto')
+  expect(freshMode('checkpoint', s, false)).toBe('suggest')
+  expect(freshMode('checkpoint', s, true)).toBe('auto')
+  expect(freshMode('adhoc', s, false)).toBe('suggest')
+  expect(freshMode('adhoc', s, true)).toBe('auto')
+  expect(freshMode('adhoc', { ...s, fresh_adhoc: 'off' }, true)).toBe('off')
+  expect(freshMode('resume', { ...s, fresh_resume: 'off' }, true)).toBe('off')
+  expect(freshMode('resume', NO_FRESH, false)).toBe('off')
+  expect(freshStepKey(FRESH_TASK as unknown as StatusTask)).toBe('fresh:app/build:2')
+  expect(freshStepKey({ ...FRESH_TASK, state: 'planning', steps: { ...FRESH_TASK.steps, current: null, done: 0 } } as unknown as StatusTask)).toBe('fresh:app/build:planning-0')
+})
+
+test('fresh: a resumed big session with a cold cache swaps before the first prompt, once, with one seed row', async ($, on) => {
+  const { env, store, w, clock } = await freshPane($, on, [FRESH_TASK], {}, { 'cache:sess-A': NOW - 1 })
+  expect(env.loads).toHaveLength(0)  // not inside the start
+  await afterStart(clock)
+  expect(env.loads).toHaveLength(1)
+  const [row] = env.loads[0]!
+  expect(env.loads[0]).toHaveLength(1)
+  expect(row!.role).toBe('user')
+  expect(row!.toolUses).toEqual([])
+  expect(row!.text.startsWith('orch started this conversation fresh to save tokens: the previous one (session sess-A, 300K tokens, cache expired)')).toBe(true)
+  expect(row!.text).toContain('First run `orch resume app/build`')
+  expect(row!.text).toContain('--- 2 of 2 ---\nsecond ask')
+  expect(row!.text.endsWith('carried over by orch:\n\n--- 1 of 2 ---\nfirst ask\n\n--- 2 of 2 ---\nsecond ask')).toBe(true)   // the empty tool-result row is not a message
+  // Vetoed here (see freshPane): a refusal writes no step key and wakes nobody; it is not tried again.
+  expect(w.toasts.some(t => t.includes('Fresh start refused: test kit: no core'))).toBe(true)
+  expect(store.get('fresh:app/build:2')).toBeUndefined()
+  expect(w.wakes).toEqual([])
+  await clock.advance(10000)
+  expect(env.loads).toHaveLength(1)
+})
+
+// Each gate refuses on its own: the base case swaps; one change each keeps the conversation.
+const RESUME_GATES: [string, Partial<FreshEnv> & { settings?: Record<string, string> }, object[], Record<string, unknown>, boolean][] = [
+  ['the setting is off', { settings: { fresh_resume: 'off' } }, [FRESH_TASK], {}, false],
+  ['the session is under the threshold', { tokens: 240000 }, [FRESH_TASK], {}, false],
+  ['a lower threshold makes it big', { tokens: 240000, settings: { fresh_threshold_k: '150' } }, [FRESH_TASK], {}, true],
+  ['the stored cache expiry is still ahead', {}, [FRESH_TASK], { 'cache:sess-A': NOW + 60000 }, false],
+  ['no record and a transcript touched 30 minutes ago', { mtimeMs: NOW - 30 * 60000 }, [FRESH_TASK], {}, false],
+  ['no record and a transcript untouched for two hours', {}, [FRESH_TASK], {}, true],
+  ['a subagent runs', {}, [{ ...PROGRAM, this_session: true }], {}, false],
+  ['the session drives no task', {}, [IDLE_PROGRAM], {}, false],
+  ['this step already started fresh', {}, [FRESH_TASK], { 'fresh:app/build:2': 'sess-0' }, false],
+  ['the surface is not the terminal', { surfaces: ['desktop'] }, [FRESH_TASK], {}, false],
+  ['the task waits at a gate', {}, [{ ...FRESH_TASK, state: 'awaiting_approval' }], {}, false],
+  ['the person typed first', { state: 'busy' }, [FRESH_TASK], {}, false],
+]
+for (const [what, f, tasks, seed, swaps] of RESUME_GATES) {
+  test(`fresh on resume: ${what} -> ${swaps ? 'swaps' : 'no swap'}`, async ($, on) => {
+    const { env, clock } = await freshPane($, on, tasks, f, seed)
+    await afterStart(clock)
+    expect(env.loads).toHaveLength(swaps ? 1 : 0)
+  })
+}
+
+test('fresh on resume, suggest: no swap; a toast and the button; a press swaps', async ($, on) => {
+  const { env, clock, ui, w, store } = await freshPane($, on, [FRESH_TASK], { settings: { fresh_resume: 'suggest' } })
+  await afterStart(clock)
+  expect(env.loads).toHaveLength(0)
+  expect(w.toasts.some(t => t.includes('Start fresh with my last messages'))).toBe(true)
+  expect(await buttonText(ui, 'fresh-start')).toBe('Start fresh with my last messages')
+  await ui.press({ key: 'fresh-start' })
+  await clock.settle()
+  expect(env.loads).toHaveLength(1)
+  expect(store.get('fresh:app/build:2')).toBeUndefined()
+})
+
+test('fresh: at a gate the resume only offers the button', async ($, on) => {
+  const gate = await freshPane($, on, [{ ...FRESH_TASK, state: 'awaiting_approval' }])
+  await afterStart(gate.clock)
+  expect(gate.env.loads).toHaveLength(0)
+  expect(await buttonText(gate.ui, 'fresh-start')).toBe('Start fresh with my last messages')
+})
+
+test('fresh: outside the terminal a toast says how, and no button', async ($, on) => {
+  const { env, clock, ui, w } = await freshPane($, on, [FRESH_TASK], { surfaces: ['desktop'] })
+  await afterStart(clock)
+  expect(env.loads).toHaveLength(0)
+  expect(w.toasts.some(t => t.includes('needs the terminal') && t.includes('orch resume app/build'))).toBe(true)
+  expect(await buttonText(ui, 'fresh-start')).toBeUndefined()
+})
+
+test('fresh_when_idle answers at once: off / not needed / busy / will start fresh', async ($, on) => {
+  const { env, w } = await freshPane($, on, [FRESH_TASK], { tokens: 100000, settings: { fresh_resume: 'off' } })
+  expect(await askFresh($)).toMatch(/^not needed: 100000 tokens \(big is 250K\)\..*compact_when_idle/)
+  w.fresh.fresh_checkpoint = 'off'
+  expect(await askFresh($)).toMatch(/^off\./)
+  w.fresh.fresh_checkpoint = 'auto'
+  env.tokens = 300000
+  w.result = { exitCode: 0, stdout: output({ ...PROGRAM, this_session: true }), stderr: '' }
+  expect(await askFresh($)).toBe('busy: a subagent is running (implementer; task app/build).')
+  w.result = { exitCode: 0, stdout: output(FRESH_TASK), stderr: '' }
+  expect(await askFresh($)).toMatch(/^will start fresh after this turn/)
+  expect(env.loads).toHaveLength(0)
+})
+
+test('fresh at a checkpoint: the swap is tried when the turn ends, not during it, once per request', async ($, on) => {
+  const { env, clock, w } = await freshPane($, on, [FRESH_TASK], { settings: { fresh_resume: 'off' } })
+  await askFresh($)
+  expect(env.loads).toHaveLength(0)
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(1)
+  expect(env.loads[0]![0]!.text).toContain('left at a checkpoint')
+  expect(env.loads[0]![0]!.text).toContain('First run `orch resume app/build`')
+  // Refused (the kit's veto): no wake; the next turn end does not try again unasked.
+  expect(w.wakes).toEqual([])
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(1)
+  expect(FRESH_WAKE_TEXT('app/build')).toContain('orch resume app/build')
+})
+
+test('fresh at a checkpoint: a refused fresh start leaves a compaction asked in the same turn to run', async ($, on) => {
+  const { env, clock, w } = await freshPane($, on, [FRESH_TASK], { settings: { fresh_resume: 'off' } })
+  await askFresh($)
+  await $.tool.call({ tool: COMPACT_TOOL_FULL })
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(1)
+  expect(w.compacts).toHaveLength(1)
+})
+
+test('fresh: the step key stops a second fresh start in the same step; the next step may', async ($, on) => {
+  const { env, clock, w } = await freshPane($, on, [FRESH_TASK], { settings: { fresh_resume: 'off' } }, { 'fresh:app/build:2': 'sess-0' })
+  expect(await askFresh($)).toMatch(/^not needed: already started fresh in this step/)
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(0)
+  w.result = { exitCode: 0, stdout: output({ ...FRESH_TASK, steps: { ...FRESH_TASK.steps, current: ['3'] } }), stderr: '' }
+  expect(await askFresh($)).toMatch(/^will start fresh after this turn/)
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(1)
+})
+
+test('fresh at a checkpoint, suggest: the tool says it will offer; the turn end shows the button and a toast, no swap', async ($, on) => {
+  const { env, clock, ui, w } = await freshPane($, on, [FRESH_TASK], { settings: { fresh_resume: 'off', fresh_checkpoint: 'suggest' } })
+  expect(await askFresh($)).toMatch(/^will offer the user a fresh start after this turn/)
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(0)
+  expect(w.wakes).toEqual([])
+  expect(await buttonText(ui, 'fresh-start')).toBe('Start fresh with my last messages')
+  expect(w.toasts.some(t => t.includes('Start fresh with my last messages'))).toBe(true)
+})
+
+test('fresh: a rejected load is a toast with the reason and nothing else', async ($, on) => {
+  const { env, clock, w, store } = await freshPane($, on, [FRESH_TASK], { settings: { fresh_resume: 'off' }, loadFails: 'under a turn' })
+  await askFresh($)
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(1)
+  expect(w.toasts.some(t => t.startsWith('{') && t.includes('Fresh start refused: '))).toBe(true)
+  expect(store.get('fresh:app/build:2')).toBeUndefined()
+  expect(w.wakes).toEqual([])
+  // A veto from a hook is the same.
+  env.loadFails = null
+  env.skip = 'kept by a hook'
+  await askFresh($)
+  await endTurn($, clock)
+  expect(w.toasts.some(t => t.includes('Fresh start refused: kept by a hook'))).toBe(true)
+  expect(store.get('fresh:app/build:2')).toBeUndefined()
+})
+
+test('fresh, no task: a big session gets the button after a turn, never a swap by itself; a press swaps with no task line', async ($, on) => {
+  const { env, clock, ui } = await freshPane($, on, [OTHER])
+  await afterStart(clock)
+  await endTurn($, clock)
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(0)
+  expect(await buttonText(ui, 'fresh-start')).toBe('Start fresh with my last messages')
+  await ui.press({ key: 'fresh-start' })
+  await clock.settle()
+  expect(env.loads).toHaveLength(1)
+  expect(env.loads[0]![0]!.text).toContain('left at your request')
+  expect(env.loads[0]![0]!.text).not.toContain('orch resume')
+})
+
+test('fresh, no task: no button when the setting is off or the session is small', async ($, on) => {
+  const { env, clock, ui, w } = await freshPane($, on, [OTHER], { settings: { fresh_adhoc: 'off' } })
+  await endTurn($, clock)
+  expect(await buttonText(ui, 'fresh-start')).toBeUndefined()
+  w.fresh.fresh_adhoc = 'on'
+  env.tokens = 100000
+  await endTurn($, clock)
+  expect(await buttonText(ui, 'fresh-start')).toBeUndefined()
+  env.tokens = 300000
+  await endTurn($, clock)
+  expect(await buttonText(ui, 'fresh-start')).toBe('Start fresh with my last messages')
+  env.tokens = 10000
+  await endTurn($, clock)
+  expect(await buttonText(ui, 'fresh-start')).toBeUndefined()
+})
+
+test('fresh: a resume from the in-session picker (no session.start) is found when the state turns idle under a new id, grown big', async ($, on) => {
+  const { env, clock } = await freshPane($, on, [FRESH_TASK], { tokens: 30000 }, { 'cache:sess-R': NOW - 1 })
+  await afterStart(clock)
+  expect(env.loads).toHaveLength(0)
+  // The same conversation growing: no resume.
+  env.tokens = 400000
+  await $.session.state({ status: 'idle' })
+  await afterStart(clock)
+  expect(env.loads).toHaveLength(0)
+  // A /clear: a new id, small.
+  env.id = 'sess-C'
+  env.tokens = 20000
+  await $.session.state({ status: 'idle' })
+  await afterStart(clock)
+  expect(env.loads).toHaveLength(0)
+  // The picker binds sess-R, big and cold: the resume path runs.
+  env.id = 'sess-R'
+  env.tokens = 300000
+  await $.session.state({ status: 'busy' })
+  await afterStart(clock)
+  expect(env.loads).toHaveLength(0)
+  await $.session.state({ status: 'idle' })
+  await afterStart(clock)
+  expect(env.loads).toHaveLength(1)
+  expect(env.loads[0]![0]!.text).toContain('(session sess-R, 300K tokens, cache expired)')
+})
+
+test('fresh: a dialog open (state waiting) is not idle: the resume offers instead of swapping under it', async ($, on) => {
+  const { env, clock, ui } = await freshPane($, on, [FRESH_TASK], { state: 'waiting' })
+  await afterStart(clock)
+  expect(env.loads).toHaveLength(0)
+  expect(await buttonText(ui, 'fresh-start')).toBe('Start fresh with my last messages')
 })

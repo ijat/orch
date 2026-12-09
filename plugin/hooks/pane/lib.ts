@@ -1114,3 +1114,82 @@ export function nextFresh(name: FreshName, current: string | number | null): str
   const words = FRESH_WORDS[name]
   return words[(words.indexOf(String(current)) + 1) % words.length]!
 }
+
+// -- fresh start ----------------------------------------------------------------------------------------
+// A big session starts again from one note orch writes (`$.session.load` with one seed row): on resume with a cold cache, at a
+// checkpoint the model asks for (`fresh_when_idle`), or from the pane's button in a session without a task. The note is orch's
+// voice, never the user's: it says what happened, how to go back, and carries the user's last few messages as quotes.
+
+export const FRESH_TOOL = 'fresh_when_idle'
+export const FRESH_TOOL_FULL = `mcp__orch__${FRESH_TOOL}`
+export type FreshReason = 'resume' | 'checkpoint' | 'adhoc'
+export type FreshMode = 'off' | 'suggest' | 'auto'
+// D2: up to five of the user's messages, newest last, each cut to 2,000 characters.
+export const FRESH_KEEP = 5
+export const FRESH_CUT = 2000
+// The lowest threshold `orch setting` allows (thousands of tokens): a session below it is never big, whatever the setting says.
+export const FRESH_MIN_K = 50
+export const FRESH_DEFAULT_K = 250
+export const FRESH_SEED_START = 'orch started this conversation fresh to save tokens'
+export const FRESH_BUTTON = 'Start fresh with my last messages'
+
+// The wake after a checkpoint's fresh start: fixed, naming only the task.
+export const FRESH_WAKE_TEXT = (task: string) =>
+  `orch-pane: the conversation was started fresh at your request (fresh_when_idle). Follow orch's note above: run \`orch resume ${task}\` and carry on from its packet.`
+
+// What each entry point does under the settings: resume and checkpoint follow theirs; the button is never automatic (a press is
+// the person's own ask). `clicked`: the person pressed the button, which turns suggest into a swap. An unread setting is off.
+export function freshMode(reason: FreshReason, s: FreshSettings, clicked: boolean): FreshMode {
+  const value = reason === 'resume' ? s.fresh_resume : reason === 'checkpoint' ? s.fresh_checkpoint : s.fresh_adhoc === 'on' ? 'suggest' : 'off'
+  if (value !== 'suggest' && value !== 'auto') return 'off'
+  return clicked ? 'auto' : value
+}
+
+// The threshold in tokens: the setting (thousands), its default when unread, never below the CLI's lowest.
+export const freshThreshold = (s: FreshSettings) =>
+  Math.max(FRESH_MIN_K, typeof s.fresh_threshold_k === 'number' ? s.fresh_threshold_k : FRESH_DEFAULT_K) * 1000
+
+const TASK_OVER = ['done', 'abandoned', 'merged']
+// The task this session drives (`this_session`, from `orch status --json --session`): exactly one that is not over, else null.
+export function freshTaskOf(tasks: readonly StatusTask[]): StatusTask | null {
+  const mine = tasks.filter(t => t.this_session === true && !TASK_OVER.includes(t.state))
+  return mine.length === 1 ? mine[0]! : null
+}
+
+// D5's once-per-step key: the current step(s), else the state and how many steps are done.
+export function freshStepKey(t: StatusTask): string {
+  const cur = t.steps.current?.filter(Boolean) ?? []
+  return `fresh:${t.id}:${cur.length > 0 ? cur.join('+') : `${t.state}-${t.steps.done ?? 0}`}`
+}
+
+// One text cut to `max` characters, the cut marked.
+export const cutText = (text: string, max = FRESH_CUT) => text.length <= max ? text : `${text.slice(0, max - 1)}…`
+
+// The user's own last messages: user rows with text (a tool result's row has none), not orch's own notes and wakes, newest last.
+export function lastUserTexts(rows: readonly { role: string; text?: unknown }[], keep = FRESH_KEEP): string[] {
+  const ours = (t: string) => t.startsWith(FRESH_SEED_START) || t.startsWith('orch-pane: ')
+  return rows
+    .filter(r => r.role === 'user' && typeof r.text === 'string')
+    .map(r => (r.text as string).trim())
+    .filter(t => t !== '' && !ours(t))
+    .slice(-keep)
+    .map(t => cutText(t))
+}
+
+// Why the previous conversation was left, in the note's parenthesis.
+const FRESH_WHY: Record<FreshReason, string> = { resume: 'cache expired', checkpoint: 'left at a checkpoint', adhoc: 'left at your request' }
+
+// The seed row's text (D2).
+export function seedText(a: { oldId: string; tokens: number; reason: FreshReason; task: string | null; last: readonly string[] }): string {
+  const parts = [
+    `${FRESH_SEED_START}: the previous one (session ${a.oldId}, ${Math.round(a.tokens / 1000)}K tokens, ${FRESH_WHY[a.reason]}) is kept; \`/resume ${a.oldId}\` returns to it.`,
+  ]
+  if (a.task) parts.push(`First run \`orch resume ${a.task}\` and continue from its packet.`)
+  if (a.last.length > 0) {
+    parts.push([
+      'Your last messages there, carried over by orch:',
+      ...a.last.map((t, i) => `--- ${i + 1} of ${a.last.length} ---\n${t}`),
+    ].join('\n\n'))
+  }
+  return parts.join('\n\n')
+}

@@ -448,6 +448,11 @@ declare module 'claude-code' {
       paSettingError: Shaped<{ name: SettingName; line: string } | null>
       paAction: Shaped<PaAction | null>
       paResult: Shaped<PaResult | null>
+      // The More tab's Session section (fresh start, instructions): the five values and a refused press's line; and the pane's
+      // "Start fresh" offer (why and the size it was made at), null when there is none
+      freshSettings: Shaped<import('../hooks/pane/lib').FreshSettings>
+      freshSettingError: Shaped<{ name: import('../hooks/pane/lib').FreshName; line: string } | null>
+      freshOffer: Shaped<{ reason: import('../hooks/pane/lib').FreshReason; tokens: number; task: string | null } | null>
       // orch-ui
       fmtOn: boolean
       fmtPills: boolean
