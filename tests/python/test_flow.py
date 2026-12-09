@@ -1640,6 +1640,25 @@ class TestResumeInterrupted(FlowBase):
         self.assertLessEqual(len(lines), 40)
         self.assertIn("suggested next (verify):", lines[-1])
 
+    def test_the_first_changed_file_keeps_all_its_name(self):
+        # `git status --porcelain` starts its first line with a status space (' M alpha.txt'); the row must not eat it or a letter.
+        wt = self.worktree()
+        for name in ("alpha.txt", "zeta.txt"):
+            with open(os.path.join(wt, name), "w", encoding="utf-8", newline="\n") as fh:
+                fh.write("one\n")
+        self.git(wt, "add", "alpha.txt", "zeta.txt")
+        self.git(wt, "commit", "-q", "-m", "files")
+        self.spawn_by(SID)
+        self.ok("role", "implementer", "in_progress", "-t", T)
+        with open(os.path.join(wt, "alpha.txt"), "a", encoding="utf-8", newline="\n") as fh:
+            fh.write("two\n")                                   # modified, tracked: ' M alpha.txt', the first entry
+        with open(os.path.join(wt, "new file.txt"), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("x\n")                                     # untracked, with a space in its name
+        self.git(wt, "mv", "zeta.txt", "omega.txt")             # a staged rename: one file, under its new name
+        row = next(l for l in self.packet().splitlines() if "uncommitted file(s)" in l)
+        self.assertIn("3 uncommitted file(s): alpha.txt, omega.txt, new file.txt", row)
+        self.assertNotIn("zeta.txt", row)
+
     def test_a_role_this_session_spawned_is_not_listed(self):
         self.worktree()
         self.spawn_by(SID)

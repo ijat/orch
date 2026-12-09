@@ -128,6 +128,30 @@ def _git_ts(ts):
     return None if epoch is None else time.strftime("%Y-%m-%d %H:%M:%S +0000", time.gmtime(epoch))
 
 
+def _changed_files(wt):
+    """Paths `git status --porcelain -z` lists in worktree `wt` (a rename counts once, under its new name), or None when git
+    fails. Not through `git()`: that strips the output, which would eat the first line's leading status space. -z also keeps
+    names with spaces or non-ASCII characters unquoted."""
+    try:
+        res = subprocess.run(["git", "-C", wt, "status", "--porcelain", "-z"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    entries = res.stdout.decode("utf-8", "replace").split("\0")
+    files, i = [], 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        if entry[0] in "RC" or entry[1] in "RC":    # a rename or copy: the next entry is the old path
+            i += 1
+        files.append(entry[3:])
+    return files
+
+
 def _worktree_facts(status, spawn):
     """What the worktree shows since `spawn`: 'no worktree (<value>)', or 'N commit(s) since, M uncommitted[: first files]'.
     Read-only (rev-list and status --porcelain)."""
@@ -145,10 +169,9 @@ def _worktree_facts(status, spawn):
         since = _git_ts(spawn.get("ts"))
         n = git(wt, "rev-list", "--count", "--since=%s" % since, "HEAD") if since else None
         commits = "%s commit(s) since the spawn's time (its head was not recorded)" % (n if n is not None else "?")
-    porcelain = git(wt, "status", "--porcelain")
-    if porcelain is None:
+    files = _changed_files(wt)
+    if files is None:
         return "%s, uncommitted files unknown" % commits
-    files = [l[3:] if len(l) > 3 else l for l in porcelain.splitlines() if l.strip()]
     if not files:
         return "%s, no uncommitted files" % commits
     more = ", …" if len(files) > FILES_SHOWN else ""
