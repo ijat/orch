@@ -15,7 +15,7 @@ import {
   sentEntry, staleChange, unconfirmedParent, isLastToAsk, visibilityOf,
   COMPACT_SEND_NOTE, COMPACT_TOOL, COMPACT_TOOL_FULL, COMPACT_WAKE_TEXT, busyReason,
   FRESH_NAMES, NO_FRESH, nextFresh, parseFresh,
-  FRESH_BUTTON, FRESH_MIN_K, FRESH_TOOL, FRESH_TOOL_FULL, FRESH_WAKE_TEXT, freshMode, freshStepKey, freshTaskOf, freshThreshold, lastUserTexts, seedText,
+  FRESH_BUTTON, FRESH_MIN_K, lastTalkAt, FRESH_TOOL, FRESH_TOOL_FULL, FRESH_WAKE_TEXT, freshMode, freshStepKey, freshTaskOf, freshThreshold, lastUserTexts, seedText,
 } from './lib'
 import type { FreshName, FreshReason, FreshSettings, ItemState, MdLine, MemoryState } from './lib'
 import { noteTurnEnd } from '../pa/register'
@@ -614,8 +614,11 @@ let freshAsked = false
 let freshRunning = false
 // A resumed session waits this long before it swaps, so the start has settled (probed: 1.5 s works).
 const FRESH_START_DELAY_MS = 1500
-// With no stored cache expiry, a transcript untouched this long counts as a cold cache (D3).
+// With no stored cache expiry, a conversation whose last user or assistant row is this old counts as a cold cache (D3, revision 1).
 const FRESH_IDLE_MS = 60 * 60000
+// The transcript's tail is read in windows of this size, at most FRESH_TAIL_MAX bytes back, for that last row.
+const FRESH_TAIL_STEP = 256 * 1024
+const FRESH_TAIL_MAX = 1024 * 1024
 // How long the end of a turn waits for the session to report idle before a swap is tried once.
 const FRESH_IDLE_WAIT_MS = 5000
 const FRESH_IDLE_STEP_MS = 250
@@ -626,8 +629,9 @@ type FreshPlan =
   | { act: 'suggest'; why: string; button: boolean; ctx: FreshCtx }
   | { act: 'none'; why: string }
 
-// Cold cache (D3): the live figure when there is one, else the expiry kept at the last turn end, else the transcript untouched for
-// an hour. Anything unread counts as warm: an unknown is no reason to swap.
+// Cold cache (D3, revision 1): the live figure when there is one, else the expiry kept at the last turn end, else the last user or
+// assistant row of the transcript an hour old or more. The file's mtime says nothing: a resume appends bookkeeping rows (last-prompt,
+// cost-state, …) before the mod starts (probed). Anything unread counts as warm: an unknown is no reason to swap.
 async function isCold($: EngineInterface, usage: { promptCache?: { isWarm?: boolean; expiresAt?: number } }): Promise<boolean> {
   try {
     if (usage.promptCache && typeof usage.promptCache.isWarm === 'boolean') return !usage.promptCache.isWarm
@@ -637,10 +641,21 @@ async function isCold($: EngineInterface, usage: { promptCache?: { isWarm?: bool
     if (typeof at === 'number') return at < now
     const { transcriptPath } = await $.session.info()
     if (!transcriptPath) return false
-    const { mtimeMs } = await $.fs.stat(transcriptPath)
-    return mtimeMs > 0 && now - mtimeMs > FRESH_IDLE_MS
+    const last = await lastTalkIn($, transcriptPath)
+    return last !== null && now - last > FRESH_IDLE_MS
   } catch {
     return false
+  }
+}
+
+// The time of the transcript's last user or assistant row, read from its tail (growing windows, bounded); null when none is found.
+async function lastTalkIn($: EngineInterface, path: string): Promise<number | null> {
+  const { size } = await $.fs.stat(path)
+  for (let back = FRESH_TAIL_STEP; ; back = Math.min(back * 2, FRESH_TAIL_MAX)) {
+    const offset = Math.max(0, size - back)
+    const text = await $.fs.read(path, { offset, length: size - offset })
+    const at = lastTalkAt(text, offset === 0)
+    if (at !== null || offset === 0 || back >= FRESH_TAIL_MAX) return at
   }
 }
 

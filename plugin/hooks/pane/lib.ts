@@ -1187,9 +1187,32 @@ export function seedText(a: { oldId: string; tokens: number; reason: FreshReason
   if (a.task) parts.push(`First run \`orch resume ${a.task}\` and continue from its packet.`)
   if (a.last.length > 0) {
     parts.push([
-      'Your last messages there, carried over by orch:',
+      'Your last messages there, carried over by orch for context only: they were already handled in the previous conversation; do not act on them again unless the user asks.',
       ...a.last.map((t, i) => `--- ${i + 1} of ${a.last.length} ---\n${t}`),
     ].join('\n\n'))
   }
   return parts.join('\n\n')
+}
+
+// The time (ms) of the last `user` or `assistant` row in a piece of transcript (JSON lines); null when there is none. `whole`: the
+// text starts at the file's start, so its first line is whole; else the first line may be cut and is skipped. Bookkeeping rows
+// (last-prompt, cost-state, summary, …) and lines that do not parse are passed over.
+export function lastTalkAt(text: string, whole: boolean): number | null {
+  const lines = text.split('\n')
+  for (let i = lines.length - 1; i >= (whole ? 0 : 1); i--) {
+    const line = lines[i]!.trim()
+    if (!line) continue
+    let row: unknown
+    try {
+      row = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if (!row || typeof row !== 'object') continue
+    const { type, timestamp } = row as { type?: unknown; timestamp?: unknown }
+    if (type !== 'user' && type !== 'assistant' || typeof timestamp !== 'string') continue
+    const at = Date.parse(timestamp)
+    if (Number.isFinite(at)) return at
+  }
+  return null
 }

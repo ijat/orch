@@ -10,7 +10,7 @@ import {
   MEMORY_PROMPT, WAKE_TEXT, doctorAutoCount, doctorCouldNot, doctorProblems, doctorUnfixed, memoryStateOf, parseDoctor, acceptable, answerOf, answersArgv, autoPairs, historyRows, isCritical, metaText, nextInQueue, optionNote,
   pageCount, pickCurrent, pickedLabel, staleQuestion, togglePick, isChosen, isMulti, needsHoldRow, openListOf, skipFor,
   COMPACT_TOOL_FULL, COMPACT_WAKE_TEXT, busyReason,
-  FRESH_TOOL_FULL, FRESH_WAKE_TEXT, freshMode, freshStepKey, lastUserTexts, seedText, NO_FRESH,
+  FRESH_TOOL_FULL, FRESH_WAKE_TEXT, freshMode, lastTalkAt, freshStepKey, lastUserTexts, seedText, NO_FRESH,
   CHANGE_WAKE_TEXT, asksBecause, changeAnswerOf, changeArgv, changeEffects, differs, kindOf, listWindow, navList, paneVisibility, sendPairs,
   sentEntry, staleChange, isLastToAsk,
 } from '../hooks/pane/lib'
@@ -4984,6 +4984,16 @@ test('a failing usage read leaves the record alone and the turn end unharmed', a
 // -- fresh start (session autopilot, step 5) ---------------------------------------------------------------------
 
 const FRESH_TASK = { ...IDLE_PROGRAM, this_session: true }
+// A transcript whose last user/assistant row is `minutes` old, followed by the bookkeeping rows a resume appends just now.
+const talk = (minutes: number) => [
+  JSON.stringify({ type: 'user', timestamp: new Date(NOW - (minutes + 1) * 60000).toISOString(), message: { content: 'x'.repeat(300000) } }),
+  JSON.stringify({ type: 'assistant', timestamp: new Date(NOW - minutes * 60000).toISOString() }),
+  JSON.stringify({ type: 'system', timestamp: new Date(NOW).toISOString() }),
+  '{"type":"last-prompt"', // cut
+  JSON.stringify({ type: 'cost-state' }),
+  JSON.stringify({ type: 'last-prompt' }),
+  '',
+].join('\n')
 const FRESH_ROWS = [
   { role: 'user', text: 'first ask', toolUses: [] },
   { role: 'assistant', text: 'ok', toolUses: [] },
@@ -4991,7 +5001,7 @@ const FRESH_ROWS = [
   { role: 'user', text: 'second ask', toolUses: [] },
 ]
 type FreshEnv = {
-  id: string; tokens: number; surfaces: string[]; state: 'idle' | 'busy' | 'waiting'; mtimeMs: number
+  id: string; tokens: number; surfaces: string[]; state: 'idle' | 'busy' | 'waiting'; transcript: string | null
   rows: object[]; loads: { role: string; text: string; toolUses: unknown[] }[][]; loadFails: string | null; skip: string | null
 }
 
@@ -5002,14 +5012,22 @@ async function freshPane($: Engine, on: On, tasks: object[], f: Partial<FreshEnv
   const w = world(on, { exitCode: 0, stdout: output(...tasks), stderr: '' })
   Object.assign(w.fresh, f.settings ?? {})
   const env: FreshEnv = {
-    id: 'sess-A', tokens: 300000, surfaces: ['terminal'], state: 'idle', mtimeMs: NOW - 2 * 3600000, rows: FRESH_ROWS, loads: [], loadFails: null, skip: null, ...f,
+    id: 'sess-A', tokens: 300000, surfaces: ['terminal'], state: 'idle', transcript: talk(2 * 60), rows: FRESH_ROWS, loads: [], loadFails: null, skip: null, ...f,
   }
   on('session.id', () => ({ value: env.id }))
   on('session.usage', () => ({ value: { context: { tokens: env.tokens }, rateLimits: [] } as never }))
   on('session.surfaces', () => ({ value: env.surfaces as never }))
   on('session.info', () => ({ value: { transcriptPath: '/home/u/t.jsonl', state: { status: env.state } } as never }))
   on('session.state', (_, e) => ({ status: e.status }))
-  on('fs.stat', () => ({ value: { kind: 'file', size: 1, mtimeMs: env.mtimeMs, isLink: false } as never }))
+  // The transcript file: its text (null: unreadable), read by byte range as `$.fs.read` does.
+  on('fs.stat', () => env.transcript === null
+    ? { deny: 'ENOENT: no such file' }
+    : { value: { kind: 'file' as const, size: new TextEncoder().encode(env.transcript).length, mtimeMs: NOW, isLink: false } })
+  on('fs.read', (_, e) => {
+    if (env.transcript === null) return { deny: 'ENOENT: no such file' }
+    const from = e.offset ?? 0
+    return { value: new TextDecoder().decode(new TextEncoder().encode(env.transcript).subarray(from, e.length === undefined ? undefined : from + e.length)) }
+  })
   on('session.messages', () => ({ value: env.rows as never }))
   // The kit has no core beneath `session.load` and refuses an `{ id }` a test hook makes up, so a swap here always ends in a veto
   // (or a rejection): the tests see what was asked (the rows) and what a refusal does; the live probe covers a swap that binds.
@@ -5037,7 +5055,7 @@ test('fresh: the seed is orch\'s note: how to go back, the task, and the user\'s
   expect(text).toBe([
     'orch started this conversation fresh to save tokens: the previous one (session sess-A, 312K tokens, cache expired) is kept; `/resume sess-A` returns to it.',
     'First run `orch resume app/build` and continue from its packet.',
-    'Your last messages there, carried over by orch:\n\n--- 1 of 2 ---\none\n\n--- 2 of 2 ---\ntwo',
+    'Your last messages there, carried over by orch for context only: they were already handled in the previous conversation; do not act on them again unless the user asks.\n\n--- 1 of 2 ---\none\n\n--- 2 of 2 ---\ntwo',
   ].join('\n\n'))
   // Without a task or messages: the first sentence alone. Other reasons say why the old one was left, never "cache expired".
   expect(seedText({ oldId: 's', tokens: 1000, reason: 'adhoc', task: null, last: [] })).toBe(
@@ -5089,7 +5107,7 @@ test('fresh: a resumed big session with a cold cache swaps before the first prom
   expect(row!.text.startsWith('orch started this conversation fresh to save tokens: the previous one (session sess-A, 300K tokens, cache expired)')).toBe(true)
   expect(row!.text).toContain('First run `orch resume app/build`')
   expect(row!.text).toContain('--- 2 of 2 ---\nsecond ask')
-  expect(row!.text.endsWith('carried over by orch:\n\n--- 1 of 2 ---\nfirst ask\n\n--- 2 of 2 ---\nsecond ask')).toBe(true)   // the empty tool-result row is not a message
+  expect(row!.text.endsWith('do not act on them again unless the user asks.\n\n--- 1 of 2 ---\nfirst ask\n\n--- 2 of 2 ---\nsecond ask')).toBe(true)   // the empty tool-result row is not a message
   // Vetoed here (see freshPane): a refusal writes no step key and wakes nobody; it is not tried again.
   expect(w.toasts.some(t => t.includes('Fresh start refused: test kit: no core'))).toBe(true)
   expect(store.get('fresh:app/build:2')).toBeUndefined()
@@ -5104,8 +5122,11 @@ const RESUME_GATES: [string, Partial<FreshEnv> & { settings?: Record<string, str
   ['the session is under the threshold', { tokens: 240000 }, [FRESH_TASK], {}, false],
   ['a lower threshold makes it big', { tokens: 240000, settings: { fresh_threshold_k: '150' } }, [FRESH_TASK], {}, true],
   ['the stored cache expiry is still ahead', {}, [FRESH_TASK], { 'cache:sess-A': NOW + 60000 }, false],
-  ['no record and a transcript touched 30 minutes ago', { mtimeMs: NOW - 30 * 60000 }, [FRESH_TASK], {}, false],
-  ['no record and a transcript untouched for two hours', {}, [FRESH_TASK], {}, true],
+  ['no record and a last real row 10 minutes old (bookkeeping rows new)', { transcript: talk(10) }, [FRESH_TASK], {}, false],
+  ['no record and a last real row two hours old (bookkeeping rows new)', {}, [FRESH_TASK], {}, true],
+  ['no record and a two-hour-old real row behind 300K of bookkeeping (the tail read widens)', { transcript: `${talk(120)}${JSON.stringify({ type: 'cost-state', pad: 'y'.repeat(300000) })}\n` }, [FRESH_TASK], {}, true],
+  ['no record and an unreadable transcript', { transcript: null }, [FRESH_TASK], {}, false],
+  ['no record and no user or assistant row', { transcript: '{"type":"cost-state"}\n' }, [FRESH_TASK], {}, false],
   ['a subagent runs', {}, [{ ...PROGRAM, this_session: true }], {}, false],
   ['the session drives no task', {}, [IDLE_PROGRAM], {}, false],
   ['this step already started fresh', {}, [FRESH_TASK], { 'fresh:app/build:2': 'sess-0' }, false],
@@ -5286,4 +5307,22 @@ test('fresh: a dialog open (state waiting) is not idle: the resume offers instea
   await afterStart(clock)
   expect(env.loads).toHaveLength(0)
   expect(await buttonText(ui, 'fresh-start')).toBe('Start fresh with my last messages')
+})
+
+test('fresh: the last user/assistant row of a transcript piece; a cut first line, bookkeeping rows and junk are passed over', () => {
+  const at = (iso: string) => Date.parse(iso)
+  const rows = [
+    '"type":"assistant","timestamp":"2026-10-29T10:29:00Z"}',   // the cut first line of a tail
+    JSON.stringify({ type: 'user', timestamp: '2026-10-29T08:00:00Z' }),
+    JSON.stringify({ type: 'assistant', timestamp: '2026-10-29T08:01:00Z' }),
+    JSON.stringify({ type: 'system', timestamp: '2026-10-29T10:00:00Z' }),
+    'not json',
+    JSON.stringify({ type: 'assistant', timestamp: 'garbage' }),
+    JSON.stringify({ type: 'last-prompt' }),
+  ].join('\n')
+  expect(lastTalkAt(rows, false)).toBe(at('2026-10-29T08:01:00Z'))
+  expect(lastTalkAt(rows.split('\n').slice(1, 2).join('\n'), true)).toBe(at('2026-10-29T08:00:00Z'))
+  expect(lastTalkAt('{"type":"assistant","timestamp":"2026-10-29T10:29:00Z"}', false)).toBeNull()
+  expect(lastTalkAt('{"type":"assistant","timestamp":"2026-10-29T10:29:00Z"}', true)).toBe(at('2026-10-29T10:29:00Z'))
+  expect(lastTalkAt('', true)).toBeNull()
 })
