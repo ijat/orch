@@ -629,12 +629,13 @@ type FreshPlan =
   | { act: 'suggest'; why: string; button: boolean; ctx: FreshCtx }
   | { act: 'none'; why: string }
 
-// Cold cache (D3, revision 1): the live figure when there is one, else the expiry kept at the last turn end, else the last user or
-// assistant row of the transcript an hour old or more. The file's mtime says nothing: a resume appends bookkeeping rows (last-prompt,
-// cost-state, …) before the mod starts (probed). Anything unread counts as warm: an unknown is no reason to swap.
-async function isCold($: EngineInterface, usage: { promptCache?: { isWarm?: boolean; expiresAt?: number } }): Promise<boolean> {
+// Cold cache (D3, revision 1): the expiry kept at the last turn end, else the last user or assistant row of the transcript an hour
+// old or more. No live `promptCache.isWarm` shortcut: it is absent when a resumed session starts, and after a /resume picker switch
+// it is not known to describe the conversation switched to (unprobed), so the stored record and the transcript decide. The file's
+// mtime says nothing: a resume appends bookkeeping rows (last-prompt, cost-state, …) before the mod starts (probed). Anything unread
+// counts as warm: an unknown is no reason to swap.
+async function isCold($: EngineInterface): Promise<boolean> {
   try {
-    if (usage.promptCache && typeof usage.promptCache.isWarm === 'boolean') return !usage.promptCache.isWarm
     const now = await $.clock.now()
     const id = await $.session.id()
     const at = await $.store.get(CACHE_PREFIX + id)
@@ -662,8 +663,12 @@ async function lastTalkIn($: EngineInterface, path: string): Promise<number | nu
 const freshNone = (why: string): FreshPlan => ({ act: 'none', why })
 
 // What an entry point may do now. `clicked`: the person pressed the button (their consent; the cache need not be cold).
-async function freshPlan($: EngineInterface, reason: FreshReason, clicked: boolean): Promise<FreshPlan> {
-  const s = await loadFreshSettings($)
+// `cached`: the turn-end hint reads what the pane already holds (the settings atom, the last status snapshot) instead of running
+// `orch setting get` five times and `orch status`; a setting changed from the CLI outside the pane is then seen late, which a
+// button hint can take. A swap or a tool answer always reads fresh.
+async function freshPlan($: EngineInterface, reason: FreshReason, clicked: boolean, cached = false): Promise<FreshPlan> {
+  let s = cached ? ((await read($, freshSettings)) ?? NO_FRESH) : null
+  if (s === null || FRESH_NAMES.some(n => s![n] === null)) s = await loadFreshSettings($)
   const mode = freshMode(reason, s, clicked)
   if (mode === 'off') return freshNone('off')
   let usage
@@ -675,10 +680,11 @@ async function freshPlan($: EngineInterface, reason: FreshReason, clicked: boole
   const tokens = usage.context?.tokens ?? 0
   const threshold = freshThreshold(s)
   if (tokens < threshold) return freshNone(`not needed: ${tokens} tokens (big is ${threshold / 1000}K)`)
-  if (reason === 'resume' && !clicked && !(await isCold($, usage))) return freshNone('not needed: the prompt cache is warm')
+  if (reason === 'resume' && !clicked && !(await isCold($))) return freshNone('not needed: the prompt cache is warm')
   if (compactRunning) return freshNone('busy: a compaction is running')
   if (freshRunning) return freshNone('busy: a fresh start is running')
-  const data = await statusNow($)
+  const snap = cached ? (await read($, snapshot)).data : null
+  const data = snap ?? (await statusNow($))
   if (typeof data === 'string') return freshNone(`busy: ${data}`)
   const busy = busyReason(data.tasks)
   if (busy) return freshNone(`busy: ${busy}`)
@@ -871,7 +877,12 @@ async function noteFreshOffer($: EngineInterface) {
       return
     }
     if (offer && offer.reason !== 'adhoc') return
-    const plan = await freshPlan($, 'adhoc', false)
+    // A session that drives a task never gets the no-task button: the pane's last status says so without another process.
+    if (freshTaskOf((await read($, snapshot)).data?.tasks ?? [])) {
+      if (offer) await update($, freshOffer, () => null)
+      return
+    }
+    const plan = await freshPlan($, 'adhoc', false, true)
     if (plan.act === 'suggest' && plan.button) await update($, freshOffer, () => ({ reason: 'adhoc' as const, tokens: plan.ctx.tokens, task: null }))
     else if (offer) await update($, freshOffer, () => null)
   } catch {
@@ -2078,7 +2089,7 @@ export async function startPane($: EngineInterface): Promise<void> {
     await $.tool.register({
       name: FRESH_TOOL,
       description: 'Ask orch to start this conversation fresh when the current turn ends: the conversation is replaced by one note from orch '
-        + '(`orch resume <task>` and the user\'s last messages; the old one stays resumable). Use only at a checkpoint, when no subagent runs. '
+        + 'naming the task to resume (`orch resume <task>`; the old conversation stays resumable, none of its messages are carried). Use only at a checkpoint, when no subagent runs. '
         + 'It answers at once with what will happen: will start fresh / not needed (small session) / off / busy. Afterwards you are woken: run `orch resume`.',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     })

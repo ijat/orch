@@ -5003,6 +5003,7 @@ const FRESH_ROWS = [
 type FreshEnv = {
   id: string; tokens: number; surfaces: string[]; state: 'idle' | 'busy' | 'waiting'; transcript: string | null
   rows: object[]; loads: { role: string; text: string; toolUses: unknown[] }[][]; loadFails: string | null; skip: string | null
+  warm?: boolean   // the engine's own `promptCache.isWarm`, when it reports one (D3 does not consult it)
 }
 
 // The pane with a session the fresh-start engine reads: its id, size, surfaces, state, transcript age, messages and `load`.
@@ -5015,7 +5016,7 @@ async function freshPane($: Engine, on: On, tasks: object[], f: Partial<FreshEnv
     id: 'sess-A', tokens: 300000, surfaces: ['terminal'], state: 'idle', transcript: talk(2 * 60), rows: FRESH_ROWS, loads: [], loadFails: null, skip: null, ...f,
   }
   on('session.id', () => ({ value: env.id }))
-  on('session.usage', () => ({ value: { context: { tokens: env.tokens }, rateLimits: [] } as never }))
+  on('session.usage', () => ({ value: { context: { tokens: env.tokens }, rateLimits: [], ...(env.warm === undefined ? {} : { promptCache: { isWarm: env.warm } }) } as never }))
   on('session.surfaces', () => ({ value: env.surfaces as never }))
   on('session.info', () => ({ value: { transcriptPath: '/home/u/t.jsonl', state: { status: env.state } } as never }))
   on('session.state', (_, e) => ({ status: e.status }))
@@ -5127,6 +5128,8 @@ const RESUME_GATES: [string, Partial<FreshEnv> & { settings?: Record<string, str
   ['the session is under the threshold', { tokens: 240000 }, [FRESH_TASK], {}, false],
   ['a lower threshold makes it big', { tokens: 240000, settings: { fresh_threshold_k: '150' } }, [FRESH_TASK], {}, true],
   ['the stored cache expiry is still ahead', {}, [FRESH_TASK], { 'cache:sess-A': NOW + 60000 }, false],
+  ['the engine says warm but the stored expiry has passed (D3: the record decides)', { warm: true }, [FRESH_TASK], { 'cache:sess-A': NOW - 1 }, true],
+  ['the engine says cold but the stored expiry is ahead (D3: the record decides)', { warm: false }, [FRESH_TASK], { 'cache:sess-A': NOW + 60000 }, false],
   ['no record and a last real row 10 minutes old (bookkeeping rows new)', { transcript: talk(10) }, [FRESH_TASK], {}, false],
   ['no record and a last real row two hours old (bookkeeping rows new)', {}, [FRESH_TASK], {}, true],
   ['no record and a two-hour-old real row behind 300K of bookkeeping (the tail read widens)', { transcript: `${talk(120)}${JSON.stringify({ type: 'cost-state', pad: 'y'.repeat(300000) })}\n` }, [FRESH_TASK], {}, true],
@@ -5272,6 +5275,8 @@ test('fresh, no task: no button when the setting is off or the session is small'
   await endTurn($, clock)
   expect(await buttonText(ui, 'fresh-start')).toBeUndefined()
   w.fresh.fresh_adhoc = 'on'
+  await ui.press({ key: 'tab:more' })           // a setting changed outside the pane is seen when the pane reloads them
+  await clock.settle()
   env.tokens = 100000
   await endTurn($, clock)
   expect(await buttonText(ui, 'fresh-start')).toBeUndefined()
@@ -5281,6 +5286,30 @@ test('fresh, no task: no button when the setting is off or the session is small'
   env.tokens = 10000
   await endTurn($, clock)
   expect(await buttonText(ui, 'fresh-start')).toBeUndefined()
+})
+
+test('fresh, turn end, with a task: the no-task hint asks orch nothing (no settings read, no status of its own)', async ($, on) => {
+  // A big session that drives a task: no button, and no `setting get` or `status` process on later turn ends.
+  const { w, clock, ui } = await freshPane($, on, [FRESH_TASK])
+  await endTurn($, clock)
+  const gets = w.freshRuns.length
+  const statuses = w.runs.length
+  await endTurn($, clock)
+  await endTurn($, clock)
+  expect(w.freshRuns.length).toBe(gets)
+  expect(w.runs.length - statuses).toBe(2)   // the pane's own refresh at each turn end (one `status` each), none from the fresh-start hint
+  expect(await buttonText(ui, 'fresh-start')).toBeUndefined()
+})
+
+test('fresh, turn end, no task: the settings are read once, then not again; the button stays', async ($, on) => {
+  const { w, clock, ui } = await freshPane($, on, [OTHER])
+  await endTurn($, clock)
+  const read = w.freshRuns.length
+  expect(read).toBeGreaterThan(0)
+  await endTurn($, clock)
+  await endTurn($, clock)
+  expect(w.freshRuns.length).toBe(read)
+  expect(await buttonText(ui, 'fresh-start')).toBe('Start fresh with my last messages')
 })
 
 test('fresh: a resume from the in-session picker (no session.start) is found when the state turns idle under a new id, grown big', async ($, on) => {
