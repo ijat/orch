@@ -26,6 +26,7 @@ else was considered; may be `[]`). Unknown values are `null` — never omitted, 
 | `gate` | plan or merge approval | `gate` (plan/roadmap/merge/pilot), `outcome` (approved/revised/declined) |
 | `plan_revision` | a revision appended | `n`, `trigger` (blocker/user/review) |
 | `sketch` | a sketched step finishes | `step`, `followed` (full/partial/no), `sketch_wrong` (bool), `escalated` (bool) |
+| `interrupt` | the user stopped the session's turn; written by the `Interrupt` hook (`orch hook interrupt`) on the task whose `driver_session` is that session, not by the orchestrator | `source`, `reason`, `via`, `prompt_id` (the hook's own values; null when it gave none) |
 | `pause` / `resume` | usage pause and resume; a pause the user asked for is `pause reason=user` | `usage_5h`, `reason` (user; absent = a usage pause) |
 | `checkin` | each check-in on a silent role (dispatch step 5) | `role`, `silent_min`, `verdict` (ok/looping), `action` (continue/messaged/stopped); the CHECKIN line may carry one of these (`final=done`, `final=blocked` or `final=failed`: a final row, no return; `final=finished`: harness notice, no return; `final=job-ended` with `agent=<id>`: the role slept through a notice about its own job; `progress=commits`, `progress=log`, `progress=files`, `progress=none`, `progress=unknown`, `progress=waiting` or `progress=hung`) |
 | `pilot` | a pilot batch returns | `step`, `items`, `tokens`, `rounds`, `est_rest_tokens`, `answer` (continue/retier/hold) |

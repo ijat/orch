@@ -4924,3 +4924,58 @@ test('More: folding the tab runs no load; opening it does not wait for a setting
   release()
   await ui.unmount()
 })
+
+// -- the prompt-cache record (session autopilot, step 3) ---------------------------------------------------------------
+
+test('a main-loop turn end stores cache:<session id> = the prompt cache expiry; a re-write counts as the newest', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  world(on)
+  let expiresAt: number | undefined = NOW + 300000
+  on('session.id', () => ({ value: 'sess-A' }))
+  on('session.usage', () => ({ value: { context: { tokens: 1000 }, rateLimits: [], promptCache: expiresAt === undefined ? undefined : { isWarm: true, expiresAt } } as never }))
+  const store = memStore(on, { 'cache:old': 1, other: 2 })
+  await start($, clock)
+  await endTurn($, clock)
+  expect(store.get('cache:sess-A')).toBe(NOW + 300000)
+  expect(store.get('other')).toBe(2)
+  store.set('cache:later', 5)
+  expiresAt = NOW + 600000
+  await endTurn($, clock)
+  expect(store.get('cache:sess-A')).toBe(NOW + 600000)
+  expect([...store.keys()].filter(k => k.startsWith('cache:'))).toEqual(['cache:old', 'cache:later', 'cache:sess-A'])
+  // a subagent's own turn end and a turn with nothing cached write nothing
+  expiresAt = NOW + 900000
+  await endTurn($, clock, { agentId: 'a1' })
+  expect(store.get('cache:sess-A')).toBe(NOW + 600000)
+  expiresAt = undefined
+  await endTurn($, clock)
+  expect(store.get('cache:sess-A')).toBe(NOW + 600000)
+})
+
+test('the cache record keeps the newest 200 sessions and no other key', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  world(on)
+  on('session.id', () => ({ value: 'sess-new' }))
+  on('session.usage', () => ({ value: { context: { tokens: 1000 }, rateLimits: [], promptCache: { isWarm: true, expiresAt: NOW + 1 } } as never }))
+  const seed: Record<string, unknown> = { other: 1 }
+  for (let i = 0; i < 205; i++) seed[`cache:s${i}`] = i
+  const store = memStore(on, seed)
+  await start($, clock)
+  await endTurn($, clock)
+  const kept = [...store.keys()].filter(k => k.startsWith('cache:'))
+  expect(kept).toHaveLength(200)
+  expect(kept[0]).toBe('cache:s6')
+  expect(kept.at(-1)).toBe('cache:sess-new')
+  expect(store.get('other')).toBe(1)
+})
+
+test('a failing usage read leaves the record alone and the turn end unharmed', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  world(on)
+  on('session.id', () => ({ value: 'sess-A' }))
+  on('session.usage', () => { throw new Error('no usage') })
+  const store = memStore(on, { 'cache:sess-A': 7 })
+  await start($, clock)
+  await endTurn($, clock)
+  expect(store.get('cache:sess-A')).toBe(7)
+})

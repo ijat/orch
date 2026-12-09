@@ -816,6 +816,25 @@ async function evictPlain($: EngineInterface) {
   for (const k of keys.slice(0, Math.max(0, keys.length - PLAIN_MAX_STORED))) await $.store.delete(k)
 }
 
+// The prompt cache's expiry of this session, kept at each main-loop turn end (`cache:<session id>` = `expiresAt`, in the engine's
+// milliseconds): a later resume of the session reads it to tell a cold cache from a warm one. Only the newest CACHE_MAX_STORED
+// sessions are kept ($.store lists keys oldest first; a key written again is deleted first so it counts as the newest).
+const CACHE_PREFIX = 'cache:'
+const CACHE_MAX_STORED = 200
+async function noteCache($: EngineInterface) {
+  try {
+    const id = await $.session.id()
+    const at = (await $.session.usage()).promptCache?.expiresAt
+    if (typeof id !== 'string' || id === '' || typeof at !== 'number' || !Number.isFinite(at)) return
+    await $.store.delete(CACHE_PREFIX + id)
+    await $.store.set(CACHE_PREFIX + id, at)
+    const keys = (await $.store.keys()).filter(k => k.startsWith(CACHE_PREFIX))
+    for (const k of keys.slice(0, Math.max(0, keys.length - CACHE_MAX_STORED))) await $.store.delete(k)
+  } catch {
+    // The record is a hint; a failed read or write leaves the old one.
+  }
+}
+
 // A plain-language summary of `input`, asked of Haiku once per text: the session's atom first, then the
 // mod's store, then the model. Only a press calls this, never a poll or a drawing.
 async function requestPlain($: EngineInterface, input: string) {
@@ -1819,6 +1838,7 @@ export const registerPane: Register = on => {
     void refreshIfOpen($)
     // A subagent's own turn.complete carries its agentId; only the main loop's end runs a requested compaction.
     if (e.agentId === undefined) void runRequestedCompact($)
+    if (e.agentId === undefined) void noteCache($)
 
     return done
   })
