@@ -1180,13 +1180,15 @@ export function lastUserTexts(rows: readonly { role: string; text?: unknown }[],
 // Why the previous conversation was left, in the note's parenthesis.
 const FRESH_WHY: Record<FreshReason, string> = { resume: 'cache expired', checkpoint: 'left at a checkpoint', adhoc: 'left at your request' }
 
-// The seed row's text (D2).
+// The seed row's text (D2, revisions 1 and 2).
 export function seedText(a: { oldId: string; tokens: number; reason: FreshReason; task: string | null; last: readonly string[] }): string {
   const parts = [
     `${FRESH_SEED_START}: the previous one (session ${a.oldId}, ${Math.round(a.tokens / 1000)}K tokens, ${FRESH_WHY[a.reason]}) is kept; \`/resume ${a.oldId}\` returns to it.`,
   ]
   if (a.task) parts.push(`First run \`orch resume ${a.task}\` and continue from its packet.`)
-  if (a.last.length > 0) {
+  // Revision 2 (user, Q7): a fresh start in a task (resume, checkpoint) carries no messages, the task's files say the rest; only the
+  // no-task button carries them.
+  if (a.reason === 'adhoc' && a.last.length > 0) {
     parts.push([
       'Your last messages there, carried over by orch for context only: they were already handled in the previous conversation; do not act on them again unless the user asks.',
       ...a.last.map((t, i) => `--- ${i + 1} of ${a.last.length} ---\n${t}`),

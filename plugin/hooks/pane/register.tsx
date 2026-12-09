@@ -725,12 +725,15 @@ async function freshStart($: EngineInterface, reason: FreshReason, ctx: FreshCtx
   freshRunning = true
   try {
     const oldId = await $.session.id()
+    // Only the no-task button's seed carries the user's messages (revision 2): the others read none.
     let rows: readonly { role: string; text?: unknown }[] = []
-    try {
-      const got = await $.session.messages({ last: 2000 })
-      if (Array.isArray(got)) rows = got
-    } catch {
-      // no carried messages; the note still says how to go back
+    if (reason === 'adhoc') {
+      try {
+        const got = await $.session.messages({ last: 2000 })
+        if (Array.isArray(got)) rows = got
+      } catch {
+        // no carried messages; the note still says how to go back
+      }
     }
     const text = seedText({ oldId, tokens: ctx.tokens, reason, task: ctx.task?.id ?? null, last: lastUserTexts(rows) })
     let r

@@ -5050,11 +5050,15 @@ const afterStart = async (clock: MockClock) => {
 }
 const askFresh = async ($: Engine) => String((await $.tool.call({ tool: FRESH_TOOL_FULL })).result ?? '')
 
-test('fresh: the seed is orch\'s note: how to go back, the task, and the user\'s last messages as carried quotes', () => {
-  const text = seedText({ oldId: 'sess-A', tokens: 312400, reason: 'resume', task: 'app/build', last: ['one', 'two'] })
-  expect(text).toBe([
+test('fresh: the seed is orch\'s note: how to go back and the task; only the no-task button carries the user\'s last messages', () => {
+  // Revision 2: a task's fresh start (resume, checkpoint) carries no messages, even when some are given.
+  expect(seedText({ oldId: 'sess-A', tokens: 312400, reason: 'resume', task: 'app/build', last: ['one', 'two'] })).toBe([
     'orch started this conversation fresh to save tokens: the previous one (session sess-A, 312K tokens, cache expired) is kept; `/resume sess-A` returns to it.',
     'First run `orch resume app/build` and continue from its packet.',
+  ].join('\n\n'))
+  expect(seedText({ oldId: 's', tokens: 1000, reason: 'checkpoint', task: 't/x', last: ['one'] })).not.toContain('carried over')
+  expect(seedText({ oldId: 'sess-A', tokens: 312400, reason: 'adhoc', task: null, last: ['one', 'two'] })).toBe([
+    'orch started this conversation fresh to save tokens: the previous one (session sess-A, 312K tokens, left at your request) is kept; `/resume sess-A` returns to it.',
     'Your last messages there, carried over by orch for context only: they were already handled in the previous conversation; do not act on them again unless the user asks.\n\n--- 1 of 2 ---\none\n\n--- 2 of 2 ---\ntwo',
   ].join('\n\n'))
   // Without a task or messages: the first sentence alone. Other reasons say why the old one was left, never "cache expired".
@@ -5107,8 +5111,8 @@ test('fresh: a resumed big session with a cold cache swaps before the first prom
   expect(row!.toolUses).toEqual([])
   expect(row!.text.startsWith('orch started this conversation fresh to save tokens: the previous one (session sess-A, 300K tokens, cache expired)')).toBe(true)
   expect(row!.text).toContain('First run `orch resume app/build`')
-  expect(row!.text).toContain('--- 2 of 2 ---\nsecond ask')
-  expect(row!.text.endsWith('do not act on them again unless the user asks.\n\n--- 1 of 2 ---\nfirst ask\n\n--- 2 of 2 ---\nsecond ask')).toBe(true)   // the empty tool-result row is not a message
+  expect(row!.text.endsWith('First run `orch resume app/build` and continue from its packet.')).toBe(true)   // no carried messages (revision 2)
+  expect(row!.text).not.toContain('second ask')
   // Vetoed here (see freshPane): a refusal writes no step key and wakes nobody; it is not tried again.
   expect(w.toasts.some(t => t.includes('Fresh start refused: test kit: no core'))).toBe(true)
   expect(store.get('fresh:app/build:2')).toBeUndefined()
@@ -5191,6 +5195,7 @@ test('fresh at a checkpoint: the swap is tried when the turn ends, not during it
   await endTurn($, clock)
   expect(env.loads).toHaveLength(1)
   expect(env.loads[0]![0]!.text).toContain('left at a checkpoint')
+  expect(env.loads[0]![0]!.text).not.toContain('carried over')
   expect(env.loads[0]![0]!.text).toContain('First run `orch resume app/build`')
   // Refused (the kit's veto): no wake; the next turn end does not try again unasked.
   expect(w.wakes).toEqual([])
@@ -5258,6 +5263,8 @@ test('fresh, no task: a big session gets the button after a turn, never a swap b
   expect(env.loads).toHaveLength(1)
   expect(env.loads[0]![0]!.text).toContain('left at your request')
   expect(env.loads[0]![0]!.text).not.toContain('orch resume')
+  // the button's seed carries the user's own messages, newest last (the empty tool-result row is not one)
+  expect(env.loads[0]![0]!.text.endsWith('do not act on them again unless the user asks.\n\n--- 1 of 2 ---\nfirst ask\n\n--- 2 of 2 ---\nsecond ask')).toBe(true)
 })
 
 test('fresh, no task: no button when the setting is off or the session is small', async ($, on) => {
