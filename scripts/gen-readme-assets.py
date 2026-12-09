@@ -94,12 +94,12 @@ THEMES = {
 
 TAGLINE = ["Plan it, approve it, and let a small team of agents", "build, review and merge it."]
 BANNER_LABEL = "orch — plan it, approve it, and let a small team of agents build, review and merge it"
-CHIPS = ["Claude Code plugin", "Plain-Markdown state", "Merges locally, never pushed"]
+CHIPS = ["Claude Code plugin", "Plain-Markdown state", "Merges locally, never pushes"]
 
 
 def constellation(t, p):
     """Right-hand banner art: a central node on tilted rings, satellite agent nodes (one amber: you)."""
-    cx, cy, r, tilt = 1062, 206, 52, -14
+    cx, cy, r, tilt = 1010, 206, 52, -14
     rings = [(214, 88), (156, 68)]
     # (ring index, angle in degrees, radius, who)
     sats = [(0, 22, 8, "you"), (0, 158, 6, "agent"), (0, 268, 7, "agent"), (1, 100, 6, "agent"), (1, 214, 5, "agent")]
