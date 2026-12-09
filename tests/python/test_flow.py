@@ -1589,3 +1589,107 @@ class TestDriverSession(FlowBase):
         self.ok("resume", T, env={"CLAUDE_CODE_SESSION_ID": ""})
         self.assertEqual(core.tree_hash(self.root), before)
         self.assertFalse(os.path.exists(os.path.join(self.d, ".orch.lock")))
+
+
+class TestResumeInterrupted(FlowBase):
+    """`orch resume` lists roles an earlier session left running, with what the worktree shows; `orch spawn` records `session`."""
+
+    def worktree(self):
+        wt = os.path.join(self.tmp, "wt")
+        os.makedirs(wt)
+        self.git_env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+        self.git(wt, "init", "-q")
+        self.git(wt, "commit", "-q", "--allow-empty", "-m", "one")
+        self.ok("set", "worktree=%s" % wt, "-t", T)
+        return wt
+
+    def git(self, wt, *args):
+        subprocess.run(("git", "-c", "core.hooksPath=/dev/null", "-C", wt) + args, env=self.git_env, check=True)
+
+    def spawn_by(self, sid, role="implementer", **kw):
+        env = dict(self.ok_usage, CLAUDE_CODE_SESSION_ID=sid, ORCH_NOW=kw.pop("now", "2026-03-01T10:00Z"))
+        self.spawn(role, "--agent", "orch:" + role, "--tier", "sonnet/high", "--steps", "2,3", env=env)
+
+    def packet(self, sid=SID2):
+        return self.ok("resume", T, env={"CLAUDE_CODE_SESSION_ID": sid})[0]
+
+    def spawn_line(self):
+        return [r for r in self.journal() if r["kind"] == "spawn"][-1]
+
+    def test_a_role_from_another_session_is_listed_with_the_worktree_evidence(self):
+        wt = self.worktree()
+        self.spawn_by(SID)
+        self.ok("role", "implementer", "in_progress", "--step", "2", "--note", "working", "-t", T)
+        self.git(wt, "commit", "-q", "--allow-empty", "-m", "two")
+        self.git(wt, "commit", "-q", "--allow-empty", "-m", "three")
+        for name in ("a.py", "b.py", "c.py", "d.py", "e.py", "f.py"):
+            with open(os.path.join(wt, name), "w", encoding="utf-8", newline="\n") as fh:
+                fh.write("x\n")
+        self.ok("log", "step 2 half done", "--as", "implementer", "-t", T)
+        self.ok("journal", "interrupt", "source=user", "reason=stop", "-t", T)
+        out = self.packet()
+        lines = out.splitlines()
+        at = next(i for i, l in enumerate(lines) if l.startswith("interrupted:"))
+        row, last = lines[at + 1], lines[at + 2]
+        self.assertIn("implementer (steps 2,3): started 2026-03-01T10:00Z by session %s" % SID[:8], row)
+        self.assertIn("2 commit(s) since the spawn", row)
+        self.assertIn("6 uncommitted file(s): a.py, b.py, c.py, d.py, e.py, …", row)
+        self.assertNotIn("f.py", row)
+        self.assertIn("1 interrupt(s), last", row)
+        self.assertIn("implementer: step 2 half done", last)
+        self.assertLessEqual(len(lines), 40)
+        self.assertIn("suggested next (verify):", lines[-1])
+
+    def test_a_role_this_session_spawned_is_not_listed(self):
+        self.worktree()
+        self.spawn_by(SID)
+        self.ok("role", "implementer", "in_progress", "-t", T)
+        self.assertNotIn("interrupted:", self.packet(SID))
+        self.assertIn("interrupted:", self.packet(SID2))
+
+    def test_a_spawn_line_without_session_counts_as_another_sessions(self):
+        self.worktree()
+        self.spawn_by("")
+        self.assertNotIn("session", self.spawn_line())
+        self.ok("role", "implementer", "waiting", "-t", T)
+        out = self.packet(SID)
+        self.assertIn("by session unknown", out)
+        self.assertIn("no uncommitted files", out)
+
+    def test_no_worktree_is_said_and_finished_roles_are_not_listed(self):
+        self.spawn_by(SID)
+        self.ok("role", "implementer", "in_progress", "-t", T)
+        out = self.packet()
+        self.assertRegex(out, r"implementer \(steps 2,3\): started .* by session %s; no worktree \(" % SID[:8])
+        self.ok("return", "implementer", "--outcome", "done", env=dict(self.ok_usage, ORCH_NOW="2026-03-01T10:30Z"))
+        self.ok("role", "implementer", "done", "-t", T)
+        self.assertNotIn("interrupted:", self.packet())
+
+    def test_pending_blocked_and_never_spawned_roles_are_not_listed(self):
+        self.ok("role", "planner", "pending", "-t", T)
+        self.ok("role", "implementer", "in_progress", "-t", T)       # a row with no spawn line: nothing to compare
+        self.assertNotIn("interrupted:", self.packet())
+
+    def test_the_packet_writes_nothing_beyond_the_driver_field(self):
+        self.worktree()
+        self.spawn_by(SID)
+        self.ok("role", "implementer", "in_progress", "-t", T)
+        names = lambda: dict((os.path.relpath(os.path.join(a, f), self.d), core.sha(os.path.join(a, f)))
+                             for a, _, fs in os.walk(self.d) for f in fs if f != ".orch.lock")
+        before = names()
+        self.packet()
+        after = names()
+        self.assertEqual([k for k in after if after[k] != before.get(k)], ["status.md"])
+
+    def test_spawn_writes_session_only_when_the_variable_is_set(self):
+        self.spawn_by(SID)
+        line = self.spawn_line()
+        self.assertEqual(line["session"], SID)
+        self.assertEqual([k for k in line if k not in ("session", "head", "brief_mtime")],
+                         ["ts", "repo", "task", "kind", "role", "agent", "tier", "steps", "usage_5h", "usage_7d"])
+        self.spawn_by("")
+        self.assertNotIn("session", self.spawn_line())
+
+    def test_the_journal_command_accepts_a_session_field_on_a_spawn_line(self):
+        self.ok("journal", "spawn", "role=implementer", "agent=orch:implementer", "tier=sonnet/high", "session=%s" % SID, "-t", T)
+        self.assertEqual(self.spawn_line()["session"], SID)
