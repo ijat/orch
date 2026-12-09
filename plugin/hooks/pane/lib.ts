@@ -1,5 +1,9 @@
 // Pure logic of the pane: no `$`, no JSX. register.tsx draws with it; the tests call it directly.
-import type { ChangeDraft, Draft, DoctorReport, IndexStatus, ShowIf, StatusOption, StatusQuestion, StatusRole, StatusTask, Visibility } from '../../types'
+import type {
+  ChangeDraft, Draft, DoctorReport, FreshName, FreshReason, FreshSettings, IndexStatus, ShowIf, StatusOption, StatusQuestion, StatusRole, StatusTask, Visibility,
+} from '../../types'
+
+export type { FreshName, FreshReason, FreshSettings }
 
 // -- small text helpers ---------------------------------------------------------------------------
 
@@ -1082,10 +1086,8 @@ export function askContext(tasks: readonly StatusTask[], limit = 60000): string 
 // The five settings of the More tab's Session section. Each is read with `orch setting get` and changed with `orch setting set`;
 // the CLI is the truth, the pane only shows the value and presses to the next one.
 
-export type FreshName = 'fresh_resume' | 'fresh_checkpoint' | 'fresh_adhoc' | 'fresh_threshold_k' | 'instructions'
 export const FRESH_NAMES: FreshName[] = ['fresh_resume', 'fresh_checkpoint', 'fresh_adhoc', 'fresh_threshold_k', 'instructions']
 // The value of each (null until a read gave one): a word, or the threshold in thousands of tokens.
-export type FreshSettings = Record<FreshName, string | number | null>
 export const NO_FRESH: FreshSettings = { fresh_resume: null, fresh_checkpoint: null, fresh_adhoc: null, fresh_threshold_k: null, instructions: null }
 
 // The words each setting allows, in the order a press cycles through them; the threshold has presets instead.
@@ -1118,11 +1120,11 @@ export function nextFresh(name: FreshName, current: string | number | null): str
 // -- fresh start ----------------------------------------------------------------------------------------
 // A big session starts again from one note orch writes (`$.session.load` with one seed row): on resume with a cold cache, at a
 // checkpoint the model asks for (`fresh_when_idle`), or from the pane's button in a session without a task. The note is orch's
-// voice, never the user's: it says what happened, how to go back, and carries the user's last few messages as quotes.
+// voice, never the user's: it says what happened and how to go back; a task's fresh start names the task to resume and carries
+// no messages, only the no-task button carries the user's last few as quotes.
 
 export const FRESH_TOOL = 'fresh_when_idle'
 export const FRESH_TOOL_FULL = `mcp__orch__${FRESH_TOOL}`
-export type FreshReason = 'resume' | 'checkpoint' | 'adhoc'
 export type FreshMode = 'off' | 'suggest' | 'auto'
 // D2: up to five of the user's messages, newest last, each cut to 2,000 characters.
 export const FRESH_KEEP = 5
