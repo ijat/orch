@@ -1165,9 +1165,10 @@ export function freshStepKey(t: StatusTask): string {
 // One text cut to `max` characters, the cut marked.
 export const cutText = (text: string, max = FRESH_CUT) => text.length <= max ? text : `${text.slice(0, max - 1)}…`
 
-// The user's own last messages: user rows with text (a tool result's row has none), not orch's own notes and wakes, newest last.
+// The user's own last messages: user rows with text (a tool result's row has none), newest last; not orch's own notes and wakes,
+// nor any prompt a plugin submitted (the transcript keeps those as "The <plugin> plugin sent a message:" then the text; probed).
 export function lastUserTexts(rows: readonly { role: string; text?: unknown }[], keep = FRESH_KEEP): string[] {
-  const ours = (t: string) => t.startsWith(FRESH_SEED_START) || t.startsWith('orch-pane: ')
+  const ours = (t: string) => t.startsWith(FRESH_SEED_START) || t.startsWith('orch-pane: ') || /^The \S+ plugin sent a message:/.test(t)
   return rows
     .filter(r => r.role === 'user' && typeof r.text === 'string')
     .map(r => (r.text as string).trim())

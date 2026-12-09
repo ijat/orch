@@ -5071,6 +5071,7 @@ test('fresh: the last messages are the user\'s own texts, newest last, at most f
     { role: 'user', text: '' },                                   // a tool result's row
     { role: 'user', text: '  ' },
     { role: 'user', text: 'orch-pane: the user answered parked questions.' },
+    { role: 'user', text: 'The orch plugin sent a message:\norch-pane: the conversation was started fresh at your request.' },
     { role: 'user', text: 'orch started this conversation fresh to save tokens: …' },
     { role: 'user', text: long },
   ]
