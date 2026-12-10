@@ -14,10 +14,10 @@ import {
   CHANGE_WAKE_TEXT, MULTI_SEP, answerText, asksBecause, changeAnswerOf, changeArgv, changeEffects, differs, isSent, kindOf, listWindow, navList, sendPairs,
   sentEntry, staleChange, unconfirmedParent, isLastToAsk, visibilityOf,
   COMPACT_SEND_NOTE, COMPACT_TOOL, COMPACT_TOOL_FULL, COMPACT_WAKE_TEXT, busyReason,
-  FRESH_NAMES, NO_FRESH, nextFresh, parseFresh,
+  FRESH_NAMES, NO_FRESH, nextFresh, parseFresh, BOUNDARY_CARRY_ON, BOUNDARY_NOT_NOW, boundaryWake, parseFreshDue,
   FRESH_BUTTON, FRESH_MIN_K, PROMOTE_TEXT, SESSION_BADGE, lastTalkAt, sessionName, sessionState, splitSessions, FRESH_TOOL, FRESH_TOOL_FULL, FRESH_WAKE_TEXT, freshMode, freshStepKey, freshTaskOf, freshThreshold, lastUserTexts, seedText,
 } from './lib'
-import type { FreshName, FreshReason, FreshSettings, ItemState, MdLine, MemoryState } from './lib'
+import type { FreshDue, FreshName, FreshReason, FreshSettings, ItemState, MdLine, MemoryState } from './lib'
 import { noteTurnEnd } from '../pa/register'
 import { parseGate, parsePoll, sanitize } from '../pa/lib'
 import type { Gate } from '../pa/lib'
@@ -296,6 +296,7 @@ async function fetchStatusOnce($: EngineInterface): Promise<StatusJson | null> {
       await setError($, 'orch status: unsupported output (expected schema 1)')
       return null
     }
+    noteDrove(data)
     const fetchedAt = await $.clock.now()
     await update($, snapshot, s => ({ ...(s ?? EMPTY), data, error: null, fetchedAt, okAt: fetchedAt }))
     await fetchIndex($, home, windows, cwd)
@@ -541,6 +542,7 @@ async function statusNow($: EngineInterface): Promise<StatusJson | string> {
   try {
     const data = JSON.parse(ran.stdout) as StatusJson
     if (!data || data.schema !== 1 || !Array.isArray(data.tasks)) return 'orch status printed an unsupported answer'
+    noteDrove(data)
     return data
   } catch {
     return 'orch status printed something that is not JSON'
@@ -574,17 +576,18 @@ async function compactNow($: EngineInterface, instructions: string | null): Prom
 }
 
 // At the end of a main-loop turn: runs the request the model made, once. The request is cleared first, so a
-// compaction that fails or is refused is not retried until the model asks again.
-async function runRequestedCompact($: EngineInterface) {
+// compaction that fails or is refused is not retried until the model asks again. True when a compaction ran.
+async function runRequestedCompact($: EngineInterface): Promise<boolean> {
   const asked = compactAsked
   compactAsked = null
-  if (!asked) return
+  if (!asked) return false
   const why = await compactNow($, asked.instructions)
   if (why) {
     $.ui.toast(`Compaction skipped: ${why}`)
-    return
+    return false
   }
   await $.prompt.submit({ text: COMPACT_WAKE_TEXT }).catch(() => undefined)
+  return true
 }
 
 // The model-callable tool: records a request, or refuses with a reason while a subagent runs.
@@ -627,7 +630,7 @@ type FreshCtx = { tokens: number; task: StatusTask | null; key: string | null }
 type FreshPlan =
   | { act: 'swap'; ctx: FreshCtx }
   | { act: 'suggest'; why: string; button: boolean; ctx: FreshCtx }
-  | { act: 'none'; why: string }
+  | { act: 'none'; why: string; tokens?: number }   // `tokens`: none because the session is below the threshold
 
 // Cold cache (D3, revision 1): the expiry kept at the last turn end, else the last user or assistant row of the transcript an hour
 // old or more. No live `promptCache.isWarm` shortcut: it is absent when a resumed session starts, and after a /resume picker switch
@@ -660,7 +663,7 @@ async function lastTalkIn($: EngineInterface, path: string): Promise<number | nu
   }
 }
 
-const freshNone = (why: string): FreshPlan => ({ act: 'none', why })
+const freshNone = (why: string, tokens?: number): FreshPlan => ({ act: 'none', why, ...(tokens === undefined ? {} : { tokens }) })
 
 // What an entry point may do now. `clicked`: the person pressed the button (their consent; the cache need not be cold).
 // `cached`: the turn-end hint reads what the pane already holds (the settings atom, the last status snapshot) instead of running
@@ -678,8 +681,8 @@ async function freshPlan($: EngineInterface, reason: FreshReason, clicked: boole
     return freshNone(`not needed: the session size could not be read (${errorText(err)})`)
   }
   const tokens = usage.context?.tokens ?? 0
-  const threshold = freshThreshold(s)
-  if (tokens < threshold) return freshNone(`not needed: ${tokens} tokens (big is ${threshold / 1000}K)`)
+  const threshold = freshThreshold(s, reason)
+  if (tokens < threshold) return freshNone(`not needed: ${tokens} tokens (big is ${threshold / 1000}K)`, tokens)
   if (reason === 'resume' && !clicked && !(await isCold($))) return freshNone('not needed: the prompt cache is warm')
   if (compactRunning) return freshNone('busy: a compaction is running')
   if (freshRunning) return freshNone('busy: a fresh start is running')
@@ -692,7 +695,8 @@ async function freshPlan($: EngineInterface, reason: FreshReason, clicked: boole
   // A checkpoint is a task's own business; a resume without a task starts fresh from the old session's messages (D8).
   if (reason === 'checkpoint' && !task) return freshNone('off: this session drives no orch task')
   if (reason === 'adhoc' && task) return freshNone(`off: this session drives ${task.id}`)
-  const key = task ? freshStepKey(task) : null
+  // A boundary (orch's own marker, done once per key) neither uses nor sets the once-per-step key.
+  const key = task && reason !== 'boundary' ? freshStepKey(task) : null
   if (key !== null && (await $.store.get(key)) != null) return freshNone('not needed: already started fresh in this step')
   const ctx: FreshCtx = { tokens, task, key }
   let surfaces: readonly string[] = []
@@ -727,14 +731,17 @@ async function waitIdle($: EngineInterface): Promise<boolean> {
 }
 
 // The swap: one seed row (D2) in place of the conversation. True when it went through. A refusal is a toast and nothing else.
-async function freshStart($: EngineInterface, reason: FreshReason, ctx: FreshCtx): Promise<boolean> {
+// `given`: a boundary's task, named by orch's marker (a task that ended is no longer this session's in `orch status`), and whether
+// it ended (the seed then names its retro.md instead of `orch resume`).
+async function freshStart($: EngineInterface, reason: FreshReason, ctx: FreshCtx, given: { task: string; ended: boolean } | null = null): Promise<boolean> {
   if (freshRunning) return false
   freshRunning = true
   try {
     const oldId = await $.session.id()
+    const task = given?.task ?? ctx.task?.id ?? null
     // A fresh start in a task reads no messages (revision 2); one without a task (the button, or a resume) carries the user's own.
     let rows: readonly { role: string; text?: unknown }[] = []
-    if (ctx.task === null) {
+    if (task === null) {
       try {
         const got = await $.session.messages({ last: 2000 })
         if (Array.isArray(got)) rows = got
@@ -742,7 +749,7 @@ async function freshStart($: EngineInterface, reason: FreshReason, ctx: FreshCtx
         // no carried messages; the note still says how to go back
       }
     }
-    const text = seedText({ oldId, tokens: ctx.tokens, reason, task: ctx.task?.id ?? null, last: lastUserTexts(rows) })
+    const text = seedText({ oldId, tokens: ctx.tokens, reason, task, last: lastUserTexts(rows), ended: given?.ended ?? false })
     let r
     try {
       r = await $.session.load({ messages: [{ role: 'user', text, toolUses: [] }] })
@@ -824,7 +831,14 @@ async function noteStateIdle($: EngineInterface) {
 }
 
 // Entry (b): the model-callable tool. Answers at once with what will happen; a swap or an offer waits for the turn's end.
+// A boundary marker due for this session comes first (Q6): the call sets the D10 flag, so the turn end acts on the marker even
+// when the pane never read a status (never placed), and nothing is requested here (the boundary run does it).
 async function requestFresh($: EngineInterface): Promise<{ result: string }> {
+  const marked = await readDue($)
+  if (marked?.due) {
+    drove = true
+    return { result: `a fresh start is due (${marked.due.boundary}): end the turn now and spawn nothing; orch-pane acts on it when the turn ends.` }
+  }
   const plan = await freshPlan($, 'checkpoint', false)
   if (plan.act === 'none') {
     const more = plan.why.startsWith('not needed') || plan.why.startsWith('off') ? ` ${COMPACT_TOOL} still works for a compaction.` : ''
@@ -868,6 +882,98 @@ async function pressFresh($: EngineInterface) {
   }
   await update($, freshOffer, () => null)
   $.ui.toast(`Not started fresh: ${plan.why}`)
+}
+
+// -- fresh start at a task boundary ----------------------------------------------------------------------
+// orch marks a boundary (plan approved, milestone end, task end, task start) for this session (`orch fresh`); at a main-loop turn
+// end the pane reads the marker and acts on it: swap when big and idle, keep it while anything runs, clear it when small.
+
+// D10: this session drove an orch task since the pane started (a `this_session` task in a status read). Only then does a turn end
+// run `orch fresh status`; it stays set after the task ends (the task-end boundary comes then).
+let drove = false
+// One boundary run at a time: a turn end during one leaves the marker for the next.
+let dueRunning = false
+
+function noteDrove(data: StatusJson) {
+  if (data.tasks.some(t => t.this_session === true)) drove = true
+}
+
+// One `orch fresh` call; a failure is one debug line and false.
+async function freshCli($: EngineInterface, where: Where, args: string[]): Promise<string | null> {
+  const ran = await paRun($, where, ['fresh', ...args])
+  if (ran.ok) return ran.stdout
+  $.ui.log(`orch-pane: orch fresh ${args[0]} failed: ${ran.error}`, { to: 'debug' })
+  return null
+}
+
+// This session's marker (`orch fresh status --json --session <id>`): null when orch cannot be run or answers nothing usable (one
+// debug line), else the due marker or null, with the session id it was read for. Never throws.
+async function readDue($: EngineInterface): Promise<{ where: Where; sid: string; due: FreshDue | null } | null> {
+  try {
+    const where = await whereIsOrch($)
+    if (!where) return null
+    // The session the marker belongs to: read before any load, which binds a new id.
+    const sid = await $.session.id()
+    if (typeof sid !== 'string' || !sid) return null
+    const out = await freshCli($, where, ['status', '--json', '--session', sid])
+    if (out === null) return null
+    const due = parseFreshDue(out)
+    if (due === undefined) {
+      $.ui.log('orch-pane: orch fresh status printed an unsupported answer', { to: 'debug' })
+      return null
+    }
+    return { where, sid, due }
+  } catch {
+    return null
+  }
+}
+
+// At the end of a main-loop turn (none requested ran): the due marker of this session, acted on once it can be. Never throws.
+async function runDueFresh($: EngineInterface): Promise<void> {
+  if (!drove || dueRunning) return
+  dueRunning = true
+  const log = (text: string) => $.ui.log(`orch-pane: boundary fresh start: ${text}`, { to: 'debug' })
+  try {
+    const marked = await readDue($)
+    if (!marked?.due) return
+    await actOnDue($, marked.where, marked.sid, marked.due, log)
+  } catch (err) {
+    log(`failed: ${errorText(err)}`)
+  } finally {
+    dueRunning = false
+  }
+}
+
+async function actOnDue($: EngineInterface, where: Where, sid: string, due: FreshDue, log: (text: string) => void) {
+  const done = (outcome: 'swapped' | 'skipped' | 'offered') => freshCli($, where, ['done', due.key, '--outcome', outcome, '--session', sid])
+  const wake = (text: string) => $.prompt.submit({ text }).catch(() => undefined)
+  // Busy: the marker stays, tried again at the next main-loop turn end.
+  if (!(await waitIdle($))) return log(`${due.key} kept: the session is not idle`)
+  const plan = await freshPlan($, 'boundary', false)
+  if (plan.act === 'none') {
+    if (plan.tokens === undefined && plan.why !== 'off') return log(`${due.key} kept: ${plan.why}`)
+    // Small (or the setting turned off since orch marked it): nothing to start; an agent told to end its turn is woken.
+    await done('skipped')
+    if (due.told) await wake(plan.tokens !== undefined ? BOUNDARY_CARRY_ON(plan.tokens) : BOUNDARY_NOT_NOW('the setting is off'))
+    return
+  }
+  if (plan.ctx.task?.state === 'awaiting_approval') return log(`${due.key} kept: the task waits at a gate`)
+  if (plan.act === 'suggest') {
+    await offerFresh($, 'boundary', plan)
+    await done('offered')
+    if (due.told) await wake(BOUNDARY_NOT_NOW(`${plan.why}; the user was offered one`))
+    return
+  }
+  const swapped = await freshStart($, 'boundary', plan.ctx, { task: due.task, ended: due.boundary === 'ended' })
+  if (!swapped) {
+    // Refused (a toast says why): not tried again, so a told agent is not left waiting and no turn end loops on it.
+    await done('offered')
+    if (due.told) await wake(BOUNDARY_NOT_NOW('the fresh start was refused'))
+    return
+  }
+  await done('swapped')
+  const text = boundaryWake(due)
+  if (text) await wake(text)
 }
 
 // After each main-loop turn: keep the button true to the session. A session no longer big loses any offer; a big one without a
@@ -1288,7 +1394,7 @@ async function loadPaSettings($: EngineInterface) {
   await update($, paSettings, s => ({ ...(s ?? NO_SETTINGS), ...next }))
 }
 
-// `orch setting get` of the six Session settings (in parallel); a read that fails or prints something else leaves its value as it was.
+// `orch setting get` of the eight Session settings (in parallel); a read that fails or prints something else leaves its value as it was.
 // Returns the values as they now stand (the fresh-start engine reads them through this too).
 async function loadFreshSettings($: EngineInterface): Promise<FreshSettings> {
   const where = await whereIsOrch($)
@@ -1305,7 +1411,7 @@ async function loadFreshSettings($: EngineInterface): Promise<FreshSettings> {
   return now
 }
 
-// A press on a Session row: set the next value through the CLI (argv array), then read the six again. A value not read (`?`) takes no press.
+// A press on a Session row: set the next value through the CLI (argv array), then read the eight again. A value not read (`?`) takes no press.
 async function pressFreshSetting($: EngineInterface, name: FreshName) {
   const where = await whereIsOrch($)
   if (!where) return
@@ -2106,7 +2212,8 @@ export async function startPane($: EngineInterface): Promise<void> {
     await $.tool.register({
       name: COMPACT_TOOL,
       description: 'Ask orch-pane to compact this conversation when the current turn ends, once. Use only at a checkpoint, when no subagent runs '
-        + 'and nothing is mid-spawn; it refuses otherwise. `instructions` says what the summary must keep. Afterwards you are woken: re-read the state from orch.',
+        + 'and nothing is mid-spawn; it refuses otherwise. `instructions` says what the summary must keep. Choose it only for useful talk not yet in the task files '
+        + '(fresh_when_idle is the default when everything is on disk). Afterwards you are woken: re-read the state from orch.',
       inputSchema: { type: 'object', properties: { instructions: { type: 'string', description: 'What the summary should keep or stress' } }, additionalProperties: false },
     })
   } catch {
@@ -2117,7 +2224,9 @@ export async function startPane($: EngineInterface): Promise<void> {
       name: FRESH_TOOL,
       description: 'Ask orch to start this conversation fresh when the current turn ends: the conversation is replaced by one note from orch '
         + 'naming the task to resume (`orch resume <task>`; the old conversation stays resumable, none of its messages are carried). Use only at a checkpoint, when no subagent runs. '
-        + 'It answers at once with what will happen: will start fresh / not needed (small session) / off / busy. Afterwards you are woken: run `orch resume`.',
+        + 'It answers at once with what will happen: will start fresh / not needed (small session) / off / busy, or, when orch marked a task boundary for a fresh start (a `next:` line said so), '
+        + 'that the fresh start is due: then end the turn and spawn nothing. Choose it when everything you need is in the task files; compaction is for talk not yet on disk. '
+        + 'Afterwards you are woken: run `orch resume`.',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     })
   } catch {
@@ -2127,6 +2236,8 @@ export async function startPane($: EngineInterface): Promise<void> {
   compactRunning = false
   freshAsked = false
   freshRunning = false
+  drove = false
+  dueRunning = false
   lastSeen = await seenNow($)
   orchRefusesSession = false
   $.clock.every(POLL_MS, () => void refreshIfOpen($))
@@ -2193,13 +2304,19 @@ export const registerPane: Register = on => {
   on('turn.complete', async ($, e, next) => {
     if (e.agentId === undefined) noteTurnEnd($) // the project-agents mod's idle check (pa/register.tsx)
     const done = await next(e)
-    void refreshIfOpen($)
+    const refreshed = refreshIfOpen($).catch(() => undefined)
     // A subagent's own turn.complete carries its agentId; only the main loop's end runs a requested compaction.
     // A requested fresh start goes first; when it went through, a compaction asked in the same turn has nothing left to do.
+    // A boundary's marker comes last, and waits for the next turn end when either of them ran in this one. Before the first
+    // task of this session is seen (D10), this turn's own status read may be the one that shows it (`orch init` just ran).
     if (e.agentId === undefined) {
       void (async () => {
-        if (await runRequestedFresh($)) compactAsked = null
-        await runRequestedCompact($)
+        const swapped = await runRequestedFresh($)
+        if (swapped) compactAsked = null
+        const compacted = await runRequestedCompact($)
+        if (swapped || compacted) return
+        if (!drove) await refreshed
+        await runDueFresh($)
       })()
     }
     if (e.agentId === undefined) void noteCache($).then(() => noteFreshOffer($))
@@ -3117,6 +3234,8 @@ export const registerPane: Register = on => {
         row('fresh-set:checkpoint', 'Fresh start at checkpoints', 'fresh_checkpoint', 'the orchestrator may ask for it between steps (off | suggest | auto)'),
         row('fresh-set:adhoc', 'Fresh-start button', 'fresh_adhoc', 'a button for a session without a task; never automatic'),
         row('fresh-set:threshold', 'Big session from', 'fresh_threshold_k', 'context size that counts as big', n => `${n}K tokens`),
+        row('fresh-set:boundary', 'Fresh start at task boundaries', 'fresh_boundary', 'plan approved, milestone end, task end, task start: once idle (off | suggest | auto)'),
+        row('fresh-set:boundary-k', 'Big at a boundary from', 'fresh_boundary_k', 'context size that counts as big at a task boundary', n => `${n}K tokens`),
         row('fresh-set:instructions', 'orch instructions', 'instructions', 'inject: SessionStart adds them | file: the CLAUDE.md block'),
         row('fresh-set:tracking', 'Track all sessions', 'session_tracking', 'on: orch records every terminal session, and the pane lists the ones that are not orch tasks'),
       ]

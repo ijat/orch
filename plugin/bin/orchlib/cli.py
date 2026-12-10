@@ -153,6 +153,44 @@ def tag(ns):
     return " [%s]" % label if label else ""
 
 
+# -- fresh start (boundary marks and the `next:` line); a failure here never changes a command's result ----------------
+
+def fresh_mark(task_id, boundary, milestone=None):
+    """Mark a task boundary for this session (orch fresh). True when a marker was written; never raises."""
+    try:
+        from . import fresh
+        return fresh.mark(task_id, boundary, milestone) is not None
+    except Exception as exc:
+        warn_stderr("fresh start: %s" % (str(exc).splitlines()[0] if str(exc) else type(exc).__name__))
+        return False
+
+
+def fresh_tell(checkpoint=False):
+    """Print the `next:` line when a fresh start is due for this session (and, at a checkpoint with nothing due, the size
+    line). Never raises."""
+    try:
+        from . import fresh
+        sid = fresh.session_id()
+        line = fresh.next_line(sid)
+        if line is None and checkpoint:
+            line = fresh.checkpoint_line(sid)
+        if line:
+            print(line)
+    except Exception as exc:
+        warn_stderr("fresh start: %s" % (str(exc).splitlines()[0] if str(exc) else type(exc).__name__))
+
+
+def approval_milestone(status):
+    """The milestone a plan approval is for: M<n> in a program, else None."""
+    program, ms = program_info(status)
+    return ms if program else None
+
+
+def is_approval(old_state, new_state):
+    """A plan gate was passed: from awaiting_approval to anything but a revision (planning) or staying."""
+    return old_state == "awaiting_approval" and new_state not in ("awaiting_approval", "planning")
+
+
 # -- commands ------------------------------------------------------------------------------------
 
 def cmd_init(ns, extra):
@@ -213,8 +251,11 @@ def cmd_init(ns, extra):
         write_atomic(os.path.join(task_dir, "log.md"), (log_head.replace("<task-slug>", slug).rstrip("\n") + "\n" + first).encode("utf-8"), 0o644)
         jr.append(os.path.join(task_dir, "journal.jsonl"), jdata)
     refresh_index(warn_stderr)
+    marked = fresh_mark("%s/%s" % (repo, slug), "started")
     print("created %s" % task_dir)
     print("journal task_start; status planning")
+    if marked:
+        fresh_tell()
     return 0
 
 
@@ -229,14 +270,20 @@ def cmd_set(ns, extra):
     enum = st.task_state_enum()
     with TaskLock(task_dir):
         status = load_status(task_dir)
+        old_state = status.get("task_state")
         changed = apply_sets(status, pairs, ns.add, enum)
         if changed:
             write_atomic(status_path(task_dir), status.render())
         if line:
             append_log(task_dir, line)
+        approved = changed and is_approval(old_state, status.get("task_state"))
+        milestone = approval_milestone(status) if approved else None
     if changed:
         refresh_index(warn_stderr)
+    marked = approved and fresh_mark("%s/%s" % task_names(task_dir), "approved", milestone)
     print("set: %s" % (", ".join("%s=%s" % c for c in changed) if changed else "no change"))
+    if marked:
+        fresh_tell()
     return 0
 
 
@@ -355,6 +402,7 @@ def cmd_journal(ns, extra):
             refuse_open_milestone(task_dir, rec.get("milestone"))
         data = jr.encode(rec)
         changed = []
+        old_state = status.get("task_state") if status else None
         if ns.set_fields:
             if status is None:
                 raise OrchError("no status.md in %s (needed for --set)" % task_dir, 1)
@@ -364,11 +412,19 @@ def cmd_journal(ns, extra):
             write_atomic(spath, status.render())
         if line:
             append_log(task_dir, line)
+        boundary = None
+        if changed and is_approval(old_state, status.get("task_state")):
+            boundary = ("approved", approval_milestone(status))
+        if ns.kind == "milestone_end":
+            boundary = ("milestone-end", rec.get("milestone"))
     if missing:
         warn_stderr("journal %s: no value for %s (written as null)" % (ns.kind, ", ".join(missing)))
     if changed:
         refresh_index(warn_stderr)
+    marked = boundary is not None and fresh_mark("%s/%s" % (repo, slug), *boundary)
     print("journal %s%s" % (ns.kind, "; set " + ", ".join(n for n, _ in changed) if changed else ""))
+    if marked:
+        fresh_tell()
     return 0
 
 
@@ -530,7 +586,7 @@ def build_parser():
     sp.add_argument("--as", dest="as_role", default=None)
 
     sp = add("show", cmd_show, "one-screen task view (no -t: active tasks)")
-    from . import brief, cont, current, dashboard, deps, doctor, docs, findings, flow, hook, instructions, lessons, memory, merge, migrate, project_agents, prune, questions, resume, sessions, settings, statusjson, views  # here, not at the top: they import this module
+    from . import brief, cont, current, dashboard, deps, doctor, docs, findings, flow, fresh, hook, instructions, lessons, memory, merge, migrate, project_agents, prune, questions, resume, sessions, settings, statusjson, views  # here, not at the top: they import this module
     flow.register(add)
     merge.register(add)
     questions.register(add)
@@ -547,6 +603,7 @@ def build_parser():
     settings.register(add)
     sessions.register(add)
     prune.register(add)
+    fresh.register(add)
     lessons.register(add)
     memory.register(add)
     doctor.register(add)

@@ -47,6 +47,9 @@ SETTINGS = {
     "fresh_checkpoint": ("auto", ("off", "suggest", "auto")),    # at an orchestrator checkpoint (fresh_when_idle)
     "fresh_adhoc": ("on", ("on", "off")),                        # the no-task button (never automatic)
     "fresh_threshold_k": (250, IntRange(50, 900)),               # "big" = this many thousand tokens or more
+    # Fresh start at a task boundary (plan approved, milestone end, task end, task start): `orch fresh`, acted on by the pane.
+    "fresh_boundary": ("auto", ("off", "suggest", "auto")),
+    "fresh_boundary_k": (100, IntRange(50, 900)),                # "big" at a boundary (lower than the checkpoint's bar)
     # Where orch's instructions reach a session: SessionStart's additionalContext, or the CLAUDE.md block (install-instructions).
     "instructions": ("inject", ("inject", "file")),
     # Whether orch records every terminal session (orch hook session; orch sessions): one small file per session.

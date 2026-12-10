@@ -504,16 +504,37 @@ only when nothing independent is left, `orch checkpoint --ask` lists the first 1
 parked: tell the user, in a line, that they are waiting in orch-pane, end the turn, and when the answers arrive (the panel
 runs `orch answers`) repeat for the rest.
 
-**Fresh start or compaction (optional).** Only at a checkpoint, only if the orch-pane tool `mcp__orch__fresh_when_idle` or
-`mcp__orch__compact_when_idle` is in your tool list (ToolSearch it if deferred), and only when no subagent runs and no spawn is
-in flight. Call `fresh_when_idle` first (no arguments); it answers at once:
-- `will start fresh after this turn`: end the turn. The pane replaces the conversation by one note from orch (the old one stays
-  resumable with `/resume`) and wakes you; run `orch resume <repo>/<slug>` and continue from its packet. `will offer the user a
-  fresh start`: carry on, the user decides.
-- `not needed: …` (a small session, or a fresh start already made in this step) or `off`: call `compact_when_idle` instead, with
-  `instructions` naming what the summary must keep (the task directory, the current step, open decisions), then end the turn: the
-  pane compacts once, between turns, and wakes you.
-- `busy: …`: nothing changes; carry on.
+At each of these checkpoints `orch` may print a `next:` line about the session's size or a fresh start: § Fresh start,
+compaction or nothing says what to do with it.
+
+**Fresh start, compaction or nothing.** All of this applies only while the orch-pane tool `mcp__orch__fresh_when_idle` or
+`mcp__orch__compact_when_idle` is in your tool list (ToolSearch it if deferred); without them (no pane) ignore every `next:` line
+and do none of it.
+- **At a task boundary the fresh start is automatic.** The four boundaries are plan approved, milestone end, task end and task
+  start. orch marks the session at each (`orch set`/`journal`/`end`/`init`) and orch-pane starts it fresh when the turn ends and
+  nothing runs, if the session is big (`fresh_boundary_k`, default 100K tokens; `fresh_boundary` `auto`, `suggest` or `off`). A
+  `next:` line from `orch` (a boundary command, `orch checkpoint`, or `orch return`, which is the idle point after a busy wait)
+  is followed at once: call `fresh_when_idle` (no arguments; with a boundary due it answers `a fresh start is due (<boundary>): end
+  the turn now and spawn nothing`; it also makes sure the pane acts on it), then end the turn, after any reply you owe the user.
+  Spawn nothing and start no work first: the pane swaps only when nothing runs, and wakes you once (not after the task's end).
+  Then run `orch resume <repo>/<slug>` and continue from its packet. A `next:` line saying the user may start fresh (setting
+  `suggest`), and a pane message saying no fresh start was needed: carry on.
+- **Never put a boundary command and `orch spawn` in one Bash call**, and never spawn later in a turn where a boundary command
+  printed a `next:` line (end the turn instead): a spawn is journaled before the Agent call, so ending the turn between them
+  would leave a recorded agent that never ran. With no `next:` line nothing is pending: carry on and spawn as usual.
+- **Inside a milestone you choose, at a checkpoint** and only when no subagent runs and no spawn is in flight. A big session's
+  `orch checkpoint` prints a `next:` line (size at or over `fresh_threshold_k`) asking for the choice:
+  - everything you need is in the task files (`plan.md`, `notes.md`, `status.md`, `log.md`): call `fresh_when_idle` (no
+    arguments); it answers at once. `will start fresh after this turn`: end the turn. The pane replaces the conversation by one
+    note from orch (the old one stays resumable with `/resume`) and wakes you; run `orch resume <repo>/<slug>` and continue from
+    its packet. `will offer the user a fresh start`: carry on, the user decides. `not needed: …` (a small session, or a fresh
+    start already made in this step) or `off`: nothing to do; compact only if the next bullet applies. `busy: …`: nothing
+    changes; carry on.
+  - useful talk is not yet on disk (a decision, a finding, the user's wording): write it to `notes.md` first when it can be, and
+    then it is the first case. Only talk that cannot be written down: call `compact_when_idle` with `instructions` naming what the
+    summary must keep (the task directory, the current step, open decisions), then end the turn: the pane compacts once, between
+    turns, and wakes you.
+  - a small session: do nothing.
 
 Afterwards (a fresh start or a compaction) re-read the state from `orch` (`orch resume`, `orch status --json`, `status.md`,
 `log.md`) and trust that, not memory. A refusal (it says why) is not retried before the next checkpoint. No tool, or a refusal,
@@ -717,7 +738,7 @@ written.** Show its Summary, every decision marked `needs user`, and the impleme
 Before asking: `orch set task_state=awaiting_approval --log "plan ready"`. Add one line to the question:
 if they answer more than about an hour later, a fresh session (`/clear`, then "resume <repo>/<slug>") is
 cheaper than replying here (the prompt cache has expired); orch-pane starts fresh by itself when a resumed big session
-has gone cold.
+has gone cold; once the plan is approved it also starts the implement loop fresh by itself when this session is big (§ Fresh start, compaction or nothing).
 
 ### 5. Security check — by rule, no question
 

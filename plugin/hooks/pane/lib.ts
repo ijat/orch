@@ -1083,36 +1083,42 @@ export function askContext(tasks: readonly StatusTask[], limit = 60000): string 
 }
 
 // -- session settings (fresh start, instructions) -------------------------------------------------------
-// The six settings of the More tab's Session section. Each is read with `orch setting get` and changed with `orch setting set`;
+// The eight settings of the More tab's Session section. Each is read with `orch setting get` and changed with `orch setting set`;
 // the CLI is the truth, the pane only shows the value and presses to the next one.
 
-export const FRESH_NAMES: FreshName[] = ['fresh_resume', 'fresh_checkpoint', 'fresh_adhoc', 'fresh_threshold_k', 'instructions', 'session_tracking']
-// The value of each (null until a read gave one): a word, or the threshold in thousands of tokens.
-export const NO_FRESH: FreshSettings = { fresh_resume: null, fresh_checkpoint: null, fresh_adhoc: null, fresh_threshold_k: null, instructions: null, session_tracking: null }
+export const FRESH_NAMES: FreshName[] = ['fresh_resume', 'fresh_checkpoint', 'fresh_adhoc', 'fresh_threshold_k', 'fresh_boundary', 'fresh_boundary_k', 'instructions', 'session_tracking']
+// The value of each (null until a read gave one): a word, or a threshold in thousands of tokens.
+export const NO_FRESH: FreshSettings = {
+  fresh_resume: null, fresh_checkpoint: null, fresh_adhoc: null, fresh_threshold_k: null, fresh_boundary: null, fresh_boundary_k: null, instructions: null, session_tracking: null,
+}
 
-// The words each setting allows, in the order a press cycles through them; the threshold has presets instead.
-const FRESH_WORDS: Record<Exclude<FreshName, 'fresh_threshold_k'>, string[]> = {
+type FreshK = 'fresh_threshold_k' | 'fresh_boundary_k'
+const isK = (name: FreshName): name is FreshK => name === 'fresh_threshold_k' || name === 'fresh_boundary_k'
+// The words each setting allows, in the order a press cycles through them; the thresholds have presets instead.
+const FRESH_WORDS: Record<Exclude<FreshName, FreshK>, string[]> = {
   fresh_resume: ['off', 'suggest', 'auto'],
   fresh_checkpoint: ['off', 'suggest', 'auto'],
   fresh_adhoc: ['on', 'off'],
+  fresh_boundary: ['off', 'suggest', 'auto'],
   instructions: ['inject', 'file'],
   session_tracking: ['on', 'off'],
 }
-const FRESH_THRESHOLDS = [150, 250, 400]
+const FRESH_THRESHOLDS: Record<FreshK, number[]> = { fresh_threshold_k: [150, 250, 400], fresh_boundary_k: [100, 150, 250] }
 
 // `orch setting get <name>`'s stdout; null when it is not a value of that setting.
 export function parseFresh(name: FreshName, stdout: string): string | number | null {
   const text = stdout.trim()
-  if (name === 'fresh_threshold_k') return /^[0-9]{1,4}$/.test(text) ? Number(text) : null
+  if (isK(name)) return /^[0-9]{1,4}$/.test(text) ? Number(text) : null
   return FRESH_WORDS[name].includes(text) ? text : null
 }
 
 // The value the next press sets: the next word; a threshold goes to the first preset above it, past the last to the first.
 export function nextFresh(name: FreshName, current: string | number | null): string {
-  if (name === 'fresh_threshold_k') {
+  if (isK(name)) {
+    const presets = FRESH_THRESHOLDS[name]
     const n = typeof current === 'number' ? current : Number(current)
-    const above = Number.isFinite(n) ? FRESH_THRESHOLDS.find(s => s > n) : undefined
-    return String(above ?? FRESH_THRESHOLDS[0]!)
+    const above = Number.isFinite(n) ? presets.find(s => s > n) : undefined
+    return String(above ?? presets[0]!)
   }
   const words = FRESH_WORDS[name]
   return words[(words.indexOf(String(current)) + 1) % words.length]!
@@ -1157,6 +1163,8 @@ export const FRESH_CUT = 2000
 // The lowest threshold `orch setting` allows (thousands of tokens): a session below it is never big, whatever the setting says.
 export const FRESH_MIN_K = 50
 export const FRESH_DEFAULT_K = 250
+// The CLI's default for `fresh_boundary_k`: a task boundary counts a session as big from this many thousand tokens.
+export const FRESH_BOUNDARY_DEFAULT_K = 100
 export const FRESH_SEED_START = 'orch started this conversation fresh to save tokens'
 export const FRESH_BUTTON = 'Start fresh with my last messages'
 
@@ -1164,17 +1172,54 @@ export const FRESH_BUTTON = 'Start fresh with my last messages'
 export const FRESH_WAKE_TEXT = (task: string) =>
   `orch-pane: the conversation was started fresh at your request (fresh_when_idle). Follow orch's note above: run \`orch resume ${task}\` and carry on from its packet.`
 
-// What each entry point does under the settings: resume and checkpoint follow theirs; the button is never automatic (a press is
-// the person's own ask). `clicked`: the person pressed the button, which turns suggest into a swap. An unread setting is off.
+// What each entry point does under the settings: resume, checkpoint and boundary follow theirs; the button is never automatic (a
+// press is the person's own ask). `clicked`: the person pressed the button, which turns suggest into a swap. An unread setting is off.
 export function freshMode(reason: FreshReason, s: FreshSettings, clicked: boolean): FreshMode {
-  const value = reason === 'resume' ? s.fresh_resume : reason === 'checkpoint' ? s.fresh_checkpoint : s.fresh_adhoc === 'on' ? 'suggest' : 'off'
+  const value = reason === 'resume' ? s.fresh_resume : reason === 'checkpoint' ? s.fresh_checkpoint : reason === 'boundary' ? s.fresh_boundary
+    : s.fresh_adhoc === 'on' ? 'suggest' : 'off'
   if (value !== 'suggest' && value !== 'auto') return 'off'
   return clicked ? 'auto' : value
 }
 
-// The threshold in tokens: the setting (thousands), its default when unread, never below the CLI's lowest.
-export const freshThreshold = (s: FreshSettings) =>
-  Math.max(FRESH_MIN_K, typeof s.fresh_threshold_k === 'number' ? s.fresh_threshold_k : FRESH_DEFAULT_K) * 1000
+// The threshold in tokens: the setting (thousands; a boundary's own, `fresh_boundary_k`), its default when unread, never below the
+// CLI's lowest.
+export function freshThreshold(s: FreshSettings, reason: FreshReason = 'checkpoint'): number {
+  const [value, fallback] = reason === 'boundary' ? [s.fresh_boundary_k, FRESH_BOUNDARY_DEFAULT_K] : [s.fresh_threshold_k, FRESH_DEFAULT_K]
+  return Math.max(FRESH_MIN_K, typeof value === 'number' ? value : fallback) * 1000
+}
+
+// The task boundaries orch marks (`orch fresh`): a plan approved, a milestone ended, a task ended, a task started.
+export type FreshBoundary = 'approved' | 'milestone-end' | 'ended' | 'started'
+// `orch fresh status --json`'s marker: what is due in this session, or null.
+export type FreshDue = { key: string; task: string; boundary: FreshBoundary; milestone: number | string | null; at: string; told: boolean }
+
+// `orch fresh status --json`'s stdout: the due marker, `null` when nothing is due, `undefined` when the output is not that shape.
+export function parseFreshDue(stdout: string): FreshDue | null | undefined {
+  let data: unknown
+  try {
+    data = JSON.parse(stdout)
+  } catch {
+    return undefined
+  }
+  if (!data || typeof data !== 'object' || !('due' in data)) return undefined
+  const due = (data as { due: unknown }).due
+  if (due === null) return null
+  if (!due || typeof due !== 'object') return undefined
+  const d = due as Record<string, unknown>
+  if (typeof d.key !== 'string' || !d.key || typeof d.task !== 'string' || !['approved', 'milestone-end', 'ended', 'started'].includes(d.boundary as string)) return undefined
+  return {
+    key: d.key, task: d.task, boundary: d.boundary as FreshBoundary,
+    milestone: typeof d.milestone === 'number' || typeof d.milestone === 'string' ? d.milestone : null,
+    at: typeof d.at === 'string' ? d.at : '', told: d.told === true,
+  }
+}
+
+// The wake after a boundary's fresh start: the task's resume, except after a task ended (nothing is left to do: no wake, D7).
+export const boundaryWake = (due: FreshDue): string | null => (due.boundary === 'ended' ? null : FRESH_WAKE_TEXT(due.task))
+// The wakes for an agent that was told to end its turn (`told`) when the pane then starts nothing: the session was small, or the
+// user was offered the fresh start instead (the setting, no terminal, a refused swap).
+export const BOUNDARY_CARRY_ON = (tokens: number) => `orch-pane: no fresh start was needed (${Math.round(tokens / 1000)}K tokens); carry on`
+export const BOUNDARY_NOT_NOW = (why: string) => `orch-pane: no fresh start now (${why}); carry on`
 
 const TASK_OVER = ['done', 'abandoned', 'merged']
 // The task this session drives (`this_session`, from `orch status --json --session`): exactly one that is not over, else null.
@@ -1205,14 +1250,15 @@ export function lastUserTexts(rows: readonly { role: string; text?: unknown }[],
 }
 
 // Why the previous conversation was left, in the note's parenthesis.
-const FRESH_WHY: Record<FreshReason, string> = { resume: 'cache expired', checkpoint: 'left at a checkpoint', adhoc: 'left at your request' }
+const FRESH_WHY: Record<FreshReason, string> = { resume: 'cache expired', checkpoint: 'left at a checkpoint', adhoc: 'left at your request', boundary: 'left at a task boundary' }
 
-// The seed row's text (D2, revisions 1 and 2).
-export function seedText(a: { oldId: string; tokens: number; reason: FreshReason; task: string | null; last: readonly string[] }): string {
+// The seed row's text (D2, revisions 1 and 2). `ended`: the task is over (a task-end boundary): no resume, its digest is its retro.md.
+export function seedText(a: { oldId: string; tokens: number; reason: FreshReason; task: string | null; last: readonly string[]; ended?: boolean }): string {
   const parts = [
     `${FRESH_SEED_START}: the previous one (session ${a.oldId}, ${Math.round(a.tokens / 1000)}K tokens, ${FRESH_WHY[a.reason]}) is kept; \`/resume ${a.oldId}\` returns to it.`,
   ]
-  if (a.task) parts.push(`First run \`orch resume ${a.task}\` and continue from its packet.`)
+  if (a.task && a.ended) parts.push(`The task ${a.task} ended: nothing of it is left to do; its digest is in its retro.md, in the task's folder.`)
+  else if (a.task) parts.push(`First run \`orch resume ${a.task}\` and continue from its packet.`)
   else parts.push(`Run \`orch resume --session ${a.oldId}\` for where it stood (folder, changes, the last reply).`)
   // Revision 2 (user, Q7): a fresh start in a task (resume, checkpoint) carries no messages, the task's files say the rest; one
   // without a task (the button, or a resume) carries them.

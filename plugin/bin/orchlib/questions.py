@@ -842,6 +842,7 @@ def cmd_checkpoint(ns, extra):
         print(line)
     if ns.ask and waiting:
         print("%d wait on earlier answers; their steps stay blocked." % len(waiting))
+    cli.fresh_tell(checkpoint=True)
     return 0
 
 

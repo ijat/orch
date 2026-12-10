@@ -190,10 +190,26 @@ class TestSetting(core.Base):
         self.refuse(1, "setting", "set", "fresh_threshold_k")
         self.assertEqual(self.stored(), before)
 
+    def test_fresh_boundary(self):
+        self.check_choice("fresh_boundary", "auto", ("off", "suggest", "auto"), ("on", "Auto", "offer", ""))
+
+    def test_fresh_boundary_k(self):
+        self.assertEqual(self.get("fresh_boundary_k"), "100\n")
+        self.assertFalse(os.path.exists(self.file()))
+        for value in (50, 100, 900):
+            self.assertEqual(self.ok("setting", "set", "fresh_boundary_k", str(value))[0], "%d\n" % value)
+            self.assertIs(type(self.stored()["fresh_boundary_k"]), int)
+            self.assertEqual(self.get("fresh_boundary_k"), "%d\n" % value)
+        before = self.stored()
+        for value in ("49", "901", "x", "100.0", "-1", ""):
+            self.assertIn("must be an integer from 50 to 900", self.refuse(1, "setting", "set", "fresh_boundary_k", value), value)
+        self.assertEqual(self.stored(), before)
+
     def test_a_stored_fresh_value_that_is_not_allowed_reads_as_the_default(self):
         for name, default, bad in (("fresh_resume", "auto", ("on", True, 3)), ("fresh_checkpoint", "auto", ("offer", None)),
                                    ("fresh_adhoc", "on", ("auto", False)), ("instructions", "inject", ("both", 1)),
-                                   ("fresh_threshold_k", "250", ("250", 49, 901, True))):
+                                   ("fresh_threshold_k", "250", ("250", 49, 901, True)),
+                                   ("fresh_boundary", "auto", ("on", True, 3)), ("fresh_boundary_k", "100", ("100", 49, 901, True))):
             for value in bad:
                 self.write({name: value})
                 self.assertEqual(self.get(name), default + "\n", (name, value))
