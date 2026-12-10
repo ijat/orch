@@ -46,7 +46,8 @@ class Case(unittest.TestCase):
         self.data = os.path.join(self.tmp, "data")
         self.claude = os.path.join(self.tmp, "claude")
         os.makedirs(os.path.join(self.claude, "sessions"))
-        patch = mock.patch.dict(os.environ, {"ORCH_DIR": self.root, "ORCH_USAGE_HOME": self.claude})
+        patch = mock.patch.dict(os.environ, {"ORCH_DIR": self.root, "ORCH_USAGE_HOME": self.claude,
+                                                 "ORCH_CLAUDE_HOME": self.claude})
         patch.start()
         self.addCleanup(patch.stop)
         for key in [k for k in os.environ if k in ("ORCH_DATA", "ORCH_NOW", "CLAUDE_CODE_SESSION_ID")]:
@@ -89,6 +90,7 @@ class Case(unittest.TestCase):
             json.dump(rec, fh)
 
     def set_setting(self, value):
+        os.makedirs(self.root, exist_ok=True)
         with open(os.path.join(self.root, ".orch-settings.json"), "w", encoding="utf-8") as fh:
             json.dump({"session_tracking": value}, fh)
 
@@ -323,10 +325,154 @@ class TestReplaced(Case):
         self.assertEqual(sessions.all_drivers(), {A, C})
 
 
+def row(kind, content, **extra):
+    """A transcript row in the probed shape: type user|assistant, message.content a str or a list of blocks."""
+    out = {"type": kind, "message": {"role": kind, "content": content}, "cwd": "/tmp/probe-cwd", "gitBranch": "main",
+           "isSidechain": False}
+    out.update(extra)
+    return out
+
+
+def write_transcript(path, rows, filler=0):
+    """JSON lines; `filler` bytes of an api-request-blob row go between every two rows so chunks split lines."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        for r in rows:
+            fh.write(json.dumps(r) + "\n")
+            if filler:
+                fh.write(json.dumps({"type": "api-request-blob", "hash": "h", "blob": "z" * filler}) + "\n")
+
+
+class TestTranscript(Case):
+    def rows(self):
+        users = ["first %d" % n for n in range(1, 8)]
+        out = []
+        for n, text in enumerate(users):
+            out.append(row("user", text if n % 2 else [{"type": "text", "text": text}]))
+            out.append(row("assistant", [{"type": "thinking", "thinking": "hm"}, {"type": "text", "text": "reply %d" % n}]))
+            out.append(row("user", [{"type": "tool_result", "tool_use_id": "t", "content": "ok"}]))
+            out.append(row("assistant", [{"type": "tool_use", "id": "t", "name": "Bash", "input": {}}]))
+        out.insert(5, row("user", "meta text", isMeta=True))
+        out.insert(7, row("user", "side text", isSidechain=True))
+        out.append(row("user", "orch-pane: make it a task"))
+        out.append(row("user", "The orch plugin sent a message:\nwake"))
+        out.append(row("user", "orch started this conversation fresh to save tokens (x)"))
+        out.append(row("assistant", [{"type": "tool_use", "id": "u", "name": "Bash", "input": {}}]))
+        return users, out
+
+    def test_the_last_five_user_texts_come_oldest_first_across_split_chunks(self):
+        users, rows = self.rows()
+        path = os.path.join(self.tmp, "t.jsonl")
+        write_transcript(path, rows, filler=300 << 10)      # more than one 256 KB chunk between rows
+        self.assertGreater(os.path.getsize(path), 7 * (300 << 10))
+        facts = sessions.transcript_facts(path)
+        self.assertEqual(facts["users"], users[-5:])
+        self.assertEqual(facts["reply"], "reply 6")
+        self.assertEqual((facts["cwd"], facts["branch"]), ("/tmp/probe-cwd", "main"))
+
+    def test_small_chunks_give_the_same_rows_as_one_read(self):
+        _, rows = self.rows()
+        path = os.path.join(self.tmp, "t.jsonl")
+        write_transcript(path, rows)
+        whole = list(sessions.tail_rows(path))
+        self.assertEqual(len(whole), len(rows))
+        for chunk in (1, 7, 64, 1000):
+            self.assertEqual(list(sessions.tail_rows(path, chunk=chunk)), whole, chunk)
+
+    def test_only_the_tail_is_read_and_a_cut_first_line_is_not_parsed(self):
+        path = os.path.join(self.tmp, "t.jsonl")
+        write_transcript(path, [row("user", "old %d" % n) for n in range(100)])
+        got = list(sessions.tail_rows(path, max_bytes=2000, chunk=512))
+        self.assertTrue(0 < len(got) < 100)
+        self.assertEqual(got[0]["message"]["content"], "old 99")
+        texts = [r["message"]["content"] for r in got]
+        self.assertEqual(texts, ["old %d" % n for n in range(99, 99 - len(texts), -1)])
+
+    def test_a_long_text_is_cut_to_2000_and_an_unreadable_row_is_skipped(self):
+        path = os.path.join(self.tmp, "t.jsonl")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(row("user", "x" * 5000)) + "\n")
+            fh.write('{"type":"user", broken\n')
+        self.assertEqual([len(t) for t in sessions.transcript_facts(path)["users"]], [2000])
+
+    def test_find_session_by_id_prefix_and_transcript_without_a_record(self):
+        sid = "abcdef12-0000-4000-8000-000000000001"
+        write_transcript(os.path.join(self.claude, "projects", "-tmp-x", sid + ".jsonl"), [row("user", "hi")])
+        self.write_record("99999999-0000-4000-8000-000000000002")
+        self.assertEqual(sessions.find_session(sid)[0], sid)
+        self.assertEqual(sessions.find_session(sid[:8])[0], sid)
+        self.assertEqual(sessions.find_session("99999999")[1]["id"], "99999999-0000-4000-8000-000000000002")
+        self.write_record("abcdef12-ffff-4000-8000-000000000002")
+        with self.assertRaises(sessions.OrchError) as ctx:
+            sessions.find_session("abcdef12")
+        self.assertIn(sid, str(ctx.exception))
+        self.assertIn("abcdef12-ffff-4000-8000-000000000002", str(ctx.exception))
+        for bad in ("abc", "zzzzzzzz", "12345678"):
+            with self.assertRaises(sessions.OrchError):
+                sessions.find_session(bad)
+
+    def test_resume_session_prints_the_packet_and_writes_nothing(self):
+        users, rows = self.rows()
+        sid = "abcdef12-0000-4000-8000-000000000001"
+        path = os.path.join(self.claude, "projects", "-tmp-x", sid + ".jsonl")
+        write_transcript(path, rows)
+        self.write_record(sid, title="Probe title", cwd=self.tmp, started="2026-12-01T09:00:00Z", last_active="2026-12-01T10:00:00Z",
+                          transcript=path)
+        before = sorted(os.listdir(self.root))
+        res = TestCli.run_cli(self, "resume", "--session", sid[:8])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        lines = res.stdout.splitlines()
+        self.assertEqual(lines[0], "session %s \u2014 not an orch task" % sid)
+        self.assertIn("title: Probe title", lines)
+        self.assertTrue(any(l.startswith("folder: ") for l in lines))
+        self.assertIn("`/resume %s` returns to the full conversation" % sid, lines)
+        start = lines.index("your last messages:")
+        self.assertEqual([l[4:] for l in lines[start + 1:start + 6]], users[-5:])
+        self.assertEqual(lines[start + 6:start + 8], ["last reply:", "  > reply 6"])
+        self.assertIn("no task dir and no subagent pipeline", lines[-1])
+        self.assertNotIn("live in another terminal", res.stdout)
+        self.assertEqual(sorted(os.listdir(self.root)), before)
+        self.assertEqual(self.record(sid)["title"], "Probe title")
+
+    def test_resume_session_with_a_missing_transcript_exits_0_and_says_so(self):
+        sid = "abcdef12-0000-4000-8000-000000000003"
+        self.write_record(sid, title="Gone", cwd="/nowhere", transcript="/nowhere/x.jsonl")
+        res = TestCli.run_cli(self, "resume", "--session", sid)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("transcript: missing", res.stdout)
+        self.assertIn("title: Gone", res.stdout)
+
+    def test_resume_session_errors_exit_1(self):
+        self.write_record("abcdef12-0000-4000-8000-000000000001")
+        self.write_record("abcdef12-0000-4000-8000-000000000002")
+        for argv in (["--session", "ffffffff"], ["--session", "abcdef12"], ["--session", "abcdef12-0000-4000-8000-000000000001", "x/y"]):
+            res = TestCli.run_cli(self, "resume", *argv)
+            self.assertEqual(res.returncode, 1, argv)
+        self.assertIn("abcdef12-0000-4000-8000-000000000002", TestCli.run_cli(self, "resume", "--session", "abcdef12").stderr)
+
+    def test_resume_session_works_with_tracking_off(self):
+        sid = "abcdef12-0000-4000-8000-000000000001"
+        write_transcript(os.path.join(self.claude, "projects", "-tmp-x", sid + ".jsonl"), [row("user", "hello there")])
+        self.set_setting("off")
+        res = TestCli.run_cli(self, "resume", "--session", sid[:8])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("  > hello there", res.stdout)
+
+    def test_a_live_session_elsewhere_is_marked_live_in_the_packet(self):
+        sid = "abcdef12-0000-4000-8000-000000000001"
+        self.write_record(sid, cwd=self.tmp)
+        with open(self.registry_path(os.getpid()), "w", encoding="utf-8") as fh:
+            json.dump({"pid": os.getpid(), "sessionId": sid, "cwd": self.tmp, "kind": "interactive", "entrypoint": "cli"}, fh)
+        res = TestCli.run_cli(self, "resume", "--session", sid)
+        self.assertIn("live in another terminal", res.stdout)
+        res = TestCli.run_cli(self, "resume", "--session", sid, CLAUDE_CODE_SESSION_ID=sid)
+        self.assertNotIn("live in another terminal", res.stdout)
+
+
 class TestCli(Case):
     def run_cli(self, *argv, stdin=None, **env):
         e = {k: v for k, v in os.environ.items() if not k.startswith(("ORCH_", "CLAUDE"))}
-        e.update(ORCH_DIR=self.root, ORCH_USAGE_HOME=self.claude, **env)
+        e.update(ORCH_DIR=self.root, ORCH_USAGE_HOME=self.claude, ORCH_CLAUDE_HOME=self.claude, **env)
         return subprocess.run([sys.executable, os.path.join(BIN, "orch")] + list(argv), input=stdin, env=e,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace", timeout=60)
 

@@ -15,6 +15,7 @@ output can block the turn.
 Readers: `orch sessions [--json] [--all] [--days N]`, `orch sessions hide|unhide <id or prefix>`.
 """
 import datetime
+import glob
 import json
 import os
 import re
@@ -24,7 +25,7 @@ import sys
 import unicodedata
 
 from . import status as st
-from .paths import OrchError, data_root, orch_root, require_write_allowed, task_names, user_home, write_atomic, writes_allowed
+from .paths import OrchError, claude_home, data_root, orch_root, require_write_allowed, task_names, user_home, write_atomic, writes_allowed
 
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 EVENTS = ("SessionStart", "UserPromptSubmit", "Stop", "SessionEnd")
@@ -363,6 +364,134 @@ def view(records, live, drivers=(), this_session=None, cwd=None):
         item["orchestrated"] = bool(rec.get("task")) or rec["id"] in drivers
         out.append(item)
     return out
+
+
+# -- the transcript tail -------------------------------------------------------------------------------------
+
+TAIL_MAX = 8 << 20              # at most this many bytes are read from a transcript's end
+TAIL_CHUNK = 256 << 10
+TEXT_CUT = 2000
+KEEP_TEXTS = 5
+ROW_TYPE_RE = re.compile(rb'"type"\s*:\s*"(?:user|assistant)"')
+
+
+def cut_text(text, limit=TEXT_CUT):
+    return text if len(text) <= limit else text[:limit - 1] + "\u2026"
+
+
+def tail_rows(path, max_bytes=TAIL_MAX, chunk=TAIL_CHUNK):
+    """The user and assistant rows of a transcript (JSON lines), newest first, reading backwards in chunks: a partial
+    first line is carried to the next chunk (kept whole until byte 0), at most `max_bytes` are read. Other rows
+    (api-request blobs, bookkeeping) are skipped before parsing."""
+    with open(path, "rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        pos = fh.tell()
+        carry, read = b"", 0
+        while pos > 0 and read < max_bytes:
+            n = min(chunk, pos)
+            pos -= n
+            fh.seek(pos)
+            lines = (fh.read(n) + carry).split(b"\n")
+            read += n
+            carry = lines[0] if pos > 0 else b""
+            for raw in reversed(lines[1:] if pos > 0 else lines):
+                if not raw.strip() or not ROW_TYPE_RE.search(raw):
+                    continue
+                try:
+                    row = json.loads(raw.decode("utf-8", "replace"))
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(row, dict) and row.get("type") in ("user", "assistant"):
+                    yield row
+
+
+def _row_text(row):
+    """The text of a row's message: a string content, or the joined `text` blocks; "" when it has none (a tool_result)."""
+    message = row.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        return "\n".join(b["text"] for b in content if isinstance(b, dict) and b.get("type") == "text"
+                         and isinstance(b.get("text"), str)).strip()
+    return ""
+
+
+def user_text(row):
+    """A real user message's text (cut), else None: not a meta or sidechain row, with text, and not one orch or a plugin
+    submitted (the same tests as the pane's lastUserTexts)."""
+    if row.get("type") != "user" or row.get("isMeta") or row.get("isSidechain"):
+        return None
+    text = _row_text(row)
+    return None if not text or is_own_prompt(text) else cut_text(text)
+
+
+def assistant_text(row):
+    if row.get("type") != "assistant" or row.get("isSidechain"):
+        return None
+    text = _row_text(row)
+    return cut_text(text) if text else None
+
+
+def transcript_facts(path, keep=KEEP_TEXTS):
+    """{users (oldest first, at most `keep`), reply (the last assistant text or None), cwd, branch} from a transcript's
+    tail; raises OSError when it cannot be read."""
+    users, reply, cwd, branch = [], None, None, None
+    for row in tail_rows(path):
+        if cwd is None and isinstance(row.get("cwd"), str):
+            cwd = row["cwd"]
+        if branch is None and isinstance(row.get("gitBranch"), str):
+            branch = row["gitBranch"]
+        if len(users) < keep:
+            text = user_text(row)
+            if text is not None:
+                users.append(text)
+        if reply is None:
+            reply = assistant_text(row)
+        if len(users) >= keep and reply is not None and cwd is not None and branch is not None:
+            break
+    users.reverse()
+    return {"users": users, "reply": reply, "cwd": cwd, "branch": branch}
+
+
+def find_session(arg):
+    """(id, record or None, transcript path or None) for an id or a unique prefix of at least 8 characters, looked up
+    in the store and in `<claude home>/projects/*/<id>.jsonl`. Works with tracking off. OrchError (exit 1) when
+    nothing or several match; the message lists the candidates."""
+    text = (arg or "").strip().lower()
+    if len(text) < 8 or not re.match(r"^[0-9a-f-]+$", text):
+        raise OrchError("session id %r: give a session id or a prefix of at least 8 hex characters" % arg, 1)
+    ids = {n[:-5] for n in _record_names(store_dir()) if n.startswith(text)}
+    projects = os.path.join(claude_home(), "projects")
+    transcripts = {}
+    for path in glob.glob(os.path.join(glob.escape(projects), "*", glob.escape(text) + "*.jsonl")):
+        sid = os.path.basename(path)[:-6]
+        if UUID_RE.match(sid):
+            ids.add(sid)
+            transcripts.setdefault(sid, path)
+    if not ids:
+        raise OrchError("no session matches %r (no record, no transcript)" % arg, 1)
+    if len(ids) > 1:
+        raise OrchError("%r matches %d sessions: %s" % (arg, len(ids), ", ".join(sorted(ids))), 1)
+    sid = ids.pop()
+    rec = _read(os.path.join(store_dir(), sid + ".json"))
+    path = transcripts.get(sid)
+    if path is None and rec is not None and isinstance(rec.get("transcript"), str) and os.path.isfile(rec["transcript"]):
+        path = rec["transcript"]
+    return sid, rec, path
+
+
+def candidates(cwd, this_session=None, days=7):
+    """The sessions `orch current` and the pane offer for this directory: recorded in the last `days`, this
+    directory inside their repo, not hidden, not replaced, not this session, not a task's (the `task` field or a
+    task's `driver_session`, finished tasks included). Newest first, with `live` and the other view fields."""
+    records = load_all(days)
+    if not records:
+        return []
+    from . import sessionfacts
+    facts = sessionfacts.read()
+    rows = view(records, facts.live if facts.state == sessionfacts.OK else None, all_drivers(), this_session, cwd)
+    return [r for r in rows if r["in_cwd"] and not (r.get("hidden") or r["replaced"] or r["orchestrated"] or r["this_session"])]
 
 
 def age_text(rec, now=None):
