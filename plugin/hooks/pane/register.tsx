@@ -831,7 +831,14 @@ async function noteStateIdle($: EngineInterface) {
 }
 
 // Entry (b): the model-callable tool. Answers at once with what will happen; a swap or an offer waits for the turn's end.
+// A boundary marker due for this session comes first (Q6): the call sets the D10 flag, so the turn end acts on the marker even
+// when the pane never read a status (never placed), and nothing is requested here (the boundary run does it).
 async function requestFresh($: EngineInterface): Promise<{ result: string }> {
+  const marked = await readDue($)
+  if (marked?.due) {
+    drove = true
+    return { result: `a fresh start is due (${marked.due.boundary}): end the turn now and spawn nothing; orch-pane acts on it when the turn ends.` }
+  }
   const plan = await freshPlan($, 'checkpoint', false)
   if (plan.act === 'none') {
     const more = plan.why.startsWith('not needed') || plan.why.startsWith('off') ? ` ${COMPACT_TOOL} still works for a compaction.` : ''
@@ -899,26 +906,37 @@ async function freshCli($: EngineInterface, where: Where, args: string[]): Promi
   return null
 }
 
+// This session's marker (`orch fresh status --json --session <id>`): null when orch cannot be run or answers nothing usable (one
+// debug line), else the due marker or null, with the session id it was read for. Never throws.
+async function readDue($: EngineInterface): Promise<{ where: Where; sid: string; due: FreshDue | null } | null> {
+  try {
+    const where = await whereIsOrch($)
+    if (!where) return null
+    // The session the marker belongs to: read before any load, which binds a new id.
+    const sid = await $.session.id()
+    if (typeof sid !== 'string' || !sid) return null
+    const out = await freshCli($, where, ['status', '--json', '--session', sid])
+    if (out === null) return null
+    const due = parseFreshDue(out)
+    if (due === undefined) {
+      $.ui.log('orch-pane: orch fresh status printed an unsupported answer', { to: 'debug' })
+      return null
+    }
+    return { where, sid, due }
+  } catch {
+    return null
+  }
+}
+
 // At the end of a main-loop turn (none requested ran): the due marker of this session, acted on once it can be. Never throws.
 async function runDueFresh($: EngineInterface): Promise<void> {
   if (!drove || dueRunning) return
   dueRunning = true
   const log = (text: string) => $.ui.log(`orch-pane: boundary fresh start: ${text}`, { to: 'debug' })
   try {
-    const where = await whereIsOrch($)
-    if (!where) return
-    // The session the marker belongs to: read before any load, which binds a new id.
-    const sid = await $.session.id()
-    if (typeof sid !== 'string' || !sid) return
-    const out = await freshCli($, where, ['status', '--json', '--session', sid])
-    if (out === null) return
-    const due = parseFreshDue(out)
-    if (due === undefined) {
-      log('orch fresh status printed an unsupported answer')
-      return
-    }
-    if (due === null) return
-    await actOnDue($, where, sid, due, log)
+    const marked = await readDue($)
+    if (!marked?.due) return
+    await actOnDue($, marked.where, marked.sid, marked.due, log)
   } catch (err) {
     log(`failed: ${errorText(err)}`)
   } finally {
@@ -2205,7 +2223,8 @@ export async function startPane($: EngineInterface): Promise<void> {
       name: FRESH_TOOL,
       description: 'Ask orch to start this conversation fresh when the current turn ends: the conversation is replaced by one note from orch '
         + 'naming the task to resume (`orch resume <task>`; the old conversation stays resumable, none of its messages are carried). Use only at a checkpoint, when no subagent runs. '
-        + 'It answers at once with what will happen: will start fresh / not needed (small session) / off / busy. Afterwards you are woken: run `orch resume`.',
+        + 'It answers at once with what will happen: will start fresh / not needed (small session) / off / busy, or, when orch marked a task boundary for a fresh start (a `next:` line said so), '
+        + 'that the fresh start is due: then end the turn and spawn nothing. Afterwards you are woken: run `orch resume`.',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     })
   } catch {

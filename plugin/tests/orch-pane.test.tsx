@@ -5598,6 +5598,29 @@ test('boundary: a session that never drove a task runs no `orch fresh`; a failin
   expect(none.w.wakes).toEqual([])
 })
 
+test('boundary, pane never placed (Q6): fresh_when_idle with a marker due says so and arms the turn end, which acts on it', async ($, on) => {
+  const { env, clock, w } = await boundaryPane($, on, [OTHER], due('started', { told: true }))
+  w.paneOpen = false
+  await endTurn($, clock)
+  expect(w.freshCli).toEqual([])                      // no task seen: the turn end asks orch nothing (D10)
+  const answer = await askFresh($)
+  expect(answer).toBe('a fresh start is due (started): end the turn now and spawn nothing; orch-pane acts on it when the turn ends.')
+  expect(env.loads).toHaveLength(0)
+  await endTurn($, clock)
+  expect(freshCalls(w, 'status')).toHaveLength(2)     // the tool's read, then the turn end's
+  expect(env.loads).toHaveLength(1)
+  expect(env.loads[0]![0]!.text).toContain('left at a task boundary')
+  expect(env.loads[0]![0]!.text).toContain('First run `orch resume app/build`')
+})
+
+test('boundary: fresh_when_idle with nothing due answers as at a checkpoint and arms nothing', async ($, on) => {
+  const { clock, w } = await boundaryPane($, on, [OTHER], null)
+  w.paneOpen = false
+  expect(await askFresh($)).toMatch(/^off: this session drives no orch task\./)
+  await endTurn($, clock)
+  expect(freshCalls(w, 'status')).toHaveLength(1)     // the tool's own read only
+})
+
 // -- sessions that are not orch tasks (cards) ---------------------------------------------------------------
 
 const SESSION_A = 'aaaaaaaa-0000-4000-8000-000000000001'
