@@ -2212,7 +2212,8 @@ export async function startPane($: EngineInterface): Promise<void> {
     await $.tool.register({
       name: COMPACT_TOOL,
       description: 'Ask orch-pane to compact this conversation when the current turn ends, once. Use only at a checkpoint, when no subagent runs '
-        + 'and nothing is mid-spawn; it refuses otherwise. `instructions` says what the summary must keep. Afterwards you are woken: re-read the state from orch.',
+        + 'and nothing is mid-spawn; it refuses otherwise. `instructions` says what the summary must keep. Choose it only for useful talk not yet in the task files '
+        + '(fresh_when_idle is the default when everything is on disk). Afterwards you are woken: re-read the state from orch.',
       inputSchema: { type: 'object', properties: { instructions: { type: 'string', description: 'What the summary should keep or stress' } }, additionalProperties: false },
     })
   } catch {
@@ -2224,7 +2225,8 @@ export async function startPane($: EngineInterface): Promise<void> {
       description: 'Ask orch to start this conversation fresh when the current turn ends: the conversation is replaced by one note from orch '
         + 'naming the task to resume (`orch resume <task>`; the old conversation stays resumable, none of its messages are carried). Use only at a checkpoint, when no subagent runs. '
         + 'It answers at once with what will happen: will start fresh / not needed (small session) / off / busy, or, when orch marked a task boundary for a fresh start (a `next:` line said so), '
-        + 'that the fresh start is due: then end the turn and spawn nothing. Afterwards you are woken: run `orch resume`.',
+        + 'that the fresh start is due: then end the turn and spawn nothing. Choose it when everything you need is in the task files; compaction is for talk not yet on disk. '
+        + 'Afterwards you are woken: run `orch resume`.',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     })
   } catch {
