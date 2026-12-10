@@ -530,7 +530,7 @@ def build_parser():
     sp.add_argument("--as", dest="as_role", default=None)
 
     sp = add("show", cmd_show, "one-screen task view (no -t: active tasks)")
-    from . import brief, cont, current, dashboard, deps, doctor, docs, findings, flow, hook, instructions, lessons, memory, merge, migrate, project_agents, prune, questions, resume, sessions, settings, statusjson, views  # here, not at the top: they import this module
+    from . import brief, cont, current, dashboard, deps, doctor, docs, findings, flow, fresh, hook, instructions, lessons, memory, merge, migrate, project_agents, prune, questions, resume, sessions, settings, statusjson, views  # here, not at the top: they import this module
     flow.register(add)
     merge.register(add)
     questions.register(add)
@@ -547,6 +547,7 @@ def build_parser():
     settings.register(add)
     sessions.register(add)
     prune.register(add)
+    fresh.register(add)
     lessons.register(add)
     memory.register(add)
     doctor.register(add)

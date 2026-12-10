@@ -299,6 +299,8 @@ def upsert(payload, env=None):
     _write(path, rec)
     if event == "SessionStart":
         prune(KEEP_DAYS, _epoch(at))
+        from . import fresh     # the fresh-start markers of sessions gone for a week
+        fresh.prune_files(now=_epoch(at))
     return rec
 
 
