@@ -18,6 +18,9 @@ T = tf.T
 GIT_ENV = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
 
 
+QUIET = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def git(wt, *args):
     subprocess.run(("git", "-c", "core.hooksPath=/dev/null", "-C", wt) + args, env=GIT_ENV, check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -27,6 +30,7 @@ class LiveBase(tf.FlowBase):
     def setUp(self):
         tf.FlowBase.setUp(self)
         self.procs = []
+        self.pids = []
         self.wt = os.path.realpath(os.path.join(self.tmp, "wt"))
         os.makedirs(self.wt)
         git(self.wt, "init", "-q")
@@ -36,18 +40,39 @@ class LiveBase(tf.FlowBase):
 
     def reap(self):
         for p in self.procs:
-            p.kill()
+            try:
+                os.killpg(p.pid, 9)         # the process group: a shell's own `sleep` goes with it
+            except OSError:
+                pass
             p.wait()
+        for pid in self.pids:
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
 
-    def sleeper(self, cwd):
-        p = subprocess.Popen(["sleep", "30"], cwd=cwd)
+    def own_child(self, cwd):
+        """A `sleep` that is a child of this test process (orch's own `git status` is such a process in production)."""
+        p = subprocess.Popen(["sleep", "30"], cwd=cwd, start_new_session=True, **QUIET)
         self.procs.append(p)
         return p
+
+    def sleeper(self, cwd):
+        """A `sleep` that is not ours (the earlier implementer's `uv`): its shell exits, so it is reparented to init."""
+        out = subprocess.run(["sh", "-c", "sleep 30 >/dev/null 2>&1 </dev/null & echo $!"], cwd=cwd,
+                             stdout=subprocess.PIPE, encoding="utf-8", check=True).stdout
+        pid = int(out.strip())
+        self.pids.append(pid)
+
+        class P:
+            pass
+        P.pid = pid
+        return P
 
     def write(self, name, age=0):
         path = os.path.join(self.wt, name)
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as fh:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("x\n")
         t = time.time() - age
         os.utime(path, (t, t))
@@ -130,6 +155,17 @@ class TestProbes(LiveBase):
         self.addCleanup(os.chdir, old)
         items, errs = self.check(self.jr(*self.OPEN))
         self.assertEqual((items, errs), ([], []))
+
+    def test_a_child_of_this_process_in_the_worktree_is_not_reported_but_a_stranger_is(self):
+        mine = self.own_child(self.wt)
+        grand = subprocess.Popen(["sh", "-c", "sleep 30 & wait"], cwd=self.wt, start_new_session=True, **QUIET)       # a grandchild's parent is our child
+        self.procs.append(grand)
+        stranger = self.sleeper(self.wt)
+        time.sleep(0.3)
+        items, errs = self.check(self.jr(*self.OPEN))
+        self.assertEqual(errs, [])
+        self.assertEqual(items, ["process %d sleep in worktree" % stranger.pid])
+        self.assertFalse(any(str(mine.pid) in x or str(grand.pid) in x for x in items), items)
 
     def test_at_most_three_processes(self):
         for _ in range(5):

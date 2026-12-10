@@ -13,8 +13,7 @@ from .paths import task_names, warn_stderr
 
 LIVE_SEC = 300          # a signal older than this is not live
 LSOF_TIMEOUT = 4        # s
-PS_TIMEOUT = 2          # s
-GIT_TIMEOUT = 5         # s; runs beside the process probe, so a spawn waits ~6 s at the very worst
+GIT_TIMEOUT = 5         # s; runs beside the process probe, so the two together take ~5 s at the very worst
 MAX_PROC = 3
 
 
@@ -57,29 +56,15 @@ def _inside(path, root):
     return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
 
 
-def _ancestors():
-    """{pid of this process and of each ancestor}; only this process when `ps` cannot say."""
-    me = os.getpid()
-    out = {me}
-    try:
-        r = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                           encoding="utf-8", errors="replace", timeout=PS_TIMEOUT)
-        parent = {}
-        for line in r.stdout.splitlines():
-            parts = line.split()
-            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-                parent[int(parts[0])] = int(parts[1])
-        pid = me
-        while pid in parent and parent[pid] > 0 and parent[pid] not in out:
-            pid = parent[pid]
-            out.add(pid)
-    except (OSError, subprocess.SubprocessError, ValueError):
-        pass
-    return out
+def _stat_ppid(pid):
+    """Parent pid from /proc/<pid>/stat (the command field may hold spaces and parentheses: cut at the last `)`)."""
+    with open("/proc/%s/stat" % pid, encoding="utf-8", errors="replace") as fh:
+        return int(fh.read().rpartition(")")[2].split()[1])
 
 
 def _cwds():
-    """[(pid, command, cwd)] of every process whose cwd can be read. Raises OSError/SubprocessError when it cannot run."""
+    """[(pid, ppid, command, cwd)] of every process whose cwd can be read, all from one snapshot. Raises
+    OSError/SubprocessError when it cannot run."""
     out = []
     if os.path.isdir("/proc/self"):
         for name in os.listdir("/proc"):
@@ -89,36 +74,65 @@ def _cwds():
                 cwd = os.readlink("/proc/%s/cwd" % name)
                 with open("/proc/%s/comm" % name, encoding="utf-8", errors="replace") as fh:
                     comm = fh.read().strip()
-            except OSError:
+                out.append((int(name), _stat_ppid(name), comm, cwd))
+            except (OSError, ValueError, IndexError):
                 continue
-            out.append((int(name), comm, cwd))
         return out
-    r = subprocess.run(["lsof", "-a", "-d", "cwd", "-Fpcn"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    r = subprocess.run(["lsof", "-a", "-d", "cwd", "-FpRcn"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                        encoding="utf-8", errors="replace", timeout=LSOF_TIMEOUT, cwd=os.sep)
-    pid = comm = None
+    pid = ppid = comm = None
     for line in r.stdout.splitlines():
         tag, val = line[:1], line[1:]
         if tag == "p" and val.isdigit():
-            pid, comm = int(val), ""
+            pid, ppid, comm = int(val), 0, ""
+        elif tag == "R" and val.isdigit():
+            ppid = int(val)
         elif tag == "c":
             comm = val
         elif tag == "n" and pid is not None:
-            out.append((pid, comm, val))
+            out.append((pid, ppid, comm, val))
     if not out and r.returncode not in (0, 1):
         raise OSError("lsof exit %d" % r.returncode)
     return out
 
 
+def _orch_own(rows):
+    """Predicate on a pid: this process, an ancestor of it, or a descendant of it (a `git status` it started for the file
+    probe, whose cwd is the worktree), by the parent links of the one snapshot `rows`. The earlier implementer is none of
+    these: it is not started by this `orch spawn`."""
+    me = os.getpid()
+    parent = {pid: ppid for pid, ppid, _, _ in rows}
+    parent.setdefault(me, os.getppid())
+    ancestors = {me}
+    pid = me
+    while parent.get(pid, 0) > 0 and parent[pid] not in ancestors:
+        pid = parent[pid]
+        ancestors.add(pid)
+
+    def own(pid):
+        if pid in ancestors:
+            return True
+        seen = set()
+        while pid > 0 and pid not in seen:      # a descendant: its parent chain reaches this process
+            if pid == me:
+                return True
+            seen.add(pid)
+            pid = parent.get(pid, 0)
+        return False
+
+    return own
+
+
 def probe_processes(wt):
-    """Evidence strings for processes whose cwd is inside `wt`, this process and its ancestors left out. Raises on failure."""
+    """Evidence strings for processes whose cwd is inside `wt`, this process, its ancestors and its descendants left out.
+    Raises on failure."""
     if os.name == "nt":
         return []
     root = os.path.realpath(wt)
-    hits = [(pid, comm, cwd) for pid, comm, cwd in _cwds() if _inside(os.path.realpath(cwd), root)]
-    if not hits:
-        return []
-    skip = _ancestors()
-    return ["process %d %s in worktree" % (pid, comm or "?") for pid, comm, _ in sorted(hits) if pid not in skip][:MAX_PROC]
+    rows = _cwds()
+    own = _orch_own(rows)
+    hits = sorted((pid, comm) for pid, ppid, comm, cwd in rows if _inside(os.path.realpath(cwd), root) and not own(pid))
+    return ["process %d %s in worktree" % (pid, comm or "?") for pid, comm in hits][:MAX_PROC]
 
 
 def _git_paths(raw):
@@ -178,7 +192,10 @@ def probe_transcript(task_dir, journal, role, spawn, now_ts, home=None):
 
 def check(task_dir, journal, role, now_ts, reused=False, home=None):
     """-> [evidence string]: why the earlier pass of `role` may still be writing in its worktree; [] for none, for a role
-    that is not an implementer, a --reused spawn, and a last pass that returned `done`. Never raises."""
+    that is not an implementer, a --reused spawn, and a last pass that returned `done`. Never raises.
+    Time: typically well under a second. Worst case, all under timeouts: the part-worktree lookup (GIT_TIMEOUT), then
+    the transcript read (local files only), then the process and file probes side by side (the longer of LSOF_TIMEOUT
+    and GIT_TIMEOUT): about 10 s for `implementer:<part>`, about 5 s for `implementer`."""
     try:
         if reused or role.split(":")[0] != "implementer":
             return []

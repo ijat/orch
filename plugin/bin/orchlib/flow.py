@@ -240,9 +240,9 @@ def cmd_spawn(ns, extra):
     from . import usage
     head = usage._wt_head(task_dir)      # the baseline of the first check-in's progress field; None when there is none
     live = []
-    if code != 2 and role.split(":")[0] == "implementer" and not ns.reused:
+    if code != 2:       # reads only; a STOP refuses first. check() itself passes over other roles and a --reused spawn
         from . import livewriter
-        live = livewriter.check(task_dir, read_journal(task_dir), role, time.time())    # reads only; a STOP refuses first
+        live = livewriter.check(task_dir, read_journal(task_dir), role, time.time(), reused=ns.reused)
     live = [x[:120] for x in live[:5]]
     with TaskLock(task_dir):
         status = status_or_none(task_dir)
