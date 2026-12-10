@@ -278,7 +278,11 @@ class ModeWriter(ToolHookBase):
         with open(os.path.join(PLUGIN, "hooks", "hooks.json"), encoding="utf-8") as fh:
             text = fh.read()
         self.assertNotIn("hook mode", text)
-        self.assertNotIn("UserPromptSubmit", text)
+        # The mode writer stays an engine listener, never a hook. The one UserPromptSubmit entry hooks.json may hold is the
+        # session recorder (`orch hook session`: exit 0, prints nothing, so it adds no context and rewrites no prompt).
+        for entry in json.loads(text)["hooks"].get("UserPromptSubmit", []):
+            for hook in entry["hooks"]:
+                self.assertTrue(hook["command"].endswith('/bin/orch" hook session'), hook["command"])
 
 
 class Launcher(ToolHookBase):

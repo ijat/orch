@@ -55,7 +55,7 @@ class Case(unittest.TestCase):
         self.clock = 0
         stamp = os.path.join(self.root, ".cache", "prune-auto.stamp")      # a SessionStart would start the daily artifact prune: today's stamp says it ran
         os.makedirs(os.path.dirname(stamp))
-        open(stamp, "w").close()
+        open(stamp, "w", encoding="utf-8", newline="\n").close()
 
     def registry_path(self, pid):
         return os.path.join(self.claude, "sessions", "%d.json" % pid)
@@ -65,7 +65,7 @@ class Case(unittest.TestCase):
         fx = fixture(prefix)
         pid = int(fx["env"]["CLAUDE_PID"])
         if registry and fx["registry"] is not None:
-            with open(self.registry_path(pid), "w", encoding="utf-8") as fh:
+            with open(self.registry_path(pid), "w", encoding="utf-8", newline="\n") as fh:
                 json.dump(fx["registry"], fh)
         elif os.path.exists(self.registry_path(pid)):
             os.unlink(self.registry_path(pid))
@@ -85,16 +85,20 @@ class Case(unittest.TestCase):
         except OSError:
             return []
 
-    def write_record(self, sid, **fields):
+    def write_record(self, sid, aged=False, **fields):
+        """`aged`: the file's mtime is its last_active, as a real write leaves it (prune() skips a recent mtime unread)."""
         rec = {"id": sid, "last_active": "2026-12-01T10:00:00Z", "started": "2026-12-01T09:00:00Z"}
         rec.update(fields)
         os.makedirs(sessions.store_dir(), exist_ok=True)
-        with open(os.path.join(sessions.store_dir(), sid + ".json"), "w", encoding="utf-8") as fh:
+        path = os.path.join(sessions.store_dir(), sid + ".json")
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
             json.dump(rec, fh)
+        if aged:
+            os.utime(path, (sessions._epoch(rec["last_active"]),) * 2)
 
     def set_setting(self, value):
         os.makedirs(self.root, exist_ok=True)
-        with open(os.path.join(self.root, ".orch-settings.json"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(self.root, ".orch-settings.json"), "w", encoding="utf-8", newline="\n") as fh:
             json.dump({"session_tracking": value}, fh)
 
     def task(self, slug, driver, state="implementing", repo="proj-a"):
@@ -147,7 +151,7 @@ class TestRecording(Case):
         os.unlink(os.path.join(sessions.store_dir(), A + ".json"))
         self.assertIsNone(self.feed("01-SessionStart-startup", registry=False, env=no_env))     # no registry file at all
         self.assertIsNone(self.feed("15-SessionStart-startup", env=no_env))                       # registry says sdk-cli
-        with open(self.registry_path(P), "w", encoding="utf-8") as fh:                          # a registry file of another session
+        with open(self.registry_path(P), "w", encoding="utf-8", newline="\n") as fh:                          # a registry file of another session
             json.dump(dict(fixture("01-")["registry"], sessionId=C), fh)
         payload = fixture("01-")["payload"]
         self.assertIsNone(sessions.upsert(payload, {"CLAUDE_PID": str(P), "ORCH_USAGE_HOME": self.claude}))
@@ -241,7 +245,7 @@ class TestRecording(Case):
         self.assertEqual((rec["repo"], rec["cwd"]), (repo, os.path.join(repo, "sub")))
 
     def test_the_session_start_hook_prunes_old_records(self):
-        self.write_record(OLD, last_active="2026-09-01T10:00:00Z")
+        self.write_record(OLD, aged=True, last_active="2026-09-01T10:00:00Z")
         self.feed("02-UserPromptSubmit")
         self.assertIn(OLD + ".json", self.files())
         self.feed("01-SessionStart-startup")
@@ -251,13 +255,13 @@ class TestRecording(Case):
 class TestPrune(Case):
     def test_it_removes_a_61_day_record_keeps_a_59_day_one_and_leaves_other_files_alone(self):
         os.environ["ORCH_NOW"] = "2026-12-10T00:00:00Z"
-        self.write_record("aaaaaaaa-0000-4000-8000-000000000061", last_active="2026-10-10T00:00:00Z")     # 61 days
-        self.write_record("aaaaaaaa-0000-4000-8000-000000000059", last_active="2026-10-12T00:00:00Z")     # 59 days
+        self.write_record("aaaaaaaa-0000-4000-8000-000000000061", aged=True, last_active="2026-10-10T00:00:00Z")     # 61 days
+        self.write_record("aaaaaaaa-0000-4000-8000-000000000059", aged=True, last_active="2026-10-12T00:00:00Z")     # 59 days
         folder = sessions.store_dir()
-        with open(os.path.join(folder, "notes.txt"), "w") as fh:
+        with open(os.path.join(folder, "notes.txt"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("x")
         outside = os.path.join(self.tmp, "outside.json")
-        with open(outside, "w") as fh:
+        with open(outside, "w", encoding="utf-8", newline="\n") as fh:
             json.dump({"id": "x", "last_active": "2020-01-01T00:00:00Z"}, fh)
         try:
             os.symlink(outside, os.path.join(folder, "bbbbbbbb-0000-4000-8000-000000000001.json"))
@@ -269,10 +273,16 @@ class TestPrune(Case):
                                         "cccccccc-0000-4000-8000-000000000001.json", "notes.txt"])
         self.assertTrue(os.path.exists(outside))
 
+    def test_a_record_with_a_recent_mtime_is_not_parsed(self):
+        self.write_record(OLD, last_active="2026-09-01T10:00:00Z")      # an old last_active under a fresh mtime: left unread
+        with mock.patch.object(sessions, "_read", side_effect=AssertionError("parsed")):
+            self.assertEqual(sessions.prune(60), 0)
+        self.assertEqual(self.files(), [OLD + ".json"])
+
     def test_a_record_without_last_active_ages_by_its_mtime(self):
         path = os.path.join(sessions.store_dir(), OLD + ".json")
         os.makedirs(sessions.store_dir())
-        with open(path, "w") as fh:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("{}")
         os.utime(path, (0, 0))
         self.assertEqual(sessions.prune(60), 1)
@@ -339,7 +349,7 @@ def row(kind, content, **extra):
 def write_transcript(path, rows, filler=0):
     """JSON lines; `filler` bytes of an api-request-blob row go between every two rows so chunks split lines."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
         for r in rows:
             fh.write(json.dumps(r) + "\n")
             if filler:
@@ -373,6 +383,18 @@ class TestTranscript(Case):
         self.assertEqual(facts["reply"], "reply 6")
         self.assertEqual((facts["cwd"], facts["branch"]), ("/tmp/probe-cwd", "main"))
 
+    def test_a_slash_command_row_counts_only_by_what_was_typed_after_it(self):
+        rows = [row("user", "real one"),
+                row("user", "<command-name>/clear</command-name>\n<command-message>clear</command-message>\n<command-args></command-args>"),
+                row("user", "<local-command-stdout></local-command-stdout>"),
+                row("user", "<local-command-caveat>Caveat: ...</local-command-caveat>"),
+                row("user", "<command-name>/reload-plugins</command-name>\n            <command-message>reload-plugins</command-message>"),
+                row("user", "<command-message>orch</command-message>\n<command-name>/orch</command-name>\n<command-args>fix the parser</command-args>"),
+                row("user", "after")]
+        path = os.path.join(self.tmp, "t.jsonl")
+        write_transcript(path, rows)
+        self.assertEqual(sessions.transcript_facts(path)["users"], ["real one", "fix the parser", "after"])
+
     def test_small_chunks_give_the_same_rows_as_one_read(self):
         _, rows = self.rows()
         path = os.path.join(self.tmp, "t.jsonl")
@@ -393,7 +415,7 @@ class TestTranscript(Case):
 
     def test_a_long_text_is_cut_to_2000_and_an_unreadable_row_is_skipped(self):
         path = os.path.join(self.tmp, "t.jsonl")
-        with open(path, "w", encoding="utf-8") as fh:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(json.dumps(row("user", "x" * 5000)) + "\n")
             fh.write('{"type":"user", broken\n')
         self.assertEqual([len(t) for t in sessions.transcript_facts(path)["users"]], [2000])
@@ -464,7 +486,7 @@ class TestTranscript(Case):
     def test_a_live_session_elsewhere_is_marked_live_in_the_packet(self):
         sid = "abcdef12-0000-4000-8000-000000000001"
         self.write_record(sid, cwd=self.tmp)
-        with open(self.registry_path(os.getpid()), "w", encoding="utf-8") as fh:
+        with open(self.registry_path(os.getpid()), "w", encoding="utf-8", newline="\n") as fh:
             json.dump({"pid": os.getpid(), "sessionId": sid, "cwd": self.tmp, "kind": "interactive", "entrypoint": "cli"}, fh)
         res = TestCli.run_cli(self, "resume", "--session", sid)
         self.assertIn("live in another terminal", res.stdout)
@@ -487,7 +509,7 @@ class TestCli(Case):
 
     def test_the_hook_through_the_launcher_records_and_stays_silent(self):
         fx = fixture("01-SessionStart-startup")
-        with open(self.registry_path(P), "w", encoding="utf-8") as fh:
+        with open(self.registry_path(P), "w", encoding="utf-8", newline="\n") as fh:
             json.dump(fx["registry"], fh)
         res = self.run_cli("hook", "session", stdin=json.dumps(fx["payload"]), **fx["env"])
         self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "", ""))
@@ -499,7 +521,7 @@ class TestCli(Case):
 
     def test_a_malformed_settings_file_prints_nothing_from_the_hook(self):
         os.makedirs(self.root, exist_ok=True)
-        with open(os.path.join(self.root, ".orch-settings.json"), "w") as fh:
+        with open(os.path.join(self.root, ".orch-settings.json"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("{broken")
         fx = fixture("01-SessionStart-startup")
         res = self.run_cli("hook", "session", stdin=json.dumps(fx["payload"]), **fx["env"])

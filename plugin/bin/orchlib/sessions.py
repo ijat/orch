@@ -155,10 +155,13 @@ def prune(days=KEEP_DAYS, now=None):
     for name in _record_names(folder):
         path = os.path.join(folder, name)
         try:
+            mtime = os.lstat(path).st_mtime
+            if now - mtime <= days * 86400:
+                continue    # a record's mtime is never older than its last_active (every write sets it): not old enough, no parse
             rec = _read(path) or {}
             at = _epoch(rec.get("last_active"))
             if at is None:
-                at = os.lstat(path).st_mtime
+                at = mtime
             if now - at > days * 86400:
                 os.unlink(path)
                 gone += 1
@@ -319,7 +322,6 @@ def run(stdin=None, env=None):
 
 def all_drivers(root=None):
     """The `driver_session` ids of every task dir, finished tasks included."""
-    import glob
     from . import current
     root = root or orch_root()
     out = set()
@@ -430,12 +432,22 @@ def _row_text(row):
     return ""
 
 
+COMMAND_ROW_RE = re.compile(r"^<command-(?:name|message)>")
+COMMAND_ARGS_RE = re.compile(r"<command-args>(.*?)</command-args>", re.S)
+
+
 def user_text(row):
     """A real user message's text (cut), else None: not a meta or sidechain row, with text, and not one orch or a plugin
-    submitted (the same tests as the pane's lastUserTexts)."""
+    submitted (the same tests as the pane's lastUserTexts). A slash command's row (`<command-name>/clear</command-name>...`)
+    counts only by what the user typed after it (`<command-args>`); its output rows (`<local-command-...>`) never count."""
     if row.get("type") != "user" or row.get("isMeta") or row.get("isSidechain"):
         return None
     text = _row_text(row)
+    if text.startswith("<local-command-"):
+        return None
+    if COMMAND_ROW_RE.match(text):
+        found = COMMAND_ARGS_RE.search(text)
+        text = found.group(1).strip() if found else ""
     return None if not text or is_own_prompt(text) else cut_text(text)
 
 

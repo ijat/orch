@@ -41,17 +41,17 @@ class Case(unittest.TestCase):
             os.environ.pop(key, None)
         self.outside = os.path.join(self.tmp, "outside")
         os.makedirs(self.outside)
-        with open(os.path.join(self.outside, "keep.txt"), "w") as fh:
+        with open(os.path.join(self.outside, "keep.txt"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("outside")
 
     def task(self, slug, state="merged", journal=None, files=None, repo="proj"):
         """A task dir with status.md, a journal and artifacts files ({relative path: size})."""
         d = os.path.join(self.root, repo, slug)
         os.makedirs(os.path.join(d, "artifacts"))
-        with open(os.path.join(d, "status.md"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(d, "status.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("# Status: %s\n\n- task_state: %s\n" % (slug, state))
         if journal is not None:
-            with open(os.path.join(d, "journal.jsonl"), "w", encoding="utf-8") as fh:
+            with open(os.path.join(d, "journal.jsonl"), "w", encoding="utf-8", newline="\n") as fh:
                 for line in journal:
                     fh.write((line if isinstance(line, str) else json.dumps(line)) + "\n")
         for rel, size in (files or {"run.log": 10}).items():
@@ -164,7 +164,7 @@ class TestMerged(Case):
 class TestAutoGates(Case):
     def test_the_setting_off_does_nothing(self):
         d = self.task("old", journal=[{"ts": ts(40), "kind": "task_end", "outcome": "merged"}])
-        with open(os.path.join(self.root, ".orch-settings.json"), "w") as fh:
+        with open(os.path.join(self.root, ".orch-settings.json"), "w", encoding="utf-8", newline="\n") as fh:
             json.dump({"artifact_autoprune": "off"}, fh)
         out = self.run_auto()
         self.assertIn("off", out[0])
@@ -177,7 +177,7 @@ class TestAutoGates(Case):
         d = self.task("old", journal=[{"ts": ts(40), "kind": "task_end", "outcome": "merged"}])
         lock = prune.lock_path()
         os.makedirs(os.path.dirname(lock))
-        with open(lock, "w") as fh:
+        with open(lock, "w", encoding="utf-8", newline="\n") as fh:
             fh.write("")
         os.utime(lock, (NOW - 60, NOW - 60))
         out = self.run_auto()
@@ -207,6 +207,13 @@ class TestAutoGates(Case):
         self.assertEqual(calls, [])
         self.assertFalse(os.path.exists(prune.stamp_path()))
 
+    def test_no_mount_table_platform_never_starts_the_daily_run(self):
+        calls = []
+        with mock.patch.object(prune.sys, "platform", "win32"):
+            self.assertFalse(prune.auto_trigger({"hook_event_name": "SessionStart"}, spawn=lambda: calls.append(1), now=NOW))
+        self.assertEqual(calls, [])
+        self.assertFalse(os.path.exists(prune.stamp_path()))
+
     def test_no_writes_allowed_no_trigger(self):
         del os.environ["ORCH_DIR"]
         calls = []
@@ -214,7 +221,7 @@ class TestAutoGates(Case):
         self.assertEqual(calls, [])
 
     def test_the_trigger_ignores_session_tracking(self):
-        with open(os.path.join(self.root, ".orch-settings.json"), "w") as fh:
+        with open(os.path.join(self.root, ".orch-settings.json"), "w", encoding="utf-8", newline="\n") as fh:
             json.dump({"session_tracking": "off"}, fh)
         calls = []
         self.assertTrue(prune.auto_trigger({"hook_event_name": "SessionStart"}, spawn=lambda: calls.append(1), now=NOW))
@@ -290,7 +297,7 @@ class TestRefusals(Case):
     def test_a_task_dir_reached_through_a_link_that_leaves_the_task_refuses(self):
         other = os.path.join(self.tmp, "other-artifacts")
         os.makedirs(other)
-        with open(os.path.join(other, "f"), "w") as fh:
+        with open(os.path.join(other, "f"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("1")
         shutil.rmtree(self.real)
         os.symlink(other, self.real)
@@ -320,7 +327,7 @@ class TestRefusals(Case):
         real_lstat = os.lstat
         other = os.path.join(self.real, "z")
         os.makedirs(other)
-        with open(os.path.join(other, "gone.txt"), "w") as fh:
+        with open(os.path.join(other, "gone.txt"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("z")
 
         def lstat(path, *a, **k):
@@ -463,7 +470,7 @@ class TestCli(Case):
         self.assertEqual(res.returncode, 1)
 
     def test_the_hook_launcher_stays_silent_with_the_setting_off(self):
-        with open(os.path.join(self.root, ".orch-settings.json"), "w") as fh:
+        with open(os.path.join(self.root, ".orch-settings.json"), "w", encoding="utf-8", newline="\n") as fh:
             json.dump({"artifact_autoprune": "off"}, fh)
         payload = json.dumps({"hook_event_name": "SessionStart", "session_id": "7088868b-2272-4a28-aad9-d9b3de8df811", "cwd": self.tmp})
         env = {k: v for k, v in os.environ.items() if not k.startswith(("ORCH_", "CLAUDE"))}

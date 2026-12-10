@@ -33,10 +33,15 @@ from .paths import BIN_DIR, OrchError, cache_dir, logs_dir, orch_root, require_w
 AUTO_DAYS = 30
 STAMP_SECONDS = 24 * 3600
 STALE_LOCK_SECONDS = 3600
-FINISHED = ("done", "abandoned", "merged")
 TASK_RE = re.compile(r"^[^/\\\0]+/[^/\\\0]+$")
 GIT_DEPTH = 4
 TIME_FORMATS = ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%MZ", "%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def finished_states():
+    """The states of a finished task: dashboard.FINISHED, the pane's list (imported late: the SessionStart hook loads this module)."""
+    from . import dashboard
+    return dashboard.FINISHED
 
 
 class Refused(Exception):
@@ -170,7 +175,7 @@ def task_facts(repo, slug, task_dir):
     except OSError:
         return {"task": "%s/%s" % (repo, slug), "dir": task_dir, "state": "unknown", "merged": False, "end": None}
     end = _journal_end(task_dir)
-    finished = state in FINISHED
+    finished = state in finished_states()
     if end is not None:
         merged, at = end[0] == "merged", end[1]
     else:
@@ -297,7 +302,7 @@ def _log(line):
     try:
         path = log_path()
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
         try:
             os.write(fd, (json.dumps(line, sort_keys=True) + "\n").encode("utf-8"))
         finally:
@@ -332,7 +337,7 @@ def _take_lock(path, now):
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
     for _ in range(2):
         try:
-            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600))
             return True
         except FileExistsError:
             try:
@@ -387,6 +392,8 @@ def auto_trigger(payload, env=None, spawn=None, now=None):
             return False
         if not writes_allowed() or not enabled():
             return False
+        if not (sys.platform == "darwin" or sys.platform.startswith("linux")):
+            return False        # no mount table to read here (read_mounts): the run would only log refusals
         now = time.time() if now is None else now
         stamp = stamp_path()
         try:
@@ -432,10 +439,10 @@ def cmd_prune(ns, extra):
     root = orch_root()
     mounts = read_mounts()
     wanted = set(names)
-    rows = survey(root, mounts, now, want=lambda i: (i["task"] in wanted) if ns.apply else (i["state"] in FINISHED and (not wanted or i["task"] in wanted)))
+    rows = survey(root, mounts, now, want=lambda i: (i["task"] in wanted) if ns.apply else (i["state"] in finished_states() and (not wanted or i["task"] in wanted)))
     if ns.apply:
         return _apply(rows, names, mounts, now)
-    shown = [r for r in rows if r["state"] in FINISHED and (not wanted or r["task"] in wanted)]
+    shown = [r for r in rows if r["state"] in finished_states() and (not wanted or r["task"] in wanted)]
     listed = [r for r in shown if r["files"] or r["refused"]]
     md_only = len(shown) - len(listed)
     auto = [r for r in listed if r["auto"] and not r["refused"]]
@@ -466,7 +473,7 @@ def _apply(rows, names, mounts, now):
         info = by_name.get(name)
         if info is None:
             problems.append("%s: no such task, or it has no artifacts folder" % name)
-        elif info["state"] not in FINISHED:
+        elif info["state"] not in finished_states():
             problems.append("%s: not finished (%s)" % (name, info["state"]))
             _log({"ts": _utc(now), "mode": "manual", "task": name, "refused": "not finished (%s)" % info["state"]})
         elif info["refused"]:

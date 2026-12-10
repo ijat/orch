@@ -1014,7 +1014,7 @@ class TestSessionsList(Base):
         rec.update(fields)
         folder = os.path.join(self.root, ".sessions")
         os.makedirs(folder, exist_ok=True)
-        with open(os.path.join(folder, sid + ".json"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(folder, sid + ".json"), "w", encoding="utf-8", newline="\n") as fh:
             json.dump(rec, fh)
 
     def drive(self, slug, sid, state="implementing"):
@@ -1036,7 +1036,7 @@ class TestSessionsList(Base):
         self.assertEqual(before["sessions"], [])
         self.record(self.A)
         self.assertEqual(self.ids(), [self.A])
-        with open(os.path.join(self.root, ".orch-settings.json"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(self.root, ".orch-settings.json"), "w", encoding="utf-8", newline="\n") as fh:
             json.dump({"session_tracking": "off"}, fh)
         after = self.data()
         self.assertEqual(after["sessions"], [])
@@ -1091,13 +1091,13 @@ class TestSessionsList(Base):
         folder = os.path.join(self.root, ".sessions")
         for name, body in ((self.B + ".json", "{broken"), (self.C + ".json", "[1]"), ("dddddddd-0000-4000-8000-000000000004.json", '{"id": "other"}'),
                            ("notes.txt", "x")):
-            with open(os.path.join(folder, name), "w", encoding="utf-8") as fh:
+            with open(os.path.join(folder, name), "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(body)
         self.assertEqual(self.ids(), [self.A])
 
     def test_a_live_session_is_marked_live(self):
         self.record(self.A)
-        with open(os.path.join(self.claude, "sessions", "%d.json" % os.getpid()), "w", encoding="utf-8") as fh:
+        with open(os.path.join(self.claude, "sessions", "%d.json" % os.getpid()), "w", encoding="utf-8", newline="\n") as fh:
             json.dump({"pid": os.getpid(), "sessionId": self.A, "cwd": self.repo, "kind": "interactive", "entrypoint": "cli"}, fh)
         self.assertTrue(self.data()["sessions"][0]["live"])
 

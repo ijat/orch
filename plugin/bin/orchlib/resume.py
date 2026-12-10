@@ -340,8 +340,6 @@ def cmd_resume_session(ns):
     from . import sessionfacts
     from . import sessions as ss
     sid, rec, transcript = ss.find_session(ns.session_arg)
-    if transcript is None and rec is not None and isinstance(rec.get("transcript"), str):
-        transcript = rec["transcript"] if os.path.isfile(rec["transcript"]) else None
     facts = sessionfacts.read()
     live = facts.state == sessionfacts.OK and sid in {e.session_id for e in facts.live} \
         and sid != os.environ.get("CLAUDE_CODE_SESSION_ID")

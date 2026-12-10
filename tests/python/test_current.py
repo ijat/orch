@@ -225,7 +225,7 @@ class CurrentSessions(Base):
         rec.update(fields)
         folder = os.path.join(self.orch, ".sessions")
         os.makedirs(folder, exist_ok=True)
-        with open(os.path.join(folder, sid + ".json"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(folder, sid + ".json"), "w", encoding="utf-8", newline="\n") as fh:
             json.dump(rec, fh)
 
     def go(self, cwd=None, **env):
@@ -240,7 +240,7 @@ class CurrentSessions(Base):
         return next(l for l in out.splitlines() if l.startswith("action:")).split(" ", 1)[1]
 
     def live(self, sid):
-        with open(os.path.join(self.claude, "sessions", "%d.json" % os.getpid()), "w", encoding="utf-8") as fh:
+        with open(os.path.join(self.claude, "sessions", "%d.json" % os.getpid()), "w", encoding="utf-8", newline="\n") as fh:
             json.dump({"pid": os.getpid(), "sessionId": sid, "cwd": self.repo, "kind": "interactive", "entrypoint": "cli"}, fh)
 
     def test_one_recent_idle_session_is_resumed(self):
@@ -321,7 +321,7 @@ class CurrentSessions(Base):
         before = self.go()
         self.record(self.A)
         self.assertNotEqual(self.go(), before)
-        with open(os.path.join(self.orch, ".orch-settings.json"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(self.orch, ".orch-settings.json"), "w", encoding="utf-8", newline="\n") as fh:
             json.dump({"session_tracking": "off"}, fh)
         self.assertEqual(self.go(), before)
 
