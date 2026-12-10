@@ -991,6 +991,117 @@ class TestDriver(Base):                                          # M5 step 1: th
         self.assertIsNone(self.driver("none"))
 
 
+class TestSessionsList(Base):
+    """`sessions`: the terminal sessions that drive no task, from the session store (<ORCH_DIR>/.sessions)."""
+    A = "aaaaaaaa-0000-4000-8000-000000000001"
+    B = "bbbbbbbb-0000-4000-8000-000000000002"
+    C = "cccccccc-0000-4000-8000-000000000003"
+    KEYS = ["id", "title", "first_prompt", "last_prompt", "cwd", "repo", "live", "ended", "started", "last_active", "in_cwd",
+            "this_session"]
+
+    def setUp(self):
+        Base.setUp(self)
+        self.claude = os.path.join(self.tmp, "claude")
+        os.makedirs(os.path.join(self.claude, "sessions"))
+        patch = mock.patch.dict(os.environ, {"ORCH_USAGE_HOME": self.claude})
+        patch.start()
+        self.addCleanup(patch.stop)
+        os.environ.pop("ORCH_DATA", None)
+
+    def record(self, sid, last_active="2026-03-01T12:00:00Z", **fields):
+        rec = {"id": sid, "title": "T " + sid[:1], "first_prompt": "first", "last_prompt": "last", "cwd": self.repo,
+               "repo": self.repo, "started": "2026-03-01T09:00:00Z", "last_active": last_active, "ended": None, "hidden": False}
+        rec.update(fields)
+        folder = os.path.join(self.root, ".sessions")
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, sid + ".json"), "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(rec, fh)
+
+    def drive(self, slug, sid, state="implementing"):
+        d = self.task(slug, state=state)
+        path = os.path.join(d, "status.md")
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text.replace("- repo:", "- driver_session: %s\n- repo:" % sid, 1))
+
+    def ids(self, *extra):
+        rc, out, err = run_cli(self.root, "status", "--json", *extra)
+        self.assertEqual((rc, err), (0, ""))
+        return [x["id"] for x in json.loads(out)["sessions"]]
+
+    def test_no_store_or_tracking_off_is_an_empty_list_and_the_rest_is_unchanged(self):
+        self.task("t")
+        before = self.data()
+        self.assertEqual(before["sessions"], [])
+        self.record(self.A)
+        self.assertEqual(self.ids(), [self.A])
+        with open(os.path.join(self.root, ".orch-settings.json"), "w", encoding="utf-8", newline="\n") as fh:
+            json.dump({"session_tracking": "off"}, fh)
+        after = self.data()
+        self.assertEqual(after["sessions"], [])
+        self.assertEqual({k: v for k, v in after.items() if k != "sessions"}, {k: v for k, v in before.items() if k != "sessions"})
+
+    def test_a_session_has_exactly_the_documented_keys_newest_first(self):
+        self.record(self.A, last_active="2026-03-01T10:00:00Z")
+        self.record(self.B, last_active="2026-03-01T12:30:00Z", ended="clear")
+        rows = self.data(self.repo)["sessions"]
+        self.assertEqual([r["id"] for r in rows], [self.B, self.A])
+        self.assertEqual(list(rows[0]), self.KEYS)
+        self.assertEqual((rows[0]["ended"], rows[0]["live"], rows[0]["in_cwd"], rows[0]["this_session"]), ("clear", False, True, None))
+        self.assertEqual(self.data(os.path.join(self.tmp, "proj2"))["sessions"][0]["in_cwd"], False)
+
+    def test_task_drivers_hidden_replaced_and_old_sessions_are_left_out(self):
+        self.record(self.A)
+        self.record(self.B, hidden=True)
+        self.record(self.C, task="app/x")
+        self.record("dddddddd-0000-4000-8000-000000000004", last_active="2026-02-21T12:00:00Z")           # 8 days old
+        self.record("eeeeeeee-0000-4000-8000-000000000005")
+        self.drive("active", "eeeeeeee-0000-4000-8000-000000000005")
+        self.record("ffffffff-0000-4000-8000-000000000006", pid=77, proc_started=5, last_active="2026-03-01T11:00:00Z")
+        self.record("12121212-0000-4000-8000-000000000007", pid=77, proc_started=5, last_active="2026-03-01T12:10:00Z")
+        self.assertEqual(self.ids(), ["12121212-0000-4000-8000-000000000007", self.A])
+
+    def test_a_session_that_drove_a_now_merged_task_is_absent(self):
+        self.record(self.A)
+        self.record(self.B)
+        self.drive("done-one", self.A, state="merged")
+        self.assertEqual(self.task_ids(), [])           # the merged task is not listed ...
+        self.assertEqual(self.ids(), [self.B])          # ... and its driver is no loose session
+
+    def task_ids(self):
+        return [t["id"] for t in self.data()["tasks"]]
+
+    def test_this_session_is_true_for_the_session_flag_and_null_without_it(self):
+        self.record(self.A)
+        self.record(self.B)
+        rows = {r["id"]: r["this_session"] for r in self.data()["sessions"]}
+        self.assertEqual(rows, {self.A: None, self.B: None})
+        rc, out, err = run_cli(self.root, "status", "--json", "--session", self.B)
+        self.assertEqual((rc, err), (0, ""))
+        self.assertEqual({r["id"]: r["this_session"] for r in json.loads(out)["sessions"]}, {self.A: False, self.B: True})
+
+    def test_this_session_driving_a_task_is_not_listed(self):
+        self.record(self.A)
+        self.drive("mine", self.A)
+        self.assertEqual(self.ids("--session", self.A), [])
+
+    def test_a_corrupt_or_odd_record_is_skipped_and_never_fails_the_call(self):
+        self.record(self.A)
+        folder = os.path.join(self.root, ".sessions")
+        for name, body in ((self.B + ".json", "{broken"), (self.C + ".json", "[1]"), ("dddddddd-0000-4000-8000-000000000004.json", '{"id": "other"}'),
+                           ("notes.txt", "x")):
+            with open(os.path.join(folder, name), "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(body)
+        self.assertEqual(self.ids(), [self.A])
+
+    def test_a_live_session_is_marked_live(self):
+        self.record(self.A)
+        with open(os.path.join(self.claude, "sessions", "%d.json" % os.getpid()), "w", encoding="utf-8", newline="\n") as fh:
+            json.dump({"pid": os.getpid(), "sessionId": self.A, "cwd": self.repo, "kind": "interactive", "entrypoint": "cli"}, fh)
+        self.assertTrue(self.data()["sessions"][0]["live"])
+
+
 class TestCommand(Base):
     def test_dashboard_fixtures_same_set_and_order(self):        # (h)
         root = os.path.join(self.tmp, "dash")

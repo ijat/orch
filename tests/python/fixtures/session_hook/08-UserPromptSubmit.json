@@ -1,0 +1,25 @@
+{
+ "env": {
+  "CLAUDE_CODE_ENTRYPOINT": "cli",
+  "CLAUDE_PID": "6112"
+ },
+ "payload": {
+  "cwd": "/tmp/probe-cwd",
+  "hook_event_name": "UserPromptSubmit",
+  "permission_mode": "auto",
+  "prompt": "Say the word gamma.",
+  "prompt_id": "37633f16-5d3d-41f9-b110-21c8d1b052eb",
+  "session_id": "cd986ce5-c338-4fdc-add9-32af699e10d8",
+  "transcript_path": "/home/test/.claude/projects/-tmp-probe-cwd/cd986ce5-c338-4fdc-add9-32af699e10d8.jsonl"
+ },
+ "registry": {
+  "cwd": "/tmp/probe-cwd",
+  "entrypoint": "cli",
+  "kind": "interactive",
+  "name": "Alpha word request",
+  "pid": 6112,
+  "sessionId": "cd986ce5-c338-4fdc-add9-32af699e10d8",
+  "startedAt": 1796878936314,
+  "status": "busy"
+ }
+}

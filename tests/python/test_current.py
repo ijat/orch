@@ -1,4 +1,6 @@
 """orch current and orch install-instructions. Neutral fixtures only."""
+import datetime
+import json
 import os
 import shutil
 import subprocess
@@ -198,6 +200,139 @@ class Current(Base):
         before = sorted(os.path.join(d, f) for d, _, fs in os.walk(self.orch) for f in fs)
         self.action(self.repo)
         self.assertEqual(before, sorted(os.path.join(d, f) for d, _, fs in os.walk(self.orch) for f in fs))
+
+
+class CurrentSessions(Base):
+    """D9: the non-task sessions of this directory in `orch current`. Records live in <orch>/.sessions (ORCH_DIR alone)."""
+    A = "aaaaaaaa-0000-4000-8000-000000000001"
+    B = "bbbbbbbb-0000-4000-8000-000000000002"
+
+    task = Current.task
+
+    def setUp(self):
+        Base.setUp(self)
+        self.repo = os.path.join(self.tmp, "proj")
+        os.makedirs(self.repo)
+        git(self.repo, "init", "-q", "-b", "main")
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "x")
+        self.claude = os.path.join(self.tmp, "claude")
+        os.makedirs(os.path.join(self.claude, "sessions"))
+
+    def record(self, sid, hours_ago=2.0, repo=None, **fields):
+        stamp = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rec = {"id": sid, "repo": repo or self.repo, "cwd": repo or self.repo, "title": "Session " + sid[:1], "started": stamp,
+               "last_active": stamp, "hidden": False}
+        rec.update(fields)
+        folder = os.path.join(self.orch, ".sessions")
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, sid + ".json"), "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(rec, fh)
+
+    def go(self, cwd=None, **env):
+        e = {k: v for k, v in os.environ.items() if not k.startswith(("ORCH_", "CLAUDE"))}
+        e.update(ORCH_DIR=self.orch, ORCH_USAGE_HOME=self.claude, ORCH_CLAUDE_HOME=self.claude, **env)
+        res = subprocess.run([sys.executable, LAUNCHER, "current"], cwd=cwd or self.repo, env=e, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return res.stdout
+
+    def action_of(self, out):
+        return next(l for l in out.splitlines() if l.startswith("action:")).split(" ", 1)[1]
+
+    def live(self, sid):
+        with open(os.path.join(self.claude, "sessions", "%d.json" % os.getpid()), "w", encoding="utf-8", newline="\n") as fh:
+            json.dump({"pid": os.getpid(), "sessionId": sid, "cwd": self.repo, "kind": "interactive", "entrypoint": "cli"}, fh)
+
+    def test_one_recent_idle_session_is_resumed(self):
+        self.record(self.A)
+        out = self.go()
+        self.assertEqual(self.action_of(out), "resume-session " + self.A)
+        self.assertIn("sessions here (not orch tasks):\n  aaaaaaaa 2h Session a\n", out)
+        self.assertIn("next: `orch resume --session %s`" % self.A, out)
+
+    def test_two_sessions_ask_and_are_listed_with_their_age(self):
+        self.record(self.A)
+        self.record(self.B, hours_ago=5)
+        out = self.go()
+        self.assertEqual(self.action_of(out), "ask")
+        self.assertIn("  aaaaaaaa 2h Session a\n  bbbbbbbb 5h Session b\n", out)
+        self.assertIn("next: ask the user which session to resume", out)
+
+    def test_a_session_live_in_another_terminal_asks(self):
+        self.record(self.A)
+        self.live(self.A)
+        out = self.go()
+        self.assertEqual(self.action_of(out), "ask")
+        self.assertIn("Session a [live]", out)
+
+    def test_only_an_older_than_a_day_session_asks(self):
+        self.record(self.A, hours_ago=30)
+        self.assertEqual(self.action_of(self.go()), "ask")
+
+    def test_a_session_older_than_a_week_is_not_offered(self):
+        self.record(self.A, hours_ago=24 * 8)
+        self.assertEqual(self.go(), self.go_without())
+
+    def go_without(self):
+        shutil.rmtree(os.path.join(self.orch, ".sessions"), ignore_errors=True)
+        return self.go()
+
+    def test_this_session_hidden_replaced_other_repos_and_task_drivers_are_left_out(self):
+        other = os.path.join(self.tmp, "other")
+        os.makedirs(other)
+        git(other, "init", "-q", "-b", "main")
+        self.record(self.A)
+        self.record("cccccccc-0000-4000-8000-000000000003", hidden=True)
+        self.record("dddddddd-0000-4000-8000-000000000004", repo=other)
+        self.record("eeeeeeee-0000-4000-8000-000000000005", task="proj/gone")
+        self.record("ffffffff-0000-4000-8000-000000000006", pid=4242, proc_started=7, hours_ago=3)
+        self.record("12121212-0000-4000-8000-000000000007", pid=4242, proc_started=7, hours_ago=1)     # newer in the same process
+        d = os.path.join(self.orch, "proj", "finished")
+        os.makedirs(d)
+        with open(os.path.join(d, "status.md"), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("# Status: finished\n\n- task_state: merged\n- driver_session: 99999999-0000-4000-8000-000000000008\n")
+        self.record("99999999-0000-4000-8000-000000000008")
+        out = self.go(CLAUDE_CODE_SESSION_ID="12121212-0000-4000-8000-000000000007")
+        self.assertEqual(self.action_of(out), "resume-session " + self.A)
+        self.assertEqual([l for l in out.splitlines() if l.startswith("  ") and "Session" in l], ["  aaaaaaaa 2h Session a"])
+
+    def test_this_session_alone_changes_nothing(self):
+        self.record(self.A)
+        self.assertEqual(self.go(CLAUDE_CODE_SESSION_ID=self.A), self.go_without())
+
+    def test_a_sure_task_match_wins_and_the_output_is_unchanged(self):
+        self.task("proj", "a", self.repo)
+        without = self.go()
+        self.record(self.A)
+        self.assertEqual(self.go(), without)
+        self.assertEqual(self.action_of(without), "resume proj/a")
+
+    def test_with_the_task_in_doubt_the_sessions_are_listed_too(self):
+        self.task("proj", "a", self.repo)
+        self.task("proj", "b", self.repo)
+        self.record(self.A)
+        out = self.go()
+        self.assertEqual(self.action_of(out), "ask")
+        self.assertIn("sessions here (not orch tasks):\n  aaaaaaaa 2h Session a\n", out)
+        self.assertIn("next: ask the user which task", out)
+
+    def test_tracking_off_or_no_records_is_byte_identical_to_before(self):
+        self.task("proj", "a", self.repo, age_days=8)
+        before = self.go()
+        self.record(self.A)
+        self.assertNotEqual(self.go(), before)
+        with open(os.path.join(self.orch, ".orch-settings.json"), "w", encoding="utf-8", newline="\n") as fh:
+            json.dump({"session_tracking": "off"}, fh)
+        self.assertEqual(self.go(), before)
+
+    def test_at_most_five_rows_then_a_count(self):
+        for n in range(7):
+            self.record("%08x-0000-4000-8000-00000000000%d" % (n + 1, n), hours_ago=1 + n)
+        out = self.go()
+        self.assertEqual(self.action_of(out), "ask")
+        rows = [l for l in out.splitlines() if l.startswith("  0000000")]
+        self.assertEqual(len(rows), 5)
+        self.assertIn("  \u2026 (2 more)", out)
 
 
 class Instructions(Base):

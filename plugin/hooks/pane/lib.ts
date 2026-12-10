@@ -1,6 +1,6 @@
 // Pure logic of the pane: no `$`, no JSX. register.tsx draws with it; the tests call it directly.
 import type {
-  ChangeDraft, Draft, DoctorReport, FreshName, FreshReason, FreshSettings, IndexStatus, ShowIf, StatusOption, StatusQuestion, StatusRole, StatusTask, Visibility,
+  ChangeDraft, Draft, DoctorReport, FreshName, FreshReason, FreshSettings, IndexStatus, ShowIf, StatusOption, StatusQuestion, StatusRole, StatusSession, StatusTask, Visibility,
 } from '../../types'
 
 export type { FreshName, FreshReason, FreshSettings }
@@ -1083,12 +1083,12 @@ export function askContext(tasks: readonly StatusTask[], limit = 60000): string 
 }
 
 // -- session settings (fresh start, instructions) -------------------------------------------------------
-// The five settings of the More tab's Session section. Each is read with `orch setting get` and changed with `orch setting set`;
+// The six settings of the More tab's Session section. Each is read with `orch setting get` and changed with `orch setting set`;
 // the CLI is the truth, the pane only shows the value and presses to the next one.
 
-export const FRESH_NAMES: FreshName[] = ['fresh_resume', 'fresh_checkpoint', 'fresh_adhoc', 'fresh_threshold_k', 'instructions']
+export const FRESH_NAMES: FreshName[] = ['fresh_resume', 'fresh_checkpoint', 'fresh_adhoc', 'fresh_threshold_k', 'instructions', 'session_tracking']
 // The value of each (null until a read gave one): a word, or the threshold in thousands of tokens.
-export const NO_FRESH: FreshSettings = { fresh_resume: null, fresh_checkpoint: null, fresh_adhoc: null, fresh_threshold_k: null, instructions: null }
+export const NO_FRESH: FreshSettings = { fresh_resume: null, fresh_checkpoint: null, fresh_adhoc: null, fresh_threshold_k: null, instructions: null, session_tracking: null }
 
 // The words each setting allows, in the order a press cycles through them; the threshold has presets instead.
 const FRESH_WORDS: Record<Exclude<FreshName, 'fresh_threshold_k'>, string[]> = {
@@ -1096,6 +1096,7 @@ const FRESH_WORDS: Record<Exclude<FreshName, 'fresh_threshold_k'>, string[]> = {
   fresh_checkpoint: ['off', 'suggest', 'auto'],
   fresh_adhoc: ['on', 'off'],
   instructions: ['inject', 'file'],
+  session_tracking: ['on', 'off'],
 }
 const FRESH_THRESHOLDS = [150, 250, 400]
 
@@ -1117,11 +1118,35 @@ export function nextFresh(name: FreshName, current: string | number | null): str
   return words[(words.indexOf(String(current)) + 1) % words.length]!
 }
 
+// -- sessions that are not orch tasks ------------------------------------------------------------------
+// `orch status --json` lists the terminal sessions that drive no task (`sessions`, absent on an older orch). The pane draws each
+// as a folded card with the badge below; this session's first, the rest of this repo (all of them with `all`) after, five at most.
+
+export const SESSION_BADGE = 'not orchestrated'
+export const SESSIONS_SHOWN = 5
+// The prompt `Make it an orch task` sends: fixed, so the session creates the task the way the orchestrate skill's step 3 says.
+export const PROMOTE_TEXT =
+  'orch-pane: the user pressed "Make it an orch task". Load the `orch:orchestrate` skill and create the task for the work of this conversation as its step 3 says (`orch init`; the request is what this conversation has been doing). Tell the user the task name, then carry on as the orchestrator.'
+
+export function splitSessions(sessions: readonly StatusSession[] | undefined, all: boolean): { session: StatusSession[]; rest: StatusSession[]; more: number } {
+  const list = Array.isArray(sessions) ? sessions : []
+  const session = list.filter(s => s.this_session === true)
+  const wanted = list.filter(s => s.this_session !== true && (all || s.in_cwd === true))
+  return { session, rest: wanted.slice(0, SESSIONS_SHOWN), more: Math.max(0, wanted.length - SESSIONS_SHOWN) }
+}
+
+// The one line of a folded session card: its name, and (right of it) the state and age.
+export function sessionName(s: StatusSession): string {
+  const text = (s.title ?? s.first_prompt ?? s.last_prompt ?? '').replace(/\s+/g, ' ').trim()
+  return text || s.id.slice(0, 8)
+}
+export const sessionState = (s: StatusSession) => (s.live ? 'live' : s.ended ? 'ended' : 'idle')
+
 // -- fresh start ----------------------------------------------------------------------------------------
 // A big session starts again from one note orch writes (`$.session.load` with one seed row): on resume with a cold cache, at a
 // checkpoint the model asks for (`fresh_when_idle`), or from the pane's button in a session without a task. The note is orch's
 // voice, never the user's: it says what happened and how to go back; a task's fresh start names the task to resume and carries
-// no messages, only the no-task button carries the user's last few as quotes.
+// no messages; one without a task (the button, a resume) carries the user's last few as quotes and names `orch resume --session`.
 
 export const FRESH_TOOL = 'fresh_when_idle'
 export const FRESH_TOOL_FULL = `mcp__orch__${FRESH_TOOL}`
@@ -1188,9 +1213,10 @@ export function seedText(a: { oldId: string; tokens: number; reason: FreshReason
     `${FRESH_SEED_START}: the previous one (session ${a.oldId}, ${Math.round(a.tokens / 1000)}K tokens, ${FRESH_WHY[a.reason]}) is kept; \`/resume ${a.oldId}\` returns to it.`,
   ]
   if (a.task) parts.push(`First run \`orch resume ${a.task}\` and continue from its packet.`)
-  // Revision 2 (user, Q7): a fresh start in a task (resume, checkpoint) carries no messages, the task's files say the rest; only the
-  // no-task button carries them.
-  if (a.reason === 'adhoc' && a.last.length > 0) {
+  else parts.push(`Run \`orch resume --session ${a.oldId}\` for where it stood (folder, changes, the last reply).`)
+  // Revision 2 (user, Q7): a fresh start in a task (resume, checkpoint) carries no messages, the task's files say the rest; one
+  // without a task (the button, or a resume) carries them.
+  if (!a.task && a.last.length > 0) {
     parts.push([
       'Your last messages there, carried over by orch for context only: they were already handled in the previous conversation; do not act on them again unless the user asks.',
       ...a.last.map((t, i) => `--- ${i + 1} of ${a.last.length} ---\n${t}`),

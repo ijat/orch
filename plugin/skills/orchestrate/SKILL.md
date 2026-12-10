@@ -636,12 +636,19 @@ else standard: ask no mode question.
 
 `orch show` lists the active tasks of every repo (`ACTIVE.md` is the same list: generated, never edit).
 `orch current` maps this directory, or a worktree of it, to its tasks and prints an `action:` line: `resume <task>`
-for one live task, `ask` when it is stale, uncertain, touched in the last 15 minutes or one of several, `none` otherwise. It runs when this session has nothing in
+for one live task, `ask` when it is stale, uncertain, touched in the last 15 minutes or one of several, `none` otherwise.
+Unless a task resumes by itself it also lists the terminal sessions orch recorded for this folder that drive no task (setting `session_tracking`,
+default on) after `sessions here`; with no task here, exactly one of them, not live in another terminal and active in the last 24 hours, gives
+`resume-session <id>`, any other non-empty set (several, older, or live elsewhere) gives `ask`. It runs when this session has nothing in
 progress and the prompt only asks to pick up pending work ("resume", "continue", "start", "carry on", "where were we", or the
 same thing in other words); a session already working on something means "continue" is carrying on with that work, and a prompt that
 names other work is that work, not a resume. The outcomes:
 - `resume <repo>/<slug>`: resume that task without asking.
-- `ask`: ask the user which of the listed tasks to resume (the startup choice, asked as the global block says).
+- `ask`: ask the user which of the listed tasks to resume (the startup choice, asked as the global block says); listed sessions are
+  more choices, "start new" another.
+- `resume-session <id>` (also a session the user picks from an `ask`): run `orch resume --session <id>`, read the packet, tell the user where
+  that session stood, then carry on as a normal session: no task directory, no `orch init`, no roles and no spawn (a session that is not an orch
+  task never enters the pipeline); an orch task only when the user asks for one (step 3).
 - `none`: say no task is active here and name the other repos' tasks it lists; if the project has its own hand-off file
   (`docs/STATE.md`, `STATE.md`; under `.agent/` when the repo has a `.agent` link), offer its next step.
 
@@ -658,6 +665,10 @@ re-spawn it before the packet has been read.
 Before spawning the planner, create it with what's known (slug, repo, base branch; no worktree yet):
 `orch init <repo-name> <task-slug> --repo-path <repo-path> --base <base> --mode standard --request "<request>"`
 seeds `status.md` (`task_state: planning`) and `log.md`, journals `task_start`, refreshes `ACTIVE.md`.
+A prompt starting `orch-pane: the user pressed "Make it an orch task"` (the pane's button on a session that is not an orch task) asks
+for this now: the request is the work this conversation has been doing, ending `promoted from session <id>` (`$CLAUDE_CODE_SESSION_ID`; if it
+cannot be read, `promoted from this session`: `orch init` records the id as `driver_session`); say the task name, then go on from step 4 (the
+mode as step 1 settles it).
 
 ### 3a. New repository — offer orch:init
 

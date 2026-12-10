@@ -1,0 +1,15 @@
+{
+ "env": {
+  "CLAUDE_CODE_ENTRYPOINT": "cli",
+  "CLAUDE_PID": "6112"
+ },
+ "payload": {
+  "cwd": "/tmp/probe-cwd",
+  "hook_event_name": "SessionEnd",
+  "prompt_id": "c8356f12-b887-4fb8-8420-a3c813fa56f3",
+  "reason": "prompt_input_exit",
+  "session_id": "7088868b-2272-4a28-aad9-d9b3de8df811",
+  "transcript_path": "/home/test/.claude/projects/-tmp-probe-cwd/7088868b-2272-4a28-aad9-d9b3de8df811.jsonl"
+ },
+ "registry": null
+}

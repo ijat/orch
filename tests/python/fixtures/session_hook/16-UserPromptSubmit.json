@@ -1,0 +1,25 @@
+{
+ "env": {
+  "CLAUDE_CODE_ENTRYPOINT": "sdk-cli",
+  "CLAUDE_PID": "9505"
+ },
+ "payload": {
+  "cwd": "/tmp/probe-cwd",
+  "hook_event_name": "UserPromptSubmit",
+  "permission_mode": "auto",
+  "prompt": "say hi",
+  "prompt_id": "1a744195-7f27-4039-b49c-4bd7e8dafe2a",
+  "session_id": "880e7146-992b-4cf1-a54b-c9cf6fd8db41",
+  "transcript_path": "/home/test/.claude/projects/-tmp-probe-cwd/880e7146-992b-4cf1-a54b-c9cf6fd8db41.jsonl"
+ },
+ "registry": {
+  "cwd": "/tmp/probe-cwd",
+  "entrypoint": "sdk-cli",
+  "kind": "interactive",
+  "name": "probe-cwd-d2",
+  "pid": 9505,
+  "sessionId": "880e7146-992b-4cf1-a54b-c9cf6fd8db41",
+  "startedAt": 1796879013498,
+  "status": "busy"
+ }
+}

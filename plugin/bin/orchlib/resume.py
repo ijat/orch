@@ -272,7 +272,87 @@ def packet(task_dir):
     return out[:MAX_LINES]
 
 
+def session_packet(sid, rec, transcript, live=False, now=None):
+    """The lines for a session that is not an orch task: who and where it was, what it changed, the user's last messages
+    and the last reply, read from the transcript's tail. Read-only; a missing transcript says so."""
+    from . import sessions as ss
+    rec = rec or {}
+    now = time.time() if now is None else now
+    facts, reason = None, None
+    if transcript:
+        try:
+            facts = ss.transcript_facts(transcript)
+        except OSError as exc:
+            reason = exc.strerror or type(exc).__name__
+    cwd = rec.get("cwd") or (facts or {}).get("cwd")
+    out = ["session %s \u2014 not an orch task" % sid]
+    title = rec.get("title") or rec.get("first_prompt")
+    if title:
+        out.append("title: %s" % cli.clip(title, 100))
+    branch = (facts or {}).get("branch")
+    if cwd and os.path.isdir(cwd):
+        branch = git(cwd, "rev-parse", "--abbrev-ref", "HEAD") or branch
+    if cwd:
+        out.append("folder: %s%s" % (tilde(cwd), " (branch %s)" % branch if branch else ""))
+    started, active = ss._epoch(rec.get("started")), ss._epoch(rec.get("last_active"))
+    if active is None and transcript:
+        try:
+            active = os.path.getmtime(transcript)
+        except OSError:
+            pass
+    times = []
+    if started is not None:
+        times.append("started %s ago" % age_text(now - started))
+    if active is not None:
+        times.append("last active %s ago" % age_text(now - active))
+    if times:
+        out.append("; ".join(times))
+    if live:
+        out.append("live in another terminal: it is still open there; resuming it here would run two on one conversation")
+    out.append("`/resume %s` returns to the full conversation" % sid)
+    if cwd and os.path.isdir(cwd):
+        files = _changed_files(cwd)
+        if files is not None:
+            more = ", \u2026" if len(files) > FILES_SHOWN else ""
+            out.append("changes: %s" % ("%d uncommitted file(s): %s%s" % (len(files), ", ".join(files[:FILES_SHOWN]), more)
+                                        if files else "no uncommitted files"))
+    if facts is None:
+        out.append("transcript: missing" if not transcript else "transcript: unreadable (%s)" % reason)
+    else:
+        if facts["users"]:
+            out.append("your last messages:")
+            for text in facts["users"]:
+                lines = text.split("\n")
+                out.append("  > " + lines[0])
+                out.extend("    " + line for line in lines[1:])
+        else:
+            out.append("your last messages: none found in the last 8 MB of the transcript")
+        if facts["reply"]:
+            out.append("last reply:")
+            lines = facts["reply"].split("\n")
+            out.append("  > " + lines[0])
+            out.extend("    " + line for line in lines[1:])
+    out.append("carry on as a normal session: no task dir and no subagent pipeline, unless the user asks for an orch task")
+    return out
+
+
+def cmd_resume_session(ns):
+    from . import sessionfacts
+    from . import sessions as ss
+    sid, rec, transcript = ss.find_session(ns.session_arg)
+    facts = sessionfacts.read()
+    live = facts.state == sessionfacts.OK and sid in {e.session_id for e in facts.live} \
+        and sid != os.environ.get("CLAUDE_CODE_SESSION_ID")
+    for line in session_packet(sid, rec, transcript, live):
+        print(line)
+    return 0
+
+
 def cmd_resume(ns, extra):
+    if getattr(ns, "session_arg", None):
+        if ns.task_arg or getattr(ns, "task_sub", None) or ns.task:
+            raise OrchError("resume takes a task or --session, not both", 1)
+        return cmd_resume_session(ns)
     arg = ns.task_arg or getattr(ns, "task_sub", None) or ns.task
     if not arg:
         raise OrchError("resume needs a task: <repo>/<slug>, a unique slug, or an absolute dir", 1)
@@ -290,3 +370,5 @@ def cmd_resume(ns, extra):
 def register(add):
     sp = add("resume", cmd_resume, "read-only packet for a fresh orchestrator session")
     sp.add_argument("task_arg", nargs="?", default=None, metavar="TASK")
+    sp.add_argument("--session", dest="session_arg", default=None, metavar="ID",
+                    help="a packet for a session that is not an orch task (an id, or a prefix of 8 or more characters)")

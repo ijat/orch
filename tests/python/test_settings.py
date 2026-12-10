@@ -72,6 +72,18 @@ class TestSetting(core.Base):
         with open(self.file(), encoding="utf-8") as fh:
             self.assertEqual(json.load(fh), {"memory_global_offered": "yes"})
 
+    def test_artifact_autoprune_defaults_on_and_takes_on_off(self):
+        self.assertEqual(self.ok("setting", "get", "artifact_autoprune")[0], "on\n")
+        self.ok("setting", "set", "artifact_autoprune", "off")
+        self.assertEqual(self.ok("setting", "get", "artifact_autoprune")[0], "off\n")
+        self.assertIn("must be one of: on | off", self.refuse(1, "setting", "set", "artifact_autoprune", "maybe"))
+
+    def test_session_tracking_defaults_on_and_takes_on_off(self):
+        self.assertEqual(self.ok("setting", "get", "session_tracking")[0], "on\n")
+        self.ok("setting", "set", "session_tracking", "off")
+        self.assertEqual(self.ok("setting", "get", "session_tracking")[0], "off\n")
+        self.assertIn("must be one of: on | off", self.refuse(1, "setting", "set", "session_tracking", "maybe"))
+
     def stored(self):
         with open(self.file(), encoding="utf-8") as fh:
             return json.load(fh)

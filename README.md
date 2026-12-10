@@ -100,10 +100,20 @@ Say **"orchestrate this"** and describe the work. Claude asks which mode to run:
 | **Lite** | small, low-risk tasks | one agent | the same agent |
 | **Program** | work you ask to plan in milestones, or whose later steps wait on earlier results | a roadmap, then a plan per milestone | implementer agents |
 
-In every mode you approve the plan, and review runs before the merge.
+In every mode you approve the plan, and review runs before the merge. In a new or empty repo, orch first offers
+to set up its agent files (`/orch:init`: a short `CLAUDE.md`, `docs/STATE.md`, `docs/DECISIONS.md` and the project's
+checks); `/orch:init` also audits an existing setup.
 
 **Pick work back up** by opening a session in the repo (or its worktree) and saying "resume" or "continue".
-If one task is clearly yours it resumes; if there are several, Claude asks which.
+If one task is clearly yours it resumes; if there are several, Claude asks which. With no task, "resume" also finds
+an earlier terminal session of the repo that was not an orch task: if exactly one is recent (the last 24 hours) and
+not open in another terminal, Claude reads where it stood and carries on as a normal session, with no task and no
+agents; with several, older ones or one still open elsewhere, it asks which (or whether to start new).
+
+**Sessions that are not tasks.** orch records every terminal Claude Code session in a small file of its own (title,
+folder, your first and last prompt cut to 300 characters; headless `claude -p` runs are not recorded), so "resume", the
+pane and `orch sessions` can find them. Switch it off with `orch setting set session_tracking off` (or More › Session ›
+"Track all sessions" in the pane). Records idle for 60 days are removed at the next session start.
 
 ## 🪟 Watch and answer in a side pane
 
@@ -114,11 +124,16 @@ If one task is clearly yours it resumes; if there are several, Claude asks which
 The pane sits beside the chat and shows each task:
 - its goal, state, and progress through its steps;
 - the agents running now;
-- **Project agents** (turned on in More › Project agents): the project agents of this session and its repo, with
+- **Project agents** (the `Open project agents` setting in More › Project agents; works only in a session running in
+  Luneterm): the project agents of this session and its repo, with
   buttons to open, stop, release, adopt or start them. A stop or adopt that needs a clash check waits for it, and only
   your press on `Go ahead anyway` overrides a clash;
 - **Needs you**: the questions agents have parked, each option explained in plain words. Pick one and the
-  session carries on.
+  session carries on;
+- your other sessions in the repo that are not orch tasks, as folded cards badged `not orchestrated` (title, state, age; at most five, then `· N more`; all of them with `[all tasks]`). Every card
+  has **Hide**, and this session's own card has **Make it an orch task**, which asks the session to create a task from the work of this
+  conversation (between turns only). The other cards show `/resume <id>` to return to that conversation, or
+  `live in another terminal`.
 
 It opens by itself when you start a session in a repo with an active task. Its More tab holds the settings,
 including the "orch-ui" section for the optional mod that redraws the orchestrator's longer replies in a cleaner
@@ -132,16 +147,18 @@ More tab's **Session** section (`orch setting set <name> <value>` is the same th
 
 | Setting | Values (default first) | What it does |
 |---|---|---|
-| `fresh_resume` | `auto`, `suggest`, `off` | A session resumed at or above the size below with a cold cache (the prompt cache's recorded expiry, else the transcript idle for over an hour) starts fresh before your first prompt and runs `orch resume` on its task. `suggest` shows a button and a toast instead. |
+| `fresh_resume` | `auto`, `suggest`, `off` | A session resumed at or above the size below with a cold cache (the prompt cache's recorded expiry, else the transcript idle for over an hour) starts fresh before your first prompt and runs `orch resume` on its task; a session with no task is swapped the same way and told to run `orch resume --session <old id>`. `suggest` shows a button and a toast instead. |
 | `fresh_checkpoint` | `auto`, `suggest`, `off` | The orchestrator can ask for a fresh start at a checkpoint (the `fresh_when_idle` tool); the pane swaps when the turn ends. At a plan gate it only offers. `compact_when_idle` stays for smaller sessions or when this is off. |
-| `fresh_adhoc` | `on`, `off` | For a session with no task: a big one shows the button "Start fresh with my last messages" in the pane. Never automatic. |
+| `fresh_adhoc` | `on`, `off` | For a session with no task: a big one shows the button "Start fresh with my last messages" in the pane. Never automatic (a resume is `fresh_resume`'s). |
 | `fresh_threshold_k` | `250` (50 to 900; the pane cycles 150, 250, 400) | The context size, in thousands of tokens, that counts as big. |
 | `instructions` | `inject`, `file` | Where orch's rules come from (step 2 above). |
+| `session_tracking` | `on`, `off` | Whether orch records terminal sessions (see Use above). Off: nothing new is written and nothing is listed. |
 
 A fresh start inside a task carries none of your messages: the new conversation holds one note from orch that says
 what happened and tells Claude to run `orch resume <task>`, whose packet also lists any agent an earlier session left
-running, with the commits and uncommitted files in its worktree, so work is continued, not restarted. The button
-for a session with no task carries up to five of your last messages, marked as already handled.
+running, with the commits and uncommitted files in its worktree, so work is continued, not restarted. A fresh start for a
+session with no task (the button, or a resume) carries up to five of your last messages, marked as already handled, and
+tells Claude to run `orch resume --session <old id>` for the folder, the changes and the last reply.
 
 Prefer a browser? `orch dashboard --serve` serves a read-only page on `127.0.0.1:8765`.
 
@@ -209,11 +226,18 @@ Everything orch keeps is under `~/.claude/orch-data/`. Each task has its own fol
   status.md      where every role stands
   log.md         one line per event
   review.md      review findings and how each was resolved
+  security-review.md  security findings, when that review ran
   notes.md       working notes, measurements
   questions.md   questions waiting for you, and your answers
   journal.jsonl  every decision with its reason
   retro.md       what went well and what didn't
+  briefs/        what each agent was given
+  artifacts/     screenshots, builds and other large outputs (see `orch prune`)
 ```
+
+Beside the task folders, each repo keeps its lessons and a `follow-ups.md` of the findings that didn't hold up a merge.
+`~/.claude/orch-data/sessions/` holds one small JSON file per terminal session (readable by you only), and
+`logs/prune.jsonl` lists what `orch prune` erased.
 
 Set `ORCH_DATA` to move everything, or `ORCH_DIR` to move only the tasks.
 
@@ -221,9 +245,19 @@ Set `ORCH_DATA` to move everything, or `ORCH_DIR` to move only the tasks.
 
 The plugin's own CLI does the bookkeeping, one call per change:
 - **State:** `orch status`, `orch show`, `orch current`.
+- **Sessions:** `orch sessions` lists the recorded sessions that are not tasks (`--all`, `--days N`, `--json`; `hide` and
+  `unhide <id>`); `orch resume --session <id>` prints where one stood (folder, changes, your last messages, its last
+  reply), from its transcript, and writes nothing.
+- **Cleanup:** `orch prune` lists the `artifacts/` folders of finished tasks and what an erase would free, and erases nothing;
+  `orch prune --apply --task <repo>/<slug>` (repeatable) erases those tasks' artifacts. Every `.md` file stays, and
+  every other file goes. Before it deletes anything it checks the path, links and mount points, and it refuses on any
+  doubt. Once a day, at a session start, orch also erases the artifacts of tasks merged more than 30 days ago in the same
+  way (`orch setting set artifact_autoprune off` stops that).
 - **Pacing:** `orch usage`.
 - **Questions:** `orch ask` and `orch answer`.
 - **Merging:** `orch merge`.
+- **Settings and health:** `orch setting get|set <name>` (the same switches as the pane's More tab); `orch doctor`
+  checks orch's own setup and says how to fix each problem (`--fix` applies the safe fixes).
 - **Lessons and Claude's memory:** `orch lessons` keeps the short, checked lessons orch briefs carry (`add`, `check`,
   `usage`, `audit`); `orch memory` lists (`audit`), backs up and empties (`clear`, `restore`) and switches off
   (`auto-off`, `auto-on`, `status`) Claude's auto-memory. Auto-memory decides nothing in a task. The `/orch:memory`
@@ -238,6 +272,8 @@ The plugin's own CLI does the bookkeeping, one call per change:
   sessions running in Luneterm. Before a merge, a forced stop, a `forget` or an adoption, orch asks the sessions that
   could be hurt (`orch project-agents check ask`); the action runs on a clear answer or on your own override, never on a
   reply. While it is on, `orch merge` needs such a check too (`--clash-check <id>`). `orch deps` remembers where a repo pins a dependency and tells you when that memory is stale.
+- **Agent docs out of your repos** (off by default; `orch docs enable`): CLAUDE.md, AGENTS.md, plans and notes live in a
+  private store and are linked into each checkout as `.agent/`, and git hooks keep them out of your commits.
 
 Agents use path-free commands that work out which task they are in by themselves: `orch plan --step 3`,
 `orch diff`, `orch append notes`, `orch write review`, `orch findings`. `orch --help` lists everything.
@@ -248,9 +284,9 @@ On large repositories, orch can use [orch-index](https://github.com/ijat/orch-in
 C/C++, Rust, JS/TS and C#. With it, the lookup helper answers "where is this defined" and "who calls this" in one
 query instead of many text searches. It's optional: without it, lookups fall back to `git grep` and `rg`.
 
-orch installs a pinned, checksum-verified release on macOS and Linux the first time it plans in a repo that has
-code in one of those languages. Set `ORCH_INDEX_AUTOINSTALL=0` to stop that, or put your own binary on `PATH`.
-Windows users download the release zip by hand.
+orch installs a pinned, checksum-verified release the first time it plans in a repo that has code in one of those
+languages, on macOS, Linux and Windows (under Git Bash). It uses the binary bundled with the plugin when there is one,
+and downloads the release otherwise. Set `ORCH_INDEX_AUTOINSTALL=0` to stop that, or put your own binary on `PATH`.
 
 ## 🤝 Contributing
 

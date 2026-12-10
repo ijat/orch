@@ -11,6 +11,8 @@ from .paths import orch_root, read_repo_json, root_commits, task_names, tilde
 
 STALE_DAYS = 7  # the same line as ACTIVE.md's STALE>7d
 MAX_OTHERS = 20
+MAX_SESSIONS = 5
+SESSION_RECENT_SECONDS = 24 * 3600   # a lone non-task session this recent is offered as `resume-session`
 
 
 def git_root(cwd):
@@ -85,6 +87,26 @@ def row(h):
     return head + ("  [%s]" % ", ".join(tags) if tags else "")
 
 
+def decide_session(rows, now):
+    """(action, session id) for the non-task sessions of this directory (D9): exactly one, not live and active in the last
+    24 hours -> `resume-session`; any other non-empty set (several, older, or live in another terminal) -> `ask`."""
+    from . import sessions as ss
+    if not rows:
+        return "none", None
+    only = rows[0] if len(rows) == 1 else None
+    if only is not None and not only["live"]:
+        at = ss._epoch(only.get("last_active"))
+        if at is not None and now - at <= SESSION_RECENT_SECONDS:
+            return "resume-session", only["id"]
+    return "ask", None
+
+
+def session_row(r, now):
+    from . import sessions as ss
+    label = " ".join(str(r.get("title") or r.get("first_prompt") or "").split())
+    return "  %s %s %s%s" % (r["id"][:8], ss.age_text(r, now), cli.clip(label, 60), " [live]" if r["live"] else "")
+
+
 def cmd_current(ns, extra):
     cwd = os.path.realpath(os.getcwd())
     root = git_root(cwd)
@@ -100,15 +122,32 @@ def cmd_current(ns, extra):
         (hits if how else others).append(item)
     hits.sort(key=lambda h: h["updated"], reverse=True)
     action, task = decide(hits)
+    sessions_here, session_id, now = [], None, datetime.datetime.now().timestamp()
+    if not task:   # a sure task match wins; the sessions are only read when there is none
+        from . import sessions as ss
+        sessions_here = ss.candidates(cwd, os.environ.get("CLAUDE_CODE_SESSION_ID"))
+        if sessions_here and action == "none":
+            kind, session_id = decide_session(sessions_here, now)
+            action = kind if kind == "ask" else action
     print("here: %s" % tilde(root or cwd))
-    print("action: %s" % ("resume %s" % task if task else action))
+    print("action: %s" % ("resume %s" % task if task else ("resume-session %s" % session_id if session_id else action)))
     if hits:
         print("tasks here:")
         for h in hits:
             print(row(h))
             print("    last: %s" % cli.clip(h["last"], 120))
+    if sessions_here:
+        print("sessions here (not orch tasks):")
+        for r in sessions_here[:MAX_SESSIONS]:
+            print(session_row(r, now))
+        if len(sessions_here) > MAX_SESSIONS:
+            print("  \u2026 (%d more)" % (len(sessions_here) - MAX_SESSIONS))
     if task:
         print("next: `orch resume %s`, then continue from it" % task)
+    elif session_id:
+        print("next: `orch resume --session %s`, then carry on as a normal session (it is not an orch task)" % session_id)
+    elif sessions_here and not hits:
+        print("next: ask the user which session to resume (`orch resume --session <id>` reads one), or whether to start new")
     elif action == "ask":
         held = [h["task"] for h in hits if h["state"] == "paused_user"]
         print("next: ask the user which task; none of these is certain enough to take over"

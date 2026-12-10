@@ -121,7 +121,24 @@ export type StatusTask = {
   error: string | null
 }
 
-export type StatusJson = { schema: 1; generated: string; cwd: string | null; tasks: StatusTask[] }
+// A terminal Claude Code session that drives no orch task (the session store; `orch status --json`). Absent on an orch
+// older than session tracking. `this_session` is null when the pane passed no session id.
+export type StatusSession = {
+  id: string
+  title: string | null
+  first_prompt: string | null
+  last_prompt: string | null
+  cwd: string | null
+  repo: string | null
+  live: boolean
+  ended: string | null
+  started: string | null
+  last_active: string | null
+  in_cwd: boolean | null
+  this_session: boolean | null
+}
+
+export type StatusJson = { schema: 1; generated: string; cwd: string | null; tasks: StatusTask[]; sessions?: StatusSession[] }
 
 // The part of `orch-index status --json` (schema 1) this mod reads. Missing data is null or absent.
 export type IndexStatus = {
@@ -308,9 +325,9 @@ export type PaData = {
 export type PaSettings = { mode: 'auto' | 'offer' | 'off' | null; max: number | null; idleMin: number | null }
 export type SettingName = 'project_agents' | 'project_agents_max' | 'project_agent_idle_min'
 
-// The More tab's Session section: the five settings (the value of each, null until a read gave one: a word, or the threshold in
+// The More tab's Session section: the six settings (the value of each, null until a read gave one: a word, or the threshold in
 // thousands of tokens), and why a fresh start happens (resume, a checkpoint, or the no-task button).
-export type FreshName = 'fresh_resume' | 'fresh_checkpoint' | 'fresh_adhoc' | 'fresh_threshold_k' | 'instructions'
+export type FreshName = 'fresh_resume' | 'fresh_checkpoint' | 'fresh_adhoc' | 'fresh_threshold_k' | 'instructions' | 'session_tracking'
 export type FreshSettings = Record<FreshName, string | number | null>
 export type FreshReason = 'resume' | 'checkpoint' | 'adhoc'
 

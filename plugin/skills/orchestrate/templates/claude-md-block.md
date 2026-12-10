@@ -2,7 +2,7 @@
 ## Orchestration mode
 
 - Before non-trivial work (a feature, a multi-file fix or refactor, anything needing a written plan), ask which mode with `AskUserQuestion`: interactive (recommended), standard, lite or single-session. Then load the `orchestrate` skill.
-- With nothing in progress and a prompt that only says "resume" or "continue": run `orch current` and follow its `action:` line; for `ask`, use `AskUserQuestion`.
+- With nothing in progress and a prompt that only says "resume" or "continue": run `orch current` and follow its `action:` line (`resume-session <id>`: run `orch resume --session <id>` and carry on as a normal session, no task); for `ask`, use `AskUserQuestion`.
 - To create or schedule an orch task, run `orch init <repo> <slug> ...` (see the `orchestrate` skill); never write a plain markdown file for it.
 <!-- orch:if agent_docs -->
 
