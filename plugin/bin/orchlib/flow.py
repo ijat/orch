@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import time
 
 from . import cli
@@ -238,6 +239,11 @@ def cmd_spawn(ns, extra):
     schema = jr.load_schema()
     from . import usage
     head = usage._wt_head(task_dir)      # the baseline of the first check-in's progress field; None when there is none
+    live = []
+    if code != 2:       # reads only; a STOP refuses first. check() itself passes over other roles and a --reused spawn
+        from . import livewriter
+        live = livewriter.check(task_dir, read_journal(task_dir), role, time.time(), reused=ns.reused)
+    live = [x[:120] for x in live[:5]]
     with TaskLock(task_dir):
         status = status_or_none(task_dir)
         program, auto_ms = program_of(status)
@@ -286,15 +292,22 @@ def cmd_spawn(ns, extra):
                                  + ([("agent_id", "=", ns.agent_id)] if ns.agent_id is not None else [])
                                  + ([("brief_mtime", ":=", json.dumps(brief_seen))] if brief_seen is not None else [])
                                  + ([("no_brief", "=", ns.no_brief.strip()[:200])] if ns.no_brief is not None and role in BRIEF_PREFIXES else [])
-                                 + ([("basis", "=", basis[:tiers.BASIS_CLIP])] if basis else [])))
+                                 + ([("basis", "=", basis[:tiers.BASIS_CLIP])] if basis else [])
+                                 + ([("live_writer", ":=", json.dumps(live))] if live else [])))
         text = "spawned %s (%s, %s)%s%s" % (role, ns.agent, ns.tier, " steps %s" % ",".join(str(s) for s in steps) if steps else "",
                                           ": " + note if note else "")
         log = cli.log_line(ts, "orchestrator", text)
         for _, data in out:
             jr.append(os.path.join(task_dir, "journal.jsonl"), data)
         cli.append_log(task_dir, log)
+        if live:
+            cli.append_log(task_dir, cli.log_line(ts, "orchestrator", "live writer: %s" % "; ".join(live)))
     if code != 0:
         warn_stderr("usage %s: %s" % (USAGE_STATES[code], usage_line))
+    if live:
+        warn = "live writer: %s" % "; ".join(live)
+        print(warn)
+        sys.stderr.write(warn + "\n")
     print("usage: %s" % usage_line)
     print(wait_status(task_dir))
     print("journal %s" % ", ".join(k for k, _ in out))
