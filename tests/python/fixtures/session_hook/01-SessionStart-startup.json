@@ -1,0 +1,24 @@
+{
+ "env": {
+  "CLAUDE_CODE_ENTRYPOINT": "cli",
+  "CLAUDE_PID": "6112"
+ },
+ "payload": {
+  "cwd": "/tmp/probe-cwd",
+  "hook_event_name": "SessionStart",
+  "model": "claude-haiku-5-5",
+  "session_id": "7088868b-2272-4a28-aad9-d9b3de8df811",
+  "source": "startup",
+  "transcript_path": "/home/test/.claude/projects/-tmp-probe-cwd/7088868b-2272-4a28-aad9-d9b3de8df811.jsonl"
+ },
+ "registry": {
+  "cwd": "/tmp/probe-cwd",
+  "entrypoint": "cli",
+  "kind": "interactive",
+  "name": "probe-cwd-43",
+  "pid": 6112,
+  "sessionId": "7088868b-2272-4a28-aad9-d9b3de8df811",
+  "startedAt": 1796878936314,
+  "status": "idle"
+ }
+}

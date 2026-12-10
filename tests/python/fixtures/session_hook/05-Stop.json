@@ -1,0 +1,31 @@
+{
+ "env": {
+  "CLAUDE_CODE_ENTRYPOINT": "cli",
+  "CLAUDE_PID": "6112"
+ },
+ "payload": {
+  "background_tasks": [],
+  "cwd": "/tmp/probe-cwd",
+  "effort": {
+   "level": "low"
+  },
+  "hook_event_name": "Stop",
+  "last_assistant_message": "beta",
+  "permission_mode": "auto",
+  "prompt_id": "eb0e6a66-7146-44ba-8d3e-00b7957de093",
+  "session_crons": [],
+  "session_id": "7088868b-2272-4a28-aad9-d9b3de8df811",
+  "stop_hook_active": false,
+  "transcript_path": "/home/test/.claude/projects/-tmp-probe-cwd/7088868b-2272-4a28-aad9-d9b3de8df811.jsonl"
+ },
+ "registry": {
+  "cwd": "/tmp/probe-cwd",
+  "entrypoint": "cli",
+  "kind": "interactive",
+  "name": "Alpha word request",
+  "pid": 6112,
+  "sessionId": "7088868b-2272-4a28-aad9-d9b3de8df811",
+  "startedAt": 1796878936314,
+  "status": "busy"
+ }
+}

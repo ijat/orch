@@ -1,0 +1,25 @@
+{
+ "env": {
+  "CLAUDE_CODE_ENTRYPOINT": "cli",
+  "CLAUDE_PID": "6112"
+ },
+ "payload": {
+  "cwd": "/tmp/probe-cwd",
+  "hook_event_name": "UserPromptSubmit",
+  "permission_mode": "auto",
+  "prompt": "Say the word delta",
+  "prompt_id": "04e36d3f-bb05-4a4a-816f-77a84484c699",
+  "session_id": "7088868b-2272-4a28-aad9-d9b3de8df811",
+  "transcript_path": "/home/test/.claude/projects/-tmp-probe-cwd/7088868b-2272-4a28-aad9-d9b3de8df811.jsonl"
+ },
+ "registry": {
+  "cwd": "/tmp/probe-cwd",
+  "entrypoint": "cli",
+  "kind": "interactive",
+  "name": "Alpha word request",
+  "pid": 6112,
+  "sessionId": "7088868b-2272-4a28-aad9-d9b3de8df811",
+  "startedAt": 1796878936314,
+  "status": "busy"
+ }
+}
