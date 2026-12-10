@@ -250,9 +250,10 @@ the reading before each spawn (`orch spawn` has no override flag: for a `STOP` t
    An implementer whose previous pass did not return `done` also gets a live-writer check (not `--reused`); `live writer: …` in
    the output means that pass may still be writing in the worktree. Don't send the Agent call yet: wait for the earlier agent's
    notice, or stop it (`TaskStop` with its task id, else `SendMessage` it to checkpoint and stop), look at the worktree, then send
-   this spawn; never run `orch spawn` again for the same pass. If the earlier pass did the work, `orch return <role> --outcome done
-   --note "<earlier pass finished it>"` and don't send it; if the evidence is not a writer (your user's own shell), send it and
-   journal a `judgement`.
+   this spawn; never run `orch spawn` again for the same pass. That earlier agent's notice (a `TaskStop`'s too) is not this spawn's
+   finish: no `orch return` for it, only for this spawn, once its own agent finishes. If the earlier pass did the work, `orch return
+   <role> --outcome done` (it closes this unsent spawn) and journal a `judgement` saying so; don't send it. If the evidence is not
+   a writer (your user's own shell), send it and journal a `judgement`.
 2. **Spawn** the subagent in the background.
 3. **Notify, don't poll.** If `not armed`, start `orch -t <task> usage wait` with Bash `run_in_background`
    in the same turn, then wait; no `ScheduleWakeup` ticks while armed. "failed with exit code N" is its
