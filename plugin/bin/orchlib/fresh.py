@@ -15,7 +15,7 @@ import os
 from . import sessions
 from .paths import OrchError, require_write_allowed, write_atomic, writes_allowed
 
-BOUNDARIES = ("approved", "milestone", "ended", "started")
+BOUNDARIES = ("approved", "milestone-end", "ended", "started")
 OUTCOMES = ("swapped", "skipped", "offered", "expired")
 EXPIRY_SECS = 3 * 3600
 DONE_KEEP = 50
@@ -194,6 +194,16 @@ def next_line(sid):
                 "(%s, %s tokens): %s" % (boundary, size, tail))
     return ("next: a fresh start is due (%s, %s tokens): end your turn now and spawn nothing; "
             "orch-pane starts this session fresh and wakes you" % (boundary, size))
+
+
+def checkpoint_line(sid):
+    """What `orch checkpoint` prints when nothing is due and the session is at or over `fresh_threshold_k`: the agent's own
+    choice between a fresh start and a compaction. None when the size is unknown or below the bar."""
+    tokens = session_tokens(sid)
+    if tokens is None or tokens < _setting("fresh_threshold_k") * 1000:
+        return None
+    return ("next: this session is %s: call mcp__orch__fresh_when_idle (everything needed is in the task files) or "
+            "compact_when_idle with what to keep, then end the turn" % _k(tokens))
 
 
 # -- housekeeping --------------------------------------------------------------------------------------------

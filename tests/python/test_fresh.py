@@ -17,6 +17,7 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "plugin", "bin"))
 
+import test_core as core  # noqa: E402
 from orchlib import cli, fresh, sessions  # noqa: E402
 
 SID = "25e6a244-0b1c-4d2e-8f30-a1b2c3d4e5f6"
@@ -84,7 +85,7 @@ class TestMarker(Case):
             self.assertEqual(stat.S_IMODE(os.stat(os.path.join(folder, SID + ".json")).st_mode), 0o600)
 
     def test_a_milestone_key_and_a_newer_mark_replaces_the_pending_one(self):
-        self.assertEqual(fresh.mark(TASK, "milestone", milestone=2), TASK + ":milestone:M2")
+        self.assertEqual(fresh.mark(TASK, "milestone-end", milestone=2), TASK + ":milestone-end:M2")
         self.assertEqual(self.state()["due"]["milestone"], 2)
         fresh.mark(TASK, "ended")
         self.assertEqual(self.state()["due"]["key"], TASK + ":ended")
@@ -181,16 +182,16 @@ class TestNextLine(Case):
 
     def test_a_small_session_clears_the_marker_as_skipped(self):
         self.transcript([assistant({"input_tokens": 5, "cache_read_input_tokens": 99000, "cache_creation_input_tokens": 0})])
-        fresh.mark(TASK, "milestone", milestone=1)
+        fresh.mark(TASK, "milestone-end", milestone=1)
         self.assertIsNone(fresh.next_line(SID))
         self.assertIsNone(self.state()["due"])
-        self.assertEqual(self.state()["done"], [TASK + ":milestone:M1"])
+        self.assertEqual(self.state()["done"], [TASK + ":milestone-end:M1"])
 
     def test_a_big_session_is_told_once_marked_and_the_marker_stays(self):
         self.transcript([assistant(REAL_USAGE)])
-        fresh.mark(TASK, "milestone", milestone=1)
+        fresh.mark(TASK, "milestone-end", milestone=1)
         line = fresh.next_line(SID)
-        self.assertEqual(line, "next: a fresh start is due (milestone, 444K tokens): end your turn now and spawn nothing; "
+        self.assertEqual(line, "next: a fresh start is due (milestone-end, 444K tokens): end your turn now and spawn nothing; "
                                "orch-pane starts this session fresh and wakes you")
         self.assertTrue(self.state()["due"]["told"])
         self.assertEqual(fresh.next_line(SID), line)
@@ -218,7 +219,7 @@ class TestNextLine(Case):
 
     def test_suggest_and_off(self):
         self.transcript([assistant(REAL_USAGE)])
-        fresh.mark(TASK, "milestone", milestone=3)
+        fresh.mark(TASK, "milestone-end", milestone=3)
         self.setting(fresh_boundary="suggest")
         self.assertEqual(fresh.next_line(SID), "next: this session is 444K at a boundary; the user may start fresh from "
                                                "orch-pane; carry on")
@@ -282,6 +283,135 @@ class TestPrune(Case):
                               {"CLAUDE_CODE_ENTRYPOINT": "cli", "ORCH_NOW": NOW})
         self.assertIsNotNone(rec)
         self.assertEqual(os.listdir(folder), [])
+
+
+class TestBoundaries(core.Base):
+    """The four boundary commands mark once and print the `next:` line; `checkpoint` and `return` print it too."""
+
+    def setUp(self):
+        super().setUp()
+        self.claude = os.path.join(self.tmp, "claude")
+        self.env.update({"ORCH_CLAUDE_HOME": self.claude, "CLAUDE_CODE_SESSION_ID": SID})
+
+    def transcript(self, tokens):
+        folder = os.path.join(self.claude, "projects", "-scratch-proj")
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, SID + ".jsonl"), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(assistant({"input_tokens": 1, "cache_read_input_tokens": tokens - 1, "cache_creation_input_tokens": 0}) + "\n")
+
+    def state(self):
+        path = os.path.join(self.root, ".sessions", "fresh-due", SID + ".json")
+        if not os.path.exists(path):
+            return None
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def due(self):
+        state = self.state()
+        return state and state["due"] and state["due"]["key"]
+
+    def to_gate(self):
+        self.init()
+        self.ok("set", "task_state=awaiting_approval", "-t", TASK)
+
+    def test_init_marks_started_and_a_big_session_is_told(self):
+        self.transcript(300000)
+        out, _ = self.ok("init", "myapp", "add-login", "--repo-path", "/home/u/Projects/myapp", "--base", "main",
+                         "--request", "Add a login page")
+        self.assertEqual(self.due(), TASK + ":started")
+        self.assertEqual(out.splitlines()[-1], "next: a fresh start is due (started, 300K tokens): end your turn now and "
+                                              "spawn nothing; orch-pane starts this session fresh and wakes you")
+        self.assertTrue(self.state()["due"]["told"])
+
+    def test_a_small_session_clears_the_marker_and_prints_nothing(self):
+        self.transcript(40000)
+        self.to_gate()
+        out, _ = self.ok("set", "task_state=implementing", "-t", TASK)
+        self.assertEqual(out, "set: task_state=implementing\n")
+        self.assertEqual(self.state()["due"], None)
+        self.assertEqual(self.state()["done"], [TASK + ":started", TASK + ":approved"])
+
+    def test_approval_marks_once_a_revision_does_not(self):
+        self.transcript(300000)
+        self.to_gate()
+        self.ok("set", "task_state=planning", "-t", TASK)           # the revision gate
+        self.assertEqual(self.due(), TASK + ":started")
+        self.ok("set", "task_state=awaiting_approval", "-t", TASK)
+        out, _ = self.ok("set", "task_state=implementing", "-t", TASK)
+        self.assertEqual(self.due(), TASK + ":approved")
+        self.assertTrue(out.splitlines()[-1].startswith("next: after any reply you owe the user, end your turn"), out)
+        self.ok("set", "task_state=reviewing", "-t", TASK)           # not from awaiting_approval
+        self.assertEqual(self.state()["due"]["boundary"], "approved")
+
+    def test_approval_in_a_program_carries_the_milestone_and_works_through_journal(self):
+        self.transcript(300000)
+        self.init()
+        self.ok("set", "shape=roadmap", "milestone=M2", "task_state=awaiting_approval", "-t", TASK)
+        self.ok("set", "task_state=implementing", "-t", TASK)
+        self.assertEqual(self.due(), TASK + ":approved:M2")
+
+    def test_journal_set_approval_and_milestone_end(self):
+        self.transcript(300000)
+        self.init()
+        self.ok("set", "shape=roadmap", "milestone=M1", "task_state=awaiting_approval", "-t", TASK)
+        self.ok("journal", "milestone_start", "milestone:=1", "--set", "task_state=implementing", "-t", TASK)
+        self.assertEqual(self.due(), TASK + ":approved:M1")
+        out, _ = self.ok("journal", "milestone_end", "milestone:=1", "outcome=done", "-t", TASK)
+        self.assertEqual(self.due(), TASK + ":milestone-end:M1")
+        self.assertIn("(milestone-end, 300K tokens)", out.splitlines()[-1])
+        self.ok("journal", "milestone_end", "milestone:=1", "outcome=done", "-t", TASK)     # again: marked again only if not done
+        self.assertEqual(self.due(), TASK + ":milestone-end:M1")
+
+    def test_end_marks_ended_without_a_wake_promise(self):
+        self.transcript(300000)
+        self.init()
+        out, _ = self.ok("end", "merged", "--force", "-t", TASK)
+        self.assertEqual(self.due(), TASK + ":ended")
+        self.assertTrue(out.splitlines()[-1].startswith("next: after any reply you owe the user"), out)
+        self.assertNotIn("wakes you", out.splitlines()[-1])
+
+    def test_no_session_marks_nothing_and_off_marks_nothing(self):
+        self.transcript(300000)
+        out, _ = self.ok("init", "myapp", "add-login", "--repo-path", "/home/u/Projects/myapp", "--base", "main",
+                         "--request", "x", env={"CLAUDE_CODE_SESSION_ID": ""})
+        self.assertNotIn("next:", out)
+        self.assertIsNone(self.state())
+        with open(os.path.join(self.root, ".orch-settings.json"), "w", encoding="utf-8", newline="\n") as fh:
+            json.dump({"fresh_boundary": "off"}, fh)
+        self.ok("set", "task_state=awaiting_approval", "-t", TASK)
+        out, _ = self.ok("set", "task_state=implementing", "-t", TASK)
+        self.assertNotIn("next:", out)
+        self.assertIsNone(self.state())
+
+    def test_a_failure_in_fresh_changes_neither_the_exit_code_nor_the_output(self):
+        self.init()
+        self.ok("set", "task_state=awaiting_approval", "-t", TASK)
+        with mock.patch.object(fresh, "mark", side_effect=RuntimeError("disk full")):
+            rc, out, err = self.run_orch("set", "task_state=implementing", "-t", TASK)
+        self.assertEqual((rc, out), (0, "set: task_state=implementing\n"))
+        self.assertEqual(err, "warning: fresh start: disk full\n")
+
+    def test_return_and_checkpoint_print_a_pending_line(self):
+        self.transcript(300000)
+        self.to_gate()
+        self.ok("set", "task_state=implementing", "-t", TASK)
+        self.assertEqual(self.due(), TASK + ":approved")
+        out, _ = self.ok("checkpoint", "-t", TASK)
+        self.assertTrue(out.splitlines()[-1].startswith("next: after any reply you owe the user"), out)
+        rc, out, _ = self.run_orch("return", "implementer", "--outcome", "done", "-t", TASK)
+        self.assertEqual(rc, 0)
+        self.assertTrue(out.splitlines()[-1].startswith("next: after any reply you owe the user"), out)
+
+    def test_checkpoint_with_nothing_due_prints_the_size_line_over_the_checkpoint_bar(self):
+        self.init(env={"CLAUDE_CODE_SESSION_ID": ""})
+        self.transcript(300000)
+        out, _ = self.ok("checkpoint", "-t", TASK)
+        self.assertEqual(out.splitlines()[-1], "next: this session is 300K: call mcp__orch__fresh_when_idle (everything needed "
+                                              "is in the task files) or compact_when_idle with what to keep, then end the turn")
+        self.transcript(200000)
+        self.assertNotIn("next:", self.ok("checkpoint", "-t", TASK)[0])
+        self.transcript(300000)
+        self.assertNotIn("next:", self.ok("checkpoint", "-t", TASK, env={"CLAUDE_CODE_SESSION_ID": ""})[0])
 
 
 if __name__ == "__main__":

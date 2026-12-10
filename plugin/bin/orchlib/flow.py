@@ -475,6 +475,7 @@ def cmd_return(ns, extra):
                 print("no contract-check block in notes.md for step %s" % s)
         elif not blocks:
             print("no contract-check block in notes.md")
+    cli.fresh_tell()    # the idle point after a busy wait is announced (D8)
     return 0
 
 
@@ -670,8 +671,11 @@ def cmd_end(ns, extra):
         cli.append_log(task_dir, cli.log_line(ts, "orchestrator", "task ended: %s" % outcome))
     if changed:
         refresh_index(warn_stderr)
+    marked = cli.fresh_mark("%s/%s" % (repo, slug), "ended")
     for line in digest(task_dir, outcome, rounds, final if status is not None else "no status.md"):
         print(line)
+    if marked:
+        cli.fresh_tell()
     return 0
 
 
