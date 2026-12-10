@@ -11,11 +11,12 @@ import {
   pageCount, pickCurrent, pickedLabel, staleQuestion, togglePick, isChosen, isMulti, needsHoldRow, openListOf, skipFor,
   COMPACT_TOOL_FULL, COMPACT_WAKE_TEXT, busyReason,
   FRESH_TOOL_FULL, FRESH_WAKE_TEXT, freshMode, lastTalkAt, freshStepKey, lastUserTexts, seedText, NO_FRESH,
+  BOUNDARY_CARRY_ON, boundaryWake, freshThreshold, parseFreshDue,
   PROMOTE_TEXT, SESSIONS_SHOWN, splitSessions,
   CHANGE_WAKE_TEXT, asksBecause, changeAnswerOf, changeArgv, changeEffects, differs, kindOf, listWindow, navList, paneVisibility, sendPairs,
   sentEntry, staleChange, isLastToAsk,
 } from '../hooks/pane/lib'
-import type { ItemState, MdLine } from '../hooks/pane/lib'
+import type { FreshDue, ItemState, MdLine } from '../hooks/pane/lib'
 import type { DoctorReport, Draft, IndexStatus, StatusQuestion, StatusRole, StatusSession, StatusTask } from '../types'
 
 const NOW = Date.parse('2026-10-29T10:30Z')
@@ -112,6 +113,9 @@ type World = {
   // The Session settings (fresh start, instructions): the CLI's stored values (defaults as the CLI's), every `setting get|set` of
   // them in `freshRuns` (not in `settingRuns`), and whether a `set` fails.
   fresh: Record<string, string>; freshRuns: string[][]; freshRefuses?: boolean
+  // `orch fresh status|done` (the boundary marker): what `status --json` reports as due, every call from `fresh` on, and whether
+  // they fail. A `done` of the due key clears it.
+  freshDue: Record<string, unknown> | null; freshCli: string[][]; freshCliFails?: boolean
   // `orch sessions hide|unhide` runs (argv) and what they answer (the Hide of a session card).
   sessionRuns: string[][]; sessionHide: Ran
   paSetRefuses?: boolean; paOnSet?: (name: string, value: string) => void; paSettingHang?: Promise<unknown>
@@ -154,7 +158,8 @@ function world(on: On, result: Ran = { exitCode: 0, stdout: OUTPUT, stderr: '' }
     doctorRuns: [], doctor: { exitCode: 0, stdout: '', stderr: '' }, doctorFixed: { exitCode: 0, stdout: '', stderr: '' },
     files: new Set(['/home/u/.claude/orch-data/bin/orch-index', 'C:/home/u/.claude/orch-data/bin/orch-index.exe']), uname: 'Darwin arm64\n',
     paRuns: [], paFull: [], gitRuns: [], gitOut: '/proj/.git\n',
-    fresh: { fresh_resume: 'auto', fresh_checkpoint: 'auto', fresh_adhoc: 'on', fresh_threshold_k: '250', instructions: 'inject', session_tracking: 'on' }, freshRuns: [],
+    fresh: { fresh_resume: 'auto', fresh_checkpoint: 'auto', fresh_adhoc: 'on', fresh_threshold_k: '250', fresh_boundary: 'auto', fresh_boundary_k: '100', instructions: 'inject', session_tracking: 'on' }, freshRuns: [],
+    freshDue: null, freshCli: [],
     sessionRuns: [], sessionHide: { exitCode: 0, stdout: 'x\n', stderr: '' },
   }
   mock.env(on, env)
@@ -255,6 +260,17 @@ function world(on: On, result: Ran = { exitCode: 0, stdout: OUTPUT, stderr: '' }
     if (e.argv.includes('sessions') && e.argv.includes('hide')) {
       w.sessionRuns.push([...e.argv])
       return { value: { ...w.sessionHide, isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    const fresh = e.argv.indexOf('fresh')
+    if (fresh >= 0 && ['status', 'done'].includes(e.argv[fresh + 1] ?? '')) {
+      const args = e.argv.slice(fresh)
+      w.freshCli.push(args)
+      if (w.freshCliFails) return out({ exitCode: 1, stdout: '', stderr: 'orch: fresh failed\n' })
+      if (args[1] === 'done') {
+        if (w.freshDue && w.freshDue.key === args[2]) w.freshDue = null
+        return out({ exitCode: 0, stdout: `done: ${args[2]}\n`, stderr: '' })
+      }
+      return out({ exitCode: 0, stdout: JSON.stringify({ session: null, due: w.freshDue, tokens: null, bar: 100000 }), stderr: '' })
     }
     if (e.argv.includes('setting') && /^(fresh_|instructions$|session_tracking$)/.test(e.argv[e.argv.indexOf('setting') + 2] ?? '')) {
       const [verb, name, value] = e.argv.slice(e.argv.indexOf('setting') + 1)
@@ -4797,7 +4813,7 @@ test('More: the three Project agents rows show the settings; each press runs `se
   await ui.unmount()
 })
 
-test('More: the six Session rows show the settings; each press runs `setting set` with the next value', async ($, on) => {
+test('More: the eight Session rows show the settings; each press runs `setting set` with the next value', async ($, on) => {
   const { w, clock } = paWorld(on)
   await start($, clock)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
@@ -4830,7 +4846,16 @@ test('More: the six Session rows show the settings; each press runs `setting set
   await ui.press({ key: 'fresh-set:tracking' })                // on -> off
   expect(sets().at(-1)!.slice(-3)).toEqual(['set', 'session_tracking', 'off'])
   expect(await buttonText(ui, 'fresh-set:tracking')).toBe('Track all sessions: off')
-  expect(w.fresh).toEqual({ fresh_resume: 'suggest', fresh_checkpoint: 'off', fresh_adhoc: 'off', fresh_threshold_k: '150', instructions: 'file', session_tracking: 'off' })
+  expect(await buttonText(ui, 'fresh-set:boundary')).toBe('Fresh start at task boundaries: auto')
+  expect(await buttonText(ui, 'fresh-set:boundary-k')).toBe('Big at a boundary from: 100K tokens')
+  await ui.press({ key: 'fresh-set:boundary' })                // auto -> off
+  expect(sets().at(-1)!.slice(-3)).toEqual(['set', 'fresh_boundary', 'off'])
+  await ui.press({ key: 'fresh-set:boundary-k' })              // 100 -> 150
+  expect(sets().at(-1)!.slice(-3)).toEqual(['set', 'fresh_boundary_k', '150'])
+  expect(await buttonText(ui, 'fresh-set:boundary-k')).toBe('Big at a boundary from: 150K tokens')
+  expect(w.fresh).toEqual({
+    fresh_resume: 'suggest', fresh_checkpoint: 'off', fresh_adhoc: 'off', fresh_threshold_k: '150', fresh_boundary: 'off', fresh_boundary_k: '150', instructions: 'file', session_tracking: 'off',
+  })
   await ui.unmount()
 })
 
@@ -5428,6 +5453,149 @@ test('fresh at a checkpoint still needs a task, and the no-task button still ref
   const none = await freshPane($, on, [OTHER])
   expect(await askFresh($)).toMatch(/^off: this session drives no orch task\./)
   expect(none.env.loads).toHaveLength(0)
+})
+
+// -- fresh start at a task boundary (orch fresh) ---------------------------------------------------------------
+
+const due = (boundary: string, over: Record<string, unknown> = {}) =>
+  ({ key: `app/build:${boundary}`, task: 'app/build', boundary, milestone: null, at: '2026-10-29T10:29:00Z', told: false, ...over })
+// The pane with a boundary marker due; a resume never swaps here (its own setting off).
+async function boundaryPane($: Engine, on: On, tasks: object[], marker: Record<string, unknown> | null, f: Partial<FreshEnv> & { settings?: Record<string, string> } = {}) {
+  const got = await freshPane($, on, tasks, { ...f, settings: { fresh_resume: 'off', ...(f.settings ?? {}) } })
+  got.w.freshDue = marker
+  return got
+}
+const freshCalls = (w: World, verb: string) => w.freshCli.filter(a => a[1] === verb)
+const doneOf = (w: World) => freshCalls(w, 'done').map(a => a.slice(2))
+
+test('boundary: the wake after a swap resumes the task, none after a task ended; the ended seed names retro.md, carries nothing', () => {
+  expect(boundaryWake(due('approved') as FreshDue)).toBe(FRESH_WAKE_TEXT('app/build'))
+  expect(boundaryWake(due('started') as FreshDue)).toBe(FRESH_WAKE_TEXT('app/build'))
+  expect(boundaryWake(due('milestone-end', { milestone: 2 }) as FreshDue)).toBe(FRESH_WAKE_TEXT('app/build'))
+  expect(boundaryWake(due('ended') as FreshDue)).toBeNull()
+  const ended = seedText({ oldId: 's', tokens: 150000, reason: 'boundary', task: 'app/build', last: ['one'], ended: true })
+  expect(ended).toBe([
+    'orch started this conversation fresh to save tokens: the previous one (session s, 150K tokens, left at a task boundary) is kept; `/resume s` returns to it.',
+    'The task app/build ended: nothing of it is left to do; its digest is in its retro.md, in the task\'s folder.',
+  ].join('\n\n'))
+  expect(parseFreshDue(JSON.stringify({ due: due('ended', { told: true }) }))).toEqual(due('ended', { told: true }) as FreshDue)
+  expect(parseFreshDue('{"due": null}')).toBeNull()
+  expect(parseFreshDue('{"due": {"key": "k", "task": "t", "boundary": "other"}}')).toBeUndefined()
+  expect(parseFreshDue('not json')).toBeUndefined()
+  expect(freshThreshold({ ...NO_FRESH }, 'boundary')).toBe(100000)
+  expect(freshThreshold({ ...NO_FRESH, fresh_boundary_k: 150, fresh_threshold_k: 400 }, 'boundary')).toBe(150000)
+  expect(freshMode('boundary', { ...NO_FRESH, fresh_boundary: 'suggest' }, false)).toBe('suggest')
+  expect(BOUNDARY_CARRY_ON(51400)).toBe('orch-pane: no fresh start was needed (51K tokens); carry on')
+})
+
+test('boundary: due, big and idle: the turn end swaps with the task\'s seed, no messages and no step key', async ($, on) => {
+  const { env, clock, w, store } = await boundaryPane($, on, [FRESH_TASK], due('approved'))
+  await endTurn($, clock)
+  expect(freshCalls(w, 'status')).toEqual([['fresh', 'status', '--json', '--session', 'sess-A']])
+  expect(env.loads).toHaveLength(1)
+  const text = env.loads[0]![0]!.text
+  expect(text).toContain('(session sess-A, 300K tokens, left at a task boundary)')
+  expect(text.endsWith('First run `orch resume app/build` and continue from its packet.')).toBe(true)
+  expect(text).not.toContain('second ask')
+  expect(store.get('fresh:app/build:2')).toBeUndefined()
+  // The kit refuses every load (see freshPane): a refused swap is not tried again; the agent, not told, gets no wake.
+  expect(doneOf(w)).toEqual([['app/build:approved', '--outcome', 'offered', '--session', 'sess-A']])
+  expect(w.wakes).toEqual([])
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(1)
+})
+
+test('boundary: a refused swap wakes an agent told to end its turn, once', async ($, on) => {
+  const { env, clock, w } = await boundaryPane($, on, [FRESH_TASK], due('started', { told: true }))
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(1)
+  expect(w.wakes).toEqual(['orch-pane: no fresh start now (the fresh start was refused); carry on'])
+  await endTurn($, clock)
+  expect(w.wakes).toHaveLength(1)
+})
+
+test('boundary: busy keeps the marker; the next idle turn end swaps', async ($, on) => {
+  const { env, clock, w } = await boundaryPane($, on, [{ ...PROGRAM, this_session: true }], due('milestone-end', { milestone: 2 }))
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(0)
+  expect(doneOf(w)).toEqual([])
+  expect(w.freshDue).not.toBeNull()
+  w.result = { exitCode: 0, stdout: output(FRESH_TASK), stderr: '' }
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(1)
+  expect(env.loads[0]![0]!.text).toContain('left at a task boundary')
+})
+
+test('boundary: a small session clears the marker; a told agent is woken to carry on, an untold one is not', async ($, on) => {
+  const { env, clock, w } = await boundaryPane($, on, [FRESH_TASK], due('approved', { told: true }), { tokens: 60000 })
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(0)
+  expect(doneOf(w)).toEqual([['app/build:approved', '--outcome', 'skipped', '--session', 'sess-A']])
+  expect(w.wakes).toEqual(['orch-pane: no fresh start was needed (60K tokens); carry on'])
+  w.freshDue = due('started')
+  await endTurn($, clock)
+  expect(doneOf(w)).toHaveLength(2)
+  expect(w.wakes).toHaveLength(1)
+})
+
+test('boundary: a task that ended swaps with the retro.md seed, no carried messages, and no wake', async ($, on) => {
+  const { env, clock, w } = await boundaryPane($, on, [{ ...FRESH_TASK, state: 'done' }], due('ended'))
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(1)
+  const text = env.loads[0]![0]!.text
+  expect(text).toContain('The task app/build ended')
+  expect(text).toContain('retro.md')
+  expect(text).toContain('`/resume sess-A`')
+  expect(text).not.toContain('orch resume')
+  expect(text).not.toContain('second ask')
+  expect(w.wakes).toEqual([])
+})
+
+test('boundary: a task waiting at a gate keeps the marker and offers nothing', async ($, on) => {
+  const { env, clock, ui, w } = await boundaryPane($, on, [{ ...FRESH_TASK, state: 'awaiting_approval' }], due('started', { told: true }))
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(0)
+  expect(doneOf(w)).toEqual([])
+  expect(w.wakes).toEqual([])
+  expect(await buttonText(ui, 'fresh-start')).toBeUndefined()
+})
+
+test('boundary, suggest: offers once, clears the marker, wakes a told agent', async ($, on) => {
+  const { env, clock, ui, w } = await boundaryPane($, on, [FRESH_TASK], due('approved', { told: true }), { settings: { fresh_boundary: 'suggest' } })
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(0)
+  expect(await buttonText(ui, 'fresh-start')).toBe('Start fresh with my last messages')
+  expect(doneOf(w)).toEqual([['app/build:approved', '--outcome', 'offered', '--session', 'sess-A']])
+  expect(w.wakes).toEqual(['orch-pane: no fresh start now (the setting is suggest; the user was offered one); carry on'])
+  const toasts = w.toasts.length
+  await endTurn($, clock)
+  expect(w.toasts.length).toBe(toasts)
+  expect(w.wakes).toHaveLength(1)
+})
+
+test('boundary: a compaction that ran this turn defers the marker to the next turn end', async ($, on) => {
+  const { env, clock, w } = await boundaryPane($, on, [FRESH_TASK], due('approved'))
+  await askCompact($)
+  await endTurn($, clock)
+  expect(w.compacts).toHaveLength(1)
+  expect(freshCalls(w, 'status')).toEqual([])
+  expect(env.loads).toHaveLength(0)
+  await endTurn($, clock)
+  expect(freshCalls(w, 'status')).toHaveLength(1)
+  expect(env.loads).toHaveLength(1)
+})
+
+test('boundary: a session that never drove a task runs no `orch fresh`; a failing `orch fresh` does nothing', async ($, on) => {
+  const none = await boundaryPane($, on, [OTHER], due('approved'))
+  await endTurn($, none.clock)
+  await endTurn($, none.clock)
+  expect(none.w.freshCli).toEqual([])
+  none.w.result = { exitCode: 0, stdout: output(FRESH_TASK), stderr: '' }
+  none.w.freshCliFails = true
+  await endTurn($, none.clock)                 // this turn's status read shows the task (D10), then `orch fresh` fails
+  expect(freshCalls(none.w, 'status')).toHaveLength(1)
+  expect(none.env.loads).toHaveLength(0)
+  expect(none.w.wakes).toEqual([])
 })
 
 // -- sessions that are not orch tasks (cards) ---------------------------------------------------------------
