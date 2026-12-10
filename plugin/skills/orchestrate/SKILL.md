@@ -247,6 +247,12 @@ the reading before each spawn (`orch spawn` has no override flag: for a `STOP` t
    and a lite task's implementer is not checked (LITE.md). `--no-brief "<why>"` is only for when `orch brief` cannot be used
    (§ The `orch` CLI, old-format tasks).
    `WARN`/`STALE`/`UNKNOWN` warn once: act on it. It also prints `usage wait: armed (pid N)` or `not armed`.
+   An implementer whose previous pass did not return `done` also gets a live-writer check (not `--reused`); `live writer: …` in
+   the output means that pass may still be writing in the worktree. Don't send the Agent call yet: wait for the earlier agent's
+   notice, or stop it (`TaskStop` with its task id, else `SendMessage` it to checkpoint and stop), look at the worktree, then send
+   this spawn; never run `orch spawn` again for the same pass. If the earlier pass did the work, `orch return <role> --outcome done
+   --note "<earlier pass finished it>"` and don't send it; if the evidence is not a writer (your user's own shell), send it and
+   journal a `judgement`.
 2. **Spawn** the subagent in the background.
 3. **Notify, don't poll.** If `not armed`, start `orch -t <task> usage wait` with Bash `run_in_background`
    in the same turn, then wait; no `ScheduleWakeup` ticks while armed. "failed with exit code N" is its
@@ -288,7 +294,7 @@ the reading before each spawn (`orch spawn` has no override flag: for a `STOP` t
    row says. Run `orch return <role>`. If it refuses because the row is not final (`in_progress`), the role stopped
    without a checkpoint: read its files and `git -C <worktree> log -3 --stat`, then
    `orch return <role> --outcome done|stopped` by what landed, and go on (a `stopped` role is re-spawned from its
-   last checkpoint). It fires once per spawn and is not one of the 4 silence check-ins.
+   last checkpoint, after `orch spawn`, whose live-writer warning applies). It fires once per spawn and is not one of the 4 silence check-ins.
    **`final=job-ended` in the CHECKIN line** (`CHECKIN role=<r> silent_min=<n> interval=2 final=job-ended
    agent=<agent id> ...`): the role's background work ended or reported (a `Monitor` event or expiry too) <n> minutes
    ago and it slept through it. `SendMessage` that agent id `orch: your background work ended or reported at <time>;
