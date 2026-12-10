@@ -53,6 +53,9 @@ class Case(unittest.TestCase):
         for key in [k for k in os.environ if k in ("ORCH_DATA", "ORCH_NOW", "CLAUDE_CODE_SESSION_ID")]:
             del os.environ[key]
         self.clock = 0
+        stamp = os.path.join(self.root, ".cache", "prune-auto.stamp")      # a SessionStart would start the daily artifact prune: today's stamp says it ran
+        os.makedirs(os.path.dirname(stamp))
+        open(stamp, "w").close()
 
     def registry_path(self, pid):
         return os.path.join(self.claude, "sessions", "%d.json" % pid)
@@ -495,7 +498,7 @@ class TestCli(Case):
         self.assertEqual(self.files(), [A + ".json"])
 
     def test_a_malformed_settings_file_prints_nothing_from_the_hook(self):
-        os.makedirs(self.root)
+        os.makedirs(self.root, exist_ok=True)
         with open(os.path.join(self.root, ".orch-settings.json"), "w") as fh:
             fh.write("{broken")
         fx = fixture("01-SessionStart-startup")

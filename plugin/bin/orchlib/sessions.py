@@ -301,9 +301,16 @@ def upsert(payload, env=None):
 
 def run(stdin=None, env=None):
     """The hook: always returns 0, prints nothing."""
+    payload = None
     try:
-        upsert(json.loads((stdin or sys.stdin).read()), env)
+        payload = json.loads((stdin or sys.stdin).read())
+        upsert(payload, env)
     except BaseException:  # fail open
+        pass
+    try:
+        from . import prune     # the daily artifact prune starts from a SessionStart, detached (prune.auto_trigger)
+        prune.auto_trigger(payload, env)
+    except BaseException:
         pass
     return 0
 

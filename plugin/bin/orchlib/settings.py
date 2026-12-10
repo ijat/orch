@@ -51,6 +51,8 @@ SETTINGS = {
     "instructions": ("inject", ("inject", "file")),
     # Whether orch records every terminal session (orch hook session; orch sessions): one small file per session.
     "session_tracking": ("on", ("on", "off")),
+    # Whether the artifacts of merged tasks are erased 30 days after the task ended (orch prune --auto, started from a session start at most once a day; .md files stay).
+    "artifact_autoprune": ("on", ("on", "off")),
 }
 BAD_VALUE_EXITS_2 = ("project_agents", "project_agents_max", "project_agent_idle_min")
 

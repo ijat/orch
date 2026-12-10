@@ -479,9 +479,9 @@ def build_parser():
     p.add_argument("-t", "--task", dest="task", default=None, help="task dir or <repo>/<slug> under $ORCH_DIR")
     sub = p.add_subparsers(dest="command", metavar="COMMAND", parser_class=Parser)
 
-    def add(name, handler, help_text):
+    def add(name, handler, help_text, task_append=False):
         sp = sub.add_parser(name, help=help_text, allow_abbrev=False)
-        sp.add_argument("-t", "--task", dest="task_sub", default=argparse.SUPPRESS)
+        sp.add_argument("-t", "--task", dest="task_sub", default=argparse.SUPPRESS, action="append" if task_append else "store")
         HANDLERS[name] = handler
         if name not in COMMAND_ORDER:
             COMMAND_ORDER.append(name)
@@ -530,7 +530,7 @@ def build_parser():
     sp.add_argument("--as", dest="as_role", default=None)
 
     sp = add("show", cmd_show, "one-screen task view (no -t: active tasks)")
-    from . import brief, cont, current, dashboard, deps, doctor, docs, findings, flow, hook, instructions, lessons, memory, merge, migrate, project_agents, questions, resume, sessions, settings, statusjson, views  # here, not at the top: they import this module
+    from . import brief, cont, current, dashboard, deps, doctor, docs, findings, flow, hook, instructions, lessons, memory, merge, migrate, project_agents, prune, questions, resume, sessions, settings, statusjson, views  # here, not at the top: they import this module
     flow.register(add)
     merge.register(add)
     questions.register(add)
@@ -546,6 +546,7 @@ def build_parser():
     statusjson.register(add)
     settings.register(add)
     sessions.register(add)
+    prune.register(add)
     lessons.register(add)
     memory.register(add)
     doctor.register(add)
