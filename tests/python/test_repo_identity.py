@@ -287,6 +287,7 @@ class InitUsesIdentity(Fixture):
 
     def init(self, name, slug, repo):
         env = dict(os.environ, ORCH_DIR=self.tasks, ORCH_NO_INDEX="1")
+        env.pop("CLAUDE_CODE_SESSION_ID", None)     # `orch init` marks a fresh start for a session: ORCH_DIR gets only the tasks
         return subprocess.run([sys.executable, os.path.join(BIN, "orch"), "init", name, slug, "--repo-path", repo,
                                "--base", "main", "--request", "x"], env=env, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, encoding="utf-8", errors="replace")

@@ -299,8 +299,6 @@ def upsert(payload, env=None):
     _write(path, rec)
     if event == "SessionStart":
         prune(KEEP_DAYS, _epoch(at))
-        from . import fresh     # the fresh-start markers of sessions gone for a week
-        fresh.prune_files(now=_epoch(at))
     return rec
 
 
@@ -311,6 +309,12 @@ def run(stdin=None, env=None):
         payload = json.loads((stdin or sys.stdin).read())
         upsert(payload, env)
     except BaseException:  # fail open
+        pass
+    try:
+        if isinstance(payload, dict) and payload.get("hook_event_name") == "SessionStart":
+            from . import fresh     # the fresh-start markers of sessions gone for a week; whatever the tracking setting
+            fresh.prune_files(now=_now_epoch(env))
+    except BaseException:
         pass
     try:
         from . import prune     # the daily artifact prune starts from a SessionStart, detached (prune.auto_trigger)

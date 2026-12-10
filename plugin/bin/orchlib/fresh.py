@@ -108,10 +108,11 @@ def pending(sid):
     if due is None:
         return None
     if _expired(due):
-        try:
-            done(sid, due["key"], "expired")
-        except (OSError, OrchError):
-            pass
+        if writes_allowed():        # a development copy told nowhere to write only reads
+            try:
+                done(sid, due["key"], "expired")
+            except (OSError, OrchError):
+                pass
         return None
     return due
 
@@ -178,10 +179,11 @@ def next_line(sid):
         return None
     tokens = session_tokens(sid)
     if tokens is not None and tokens < bar_tokens():
-        done(sid, due["key"], "skipped")
+        if writes_allowed():
+            done(sid, due["key"], "skipped")
         return None
     state = _load(sid)
-    if state["due"] is not None and state["due"]["key"] == due["key"] and not state["due"].get("told"):
+    if writes_allowed() and state["due"] is not None and state["due"]["key"] == due["key"] and not state["due"].get("told"):
         state["due"]["told"] = True
         _save(sid, state)
     size = _k(tokens)
@@ -202,6 +204,9 @@ def checkpoint_line(sid):
     tokens = session_tokens(sid)
     if tokens is None or tokens < _setting("fresh_threshold_k") * 1000:
         return None
+    if _setting("fresh_checkpoint") == "off":       # fresh_when_idle would answer `off`: only the compaction is left
+        return ("next: this session is %s: call mcp__orch__compact_when_idle with what to keep if useful talk is not in the "
+                "task files, then end the turn" % _k(tokens))
     return ("next: this session is %s: call mcp__orch__fresh_when_idle (everything needed is in the task files) or "
             "compact_when_idle with what to keep, then end the turn" % _k(tokens))
 
@@ -210,6 +215,8 @@ def checkpoint_line(sid):
 
 def prune_files(days=PRUNE_DAYS, now=None):
     """Unlink the marker files not modified for `days` (regular `<uuid>.json` files directly in fresh-due/). Returns the count."""
+    if not writes_allowed():
+        return 0
     folder = _folder()
     now = sessions._now_epoch() if now is None else now
     gone = 0

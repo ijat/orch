@@ -519,8 +519,9 @@ and do none of it.
   Spawn nothing and start no work first: the pane swaps only when nothing runs, and wakes you once (not after the task's end).
   Then run `orch resume <repo>/<slug>` and continue from its packet. A `next:` line saying the user may start fresh (setting
   `suggest`), and a pane message saying no fresh start was needed: carry on.
-- **Never put a boundary command and `orch spawn` in one Bash call**, nor spawn in the same turn: a spawn is journaled before the
-  Agent call, so ending the turn between them would leave a recorded agent that never ran.
+- **Never put a boundary command and `orch spawn` in one Bash call**, and never spawn later in a turn where a boundary command
+  printed a `next:` line (end the turn instead): a spawn is journaled before the Agent call, so ending the turn between them
+  would leave a recorded agent that never ran. With no `next:` line nothing is pending: carry on and spawn as usual.
 - **Inside a milestone you choose, at a checkpoint** and only when no subagent runs and no spawn is in flight. A big session's
   `orch checkpoint` prints a `next:` line (size at or over `fresh_threshold_k`) asking for the choice:
   - everything you need is in the task files (`plan.md`, `notes.md`, `status.md`, `log.md`): call `fresh_when_idle` (no

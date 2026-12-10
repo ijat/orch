@@ -143,6 +143,21 @@ class TestMarker(Case):
         self.assertIsNone(self.state()["due"])
         self.assertEqual(self.state()["done"], [TASK + ":approved"])
 
+    def test_a_development_copy_told_nowhere_to_write_only_reads_the_marker(self):
+        self.transcript([assistant({"input_tokens": 10000})])
+        fresh.mark(TASK, "approved")
+        before = self.state()
+        with mock.patch.object(fresh, "writes_allowed", return_value=False):
+            self.assertIsNone(fresh.next_line(SID))                # small: would be cleared as skipped
+            with mock.patch.dict(os.environ, {"ORCH_NOW": "2026-12-10T15:00:01Z"}):
+                self.assertIsNone(fresh.pending(SID))              # expired: would be written as done
+            self.assertEqual(fresh.prune_files(now=sessions._epoch(NOW) + 30 * 86400), 0)
+        self.assertEqual(self.state(), before)
+        self.transcript([assistant({"input_tokens": 300000})])
+        with mock.patch.object(fresh, "writes_allowed", return_value=False):
+            self.assertTrue(fresh.next_line(SID).startswith("next:"))
+        self.assertFalse(self.state()["due"]["told"])
+
 
 class TestTokens(Case):
     def test_the_real_usage_row_gives_443966(self):
@@ -267,7 +282,7 @@ class TestPrune(Case):
         now = sessions._epoch(NOW)
         os.utime(os.path.join(folder, OTHER + ".json"), (now - 8 * 86400,) * 2)
         os.utime(os.path.join(folder, SID + ".json"), (now - 6 * 86400,) * 2)
-        open(os.path.join(folder, "notes.json"), "w").close()
+        open(os.path.join(folder, "notes.json"), "w", encoding="utf-8", newline="\n").close()
         self.assertEqual(fresh.prune_files(), 1)
         self.assertEqual(sorted(os.listdir(folder)), sorted(["notes.json", SID + ".json"]))
 
@@ -278,10 +293,22 @@ class TestPrune(Case):
         os.utime(os.path.join(folder, OTHER + ".json"), (now - 8 * 86400,) * 2)
         stamp = os.path.join(self.root, ".cache", "prune-auto.stamp")
         os.makedirs(os.path.dirname(stamp))
-        open(stamp, "w").close()
-        rec = sessions.upsert({"session_id": SID, "hook_event_name": "SessionStart", "source": "startup"},
-                              {"CLAUDE_CODE_ENTRYPOINT": "cli", "ORCH_NOW": NOW})
-        self.assertIsNotNone(rec)
+        open(stamp, "w", encoding="utf-8", newline="\n").close()
+        payload = json.dumps({"session_id": SID, "hook_event_name": "SessionStart", "source": "startup"})
+        env = {"CLAUDE_CODE_ENTRYPOINT": "cli", "ORCH_NOW": NOW}
+        self.assertEqual(sessions.run(io.StringIO(payload), env), 0)
+        self.assertEqual(os.listdir(folder), [])
+
+    def test_session_start_prunes_them_with_tracking_off(self):
+        self.setting(session_tracking="off")
+        fresh.mark(TASK, "ended", session=OTHER)
+        folder = os.path.join(sessions.store_dir(), "fresh-due")
+        stamp = os.path.join(self.root, ".cache", "prune-auto.stamp")
+        os.makedirs(os.path.dirname(stamp))
+        open(stamp, "w", encoding="utf-8", newline="\n").close()
+        os.utime(os.path.join(folder, OTHER + ".json"), (sessions._epoch(NOW) - 8 * 86400,) * 2)
+        payload = json.dumps({"session_id": SID, "hook_event_name": "SessionStart", "source": "startup"})
+        self.assertEqual(sessions.run(io.StringIO(payload), {"CLAUDE_CODE_ENTRYPOINT": "cli", "ORCH_NOW": NOW}), 0)
         self.assertEqual(os.listdir(folder), [])
 
 
@@ -411,6 +438,12 @@ class TestBoundaries(core.Base):
         self.transcript(200000)
         self.assertNotIn("next:", self.ok("checkpoint", "-t", TASK)[0])
         self.transcript(300000)
+        with open(os.path.join(self.root, ".orch-settings.json"), "w", encoding="utf-8", newline="\n") as fh:
+            json.dump({"fresh_checkpoint": "off"}, fh)
+        out, _ = self.ok("checkpoint", "-t", TASK)
+        self.assertEqual(out.splitlines()[-1], "next: this session is 300K: call mcp__orch__compact_when_idle with what to keep "
+                                              "if useful talk is not in the task files, then end the turn")
+        os.unlink(os.path.join(self.root, ".orch-settings.json"))
         self.assertNotIn("next:", self.ok("checkpoint", "-t", TASK, env={"CLAUDE_CODE_SESSION_ID": ""})[0])
 
 
