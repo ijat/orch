@@ -128,7 +128,13 @@ def load_all(max_age_days=None):
     now = _now_epoch()
     out = []
     for name in _record_names(folder):
-        rec = _read(os.path.join(folder, name))
+        path = os.path.join(folder, name)
+        try:
+            if max_age_days is not None and os.lstat(path).st_mtime < now - max_age_days * 86400 - 60:
+                continue    # a record is written when it is active: an older file cannot be within the window
+        except OSError:
+            continue
+        rec = _read(path)
         if rec is None or rec.get("id") != name[:-5]:
             continue
         if max_age_days is not None:

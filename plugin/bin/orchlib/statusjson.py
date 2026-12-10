@@ -12,10 +12,16 @@ from . import dashboard as db
 from . import pa_store
 from . import plan as pl
 from . import questions as qs
+from . import sessions as ss
 from . import status as st
 from .paths import OrchError, decode_text, now, orch_root, tilde
 
 SCHEMA = 1
+SESSION_DAYS = 7             # the sessions list: recorded within this many days
+SESSIONS_MAX = 50            # and at most this many, newest first
+SESSION_KEYS = ("id", "title", "first_prompt", "last_prompt", "cwd", "repo", "live", "ended", "started", "last_active",
+                "in_cwd", "this_session")
+DRIVER_LINE_RE = re.compile(r"^- %s:[ \t]*(.*)$" % st.DRIVER_FIELD, re.M)
 SUMMARY_MAX = 600
 ITEM_MAX = 400
 WEIGHT = {"S": 1, "M": 2, "L": 4}   # bin/orch-program-check.py's weights
@@ -623,13 +629,41 @@ def build(repo, slug, d, text, state, cwd, question_group=None, question_skip=0,
     return t
 
 
+def sessions_list(drivers, cwd, session):
+    """The terminal sessions that are not orch tasks (the session store, `orch sessions`): recorded in the last week, not
+    hidden, not replaced by a newer session of the same process, with no `task` and not the `driver_session` of any task
+    (finished ones too). Newest first. [] with tracking off, no store or a registry that cannot be read; a corrupt
+    record is skipped, and nothing here ever fails the call."""
+    try:
+        records = ss.load_all(SESSION_DAYS)
+        if not records:
+            return []
+        from . import sessionfacts
+        facts = sessionfacts.read()
+        rows = ss.view(records, facts.live if facts.state == sessionfacts.OK else None, drivers, session, cwd)
+        out = []
+        for r in rows:
+            if r.get("hidden") or r["replaced"] or r["orchestrated"]:
+                continue
+            item = {k: r.get(k) for k in SESSION_KEYS}
+            item["live"] = bool(item["live"])
+            item["this_session"] = r["this_session"] if session is not None else None
+            out.append(item)
+        return out[:SESSIONS_MAX]
+    except Exception:
+        return []
+
+
 def compute(root, cwd=None, question_group=None, question_skip=0, session=None, question_ids=None):
     cwd = os.path.realpath(cwd) if cwd else None
-    found = []
+    found, drivers = [], set()
     for repo, slug, d in db.task_dirs(root):
         text = db.read_text(os.path.join(d, "status.md"))
         if text is None:
             continue
+        driver = DRIVER_LINE_RE.search(text)
+        if driver and driver.group(1).strip():
+            drivers.add(driver.group(1).strip())    # every task's driver, finished ones too: such a session is no loose one
         state = st.classify(text.replace("\r\n", "\n").replace("\r", "\n"), d)
         if state in db.FINISHED:
             continue
@@ -637,7 +671,8 @@ def compute(root, cwd=None, question_group=None, question_skip=0, session=None, 
         found.append((-(max(mtimes) if mtimes else 0), "%s/%s" % (repo, slug),
                       build(repo, slug, d, text, state, cwd, question_group, question_skip, session, question_ids)))
     found.sort(key=lambda f: (f[0], f[1]))
-    return {"schema": SCHEMA, "generated": now(), "cwd": cwd, "tasks": [f[2] for f in found]}
+    return {"schema": SCHEMA, "generated": now(), "cwd": cwd, "tasks": [f[2] for f in found],
+            "sessions": sessions_list(drivers, cwd, session)}
 
 
 def parse_question_ids(raw):

@@ -121,7 +121,24 @@ export type StatusTask = {
   error: string | null
 }
 
-export type StatusJson = { schema: 1; generated: string; cwd: string | null; tasks: StatusTask[] }
+// A terminal Claude Code session that drives no orch task (the session store; `orch status --json`). Absent on an orch
+// older than session tracking. `this_session` is null when the pane passed no session id.
+export type StatusSession = {
+  id: string
+  title: string | null
+  first_prompt: string | null
+  last_prompt: string | null
+  cwd: string | null
+  repo: string | null
+  live: boolean
+  ended: string | null
+  started: string | null
+  last_active: string | null
+  in_cwd: boolean | null
+  this_session: boolean | null
+}
+
+export type StatusJson = { schema: 1; generated: string; cwd: string | null; tasks: StatusTask[]; sessions?: StatusSession[] }
 
 // The part of `orch-index status --json` (schema 1) this mod reads. Missing data is null or absent.
 export type IndexStatus = {
