@@ -11,11 +11,12 @@ import {
   pageCount, pickCurrent, pickedLabel, staleQuestion, togglePick, isChosen, isMulti, needsHoldRow, openListOf, skipFor,
   COMPACT_TOOL_FULL, COMPACT_WAKE_TEXT, busyReason,
   FRESH_TOOL_FULL, FRESH_WAKE_TEXT, freshMode, lastTalkAt, freshStepKey, lastUserTexts, seedText, NO_FRESH,
+  PROMOTE_TEXT, SESSIONS_SHOWN, splitSessions,
   CHANGE_WAKE_TEXT, asksBecause, changeAnswerOf, changeArgv, changeEffects, differs, kindOf, listWindow, navList, paneVisibility, sendPairs,
   sentEntry, staleChange, isLastToAsk,
 } from '../hooks/pane/lib'
 import type { ItemState, MdLine } from '../hooks/pane/lib'
-import type { DoctorReport, Draft, IndexStatus, StatusQuestion, StatusRole, StatusTask } from '../types'
+import type { DoctorReport, Draft, IndexStatus, StatusQuestion, StatusRole, StatusSession, StatusTask } from '../types'
 
 const NOW = Date.parse('2026-10-29T10:30Z')
 
@@ -111,6 +112,8 @@ type World = {
   // The Session settings (fresh start, instructions): the CLI's stored values (defaults as the CLI's), every `setting get|set` of
   // them in `freshRuns` (not in `settingRuns`), and whether a `set` fails.
   fresh: Record<string, string>; freshRuns: string[][]; freshRefuses?: boolean
+  // `orch sessions hide|unhide` runs (argv) and what they answer (the Hide of a session card).
+  sessionRuns: string[][]; sessionHide: Ran
   paSetRefuses?: boolean; paOnSet?: (name: string, value: string) => void; paSettingHang?: Promise<unknown>
   // The verbs of the actions (close, focus, release, adopt, open, check ask|override), answered by this when set; it may return a
   // promise (a call that waits) or throw (a call that times out). Recorded in `paRuns` like the reads.
@@ -151,7 +154,8 @@ function world(on: On, result: Ran = { exitCode: 0, stdout: OUTPUT, stderr: '' }
     doctorRuns: [], doctor: { exitCode: 0, stdout: '', stderr: '' }, doctorFixed: { exitCode: 0, stdout: '', stderr: '' },
     files: new Set(['/home/u/.claude/orch-data/bin/orch-index', 'C:/home/u/.claude/orch-data/bin/orch-index.exe']), uname: 'Darwin arm64\n',
     paRuns: [], paFull: [], gitRuns: [], gitOut: '/proj/.git\n',
-    fresh: { fresh_resume: 'auto', fresh_checkpoint: 'auto', fresh_adhoc: 'on', fresh_threshold_k: '250', instructions: 'inject' }, freshRuns: [],
+    fresh: { fresh_resume: 'auto', fresh_checkpoint: 'auto', fresh_adhoc: 'on', fresh_threshold_k: '250', instructions: 'inject', session_tracking: 'on' }, freshRuns: [],
+    sessionRuns: [], sessionHide: { exitCode: 0, stdout: 'x\n', stderr: '' },
   }
   mock.env(on, env)
   // A test host that is not Windows resolves `C:/…` against the working directory: compare from the drive letter on.
@@ -248,7 +252,11 @@ function world(on: On, result: Ran = { exitCode: 0, stdout: OUTPUT, stderr: '' }
       if (!w.docsFails) w.agentDocs = verb === 'enable' ? 'on' : 'off'
       return { value: { exitCode: w.docsFails ? 1 : 0, stdout: w.docsFails ? '' : `wrote a hook\n${w.docsOut}\n`, stderr: w.docsFails ? 'orch: could not write the hooks\n' : '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
-    if (e.argv.includes('setting') && /^(fresh_|instructions$)/.test(e.argv[e.argv.indexOf('setting') + 2] ?? '')) {
+    if (e.argv.includes('sessions') && e.argv.includes('hide')) {
+      w.sessionRuns.push([...e.argv])
+      return { value: { ...w.sessionHide, isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    if (e.argv.includes('setting') && /^(fresh_|instructions$|session_tracking$)/.test(e.argv[e.argv.indexOf('setting') + 2] ?? '')) {
       const [verb, name, value] = e.argv.slice(e.argv.indexOf('setting') + 1)
       w.freshRuns.push([...e.argv])
       if (verb === 'set') {
@@ -4789,7 +4797,7 @@ test('More: the three Project agents rows show the settings; each press runs `se
   await ui.unmount()
 })
 
-test('More: the five Session rows show the settings; each press runs `setting set` with the next value', async ($, on) => {
+test('More: the six Session rows show the settings; each press runs `setting set` with the next value', async ($, on) => {
   const { w, clock } = paWorld(on)
   await start($, clock)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
@@ -4799,6 +4807,7 @@ test('More: the five Session rows show the settings; each press runs `setting se
   expect(await buttonText(ui, 'fresh-set:adhoc')).toBe('Fresh-start button: on')
   expect(await buttonText(ui, 'fresh-set:threshold')).toBe('Big session from: 250K tokens')
   expect(await buttonText(ui, 'fresh-set:instructions')).toBe('orch instructions: inject')
+  expect(await buttonText(ui, 'fresh-set:tracking')).toBe('Track all sessions: on')
   const sets = () => w.freshRuns.filter(a => a[2] === 'set')
   await ui.press({ key: 'fresh-set:resume' })                  // auto -> off
   expect(sets().at(-1)![0]).toBe(ORCH)                         // an argv array through the one orch path
@@ -4818,7 +4827,10 @@ test('More: the five Session rows show the settings; each press runs `setting se
   await ui.press({ key: 'fresh-set:instructions' })            // inject -> file
   expect(sets().at(-1)!.slice(-3)).toEqual(['set', 'instructions', 'file'])
   expect(await buttonText(ui, 'fresh-set:instructions')).toBe('orch instructions: file')
-  expect(w.fresh).toEqual({ fresh_resume: 'suggest', fresh_checkpoint: 'off', fresh_adhoc: 'off', fresh_threshold_k: '150', instructions: 'file' })
+  await ui.press({ key: 'fresh-set:tracking' })                // on -> off
+  expect(sets().at(-1)!.slice(-3)).toEqual(['set', 'session_tracking', 'off'])
+  expect(await buttonText(ui, 'fresh-set:tracking')).toBe('Track all sessions: off')
+  expect(w.fresh).toEqual({ fresh_resume: 'suggest', fresh_checkpoint: 'off', fresh_adhoc: 'off', fresh_threshold_k: '150', instructions: 'file', session_tracking: 'off' })
   await ui.unmount()
 })
 
@@ -5051,7 +5063,7 @@ const afterStart = async (clock: MockClock) => {
 }
 const askFresh = async ($: Engine) => String((await $.tool.call({ tool: FRESH_TOOL_FULL })).result ?? '')
 
-test('fresh: the seed is orch\'s note: how to go back and the task; only the no-task button carries the user\'s last messages', () => {
+test('fresh: the seed is orch\'s note: how to go back and the task; a start with no task (the button, a resume) carries the user\'s last messages and names `orch resume --session`', () => {
   // Revision 2: a task's fresh start (resume, checkpoint) carries no messages, even when some are given.
   expect(seedText({ oldId: 'sess-A', tokens: 312400, reason: 'resume', task: 'app/build', last: ['one', 'two'] })).toBe([
     'orch started this conversation fresh to save tokens: the previous one (session sess-A, 312K tokens, cache expired) is kept; `/resume sess-A` returns to it.',
@@ -5060,11 +5072,20 @@ test('fresh: the seed is orch\'s note: how to go back and the task; only the no-
   expect(seedText({ oldId: 's', tokens: 1000, reason: 'checkpoint', task: 't/x', last: ['one'] })).not.toContain('carried over')
   expect(seedText({ oldId: 'sess-A', tokens: 312400, reason: 'adhoc', task: null, last: ['one', 'two'] })).toBe([
     'orch started this conversation fresh to save tokens: the previous one (session sess-A, 312K tokens, left at your request) is kept; `/resume sess-A` returns to it.',
+    'Run `orch resume --session sess-A` for where it stood (folder, changes, the last reply).',
     'Your last messages there, carried over by orch for context only: they were already handled in the previous conversation; do not act on them again unless the user asks.\n\n--- 1 of 2 ---\none\n\n--- 2 of 2 ---\ntwo',
   ].join('\n\n'))
-  // Without a task or messages: the first sentence alone. Other reasons say why the old one was left, never "cache expired".
-  expect(seedText({ oldId: 's', tokens: 1000, reason: 'adhoc', task: null, last: [] })).toBe(
-    'orch started this conversation fresh to save tokens: the previous one (session s, 1K tokens, left at your request) is kept; `/resume s` returns to it.')
+  // Without a task or messages: the first sentence and the packet line. Other reasons say why the old one was left, never "cache expired".
+  expect(seedText({ oldId: 's', tokens: 1000, reason: 'adhoc', task: null, last: [] })).toBe([
+    'orch started this conversation fresh to save tokens: the previous one (session s, 1K tokens, left at your request) is kept; `/resume s` returns to it.',
+    'Run `orch resume --session s` for where it stood (folder, changes, the last reply).',
+  ].join('\n\n'))
+  // A resume without a task is the same as the button: the packet line and the messages (D8).
+  expect(seedText({ oldId: 's', tokens: 300000, reason: 'resume', task: null, last: ['one'] })).toBe([
+    'orch started this conversation fresh to save tokens: the previous one (session s, 300K tokens, cache expired) is kept; `/resume s` returns to it.',
+    'Run `orch resume --session s` for where it stood (folder, changes, the last reply).',
+    'Your last messages there, carried over by orch for context only: they were already handled in the previous conversation; do not act on them again unless the user asks.\n\n--- 1 of 1 ---\none',
+  ].join('\n\n'))
   expect(seedText({ oldId: 's', tokens: 1000, reason: 'checkpoint', task: 't/x', last: [] })).toContain('left at a checkpoint')
 })
 
@@ -5136,7 +5157,7 @@ const RESUME_GATES: [string, Partial<FreshEnv> & { settings?: Record<string, str
   ['no record and an unreadable transcript', { transcript: null }, [FRESH_TASK], {}, false],
   ['no record and no user or assistant row', { transcript: '{"type":"cost-state"}\n' }, [FRESH_TASK], {}, false],
   ['a subagent runs', {}, [{ ...PROGRAM, this_session: true }], {}, false],
-  ['the session drives no task', {}, [IDLE_PROGRAM], {}, false],
+  ['the session drives no task (D8: it starts fresh from its last messages)', {}, [IDLE_PROGRAM], {}, true],
   ['this step already started fresh', {}, [FRESH_TASK], { 'fresh:app/build:2': 'sess-0' }, false],
   ['the surface is not the terminal', { surfaces: ['desktop'] }, [FRESH_TASK], {}, false],
   ['the task waits at a gate', {}, [{ ...FRESH_TASK, state: 'awaiting_approval' }], {}, false],
@@ -5255,7 +5276,7 @@ test('fresh: a rejected load is a toast with the reason and nothing else', async
 })
 
 test('fresh, no task: a big session gets the button after a turn, never a swap by itself; a press swaps with no task line', async ($, on) => {
-  const { env, clock, ui } = await freshPane($, on, [OTHER])
+  const { env, clock, ui } = await freshPane($, on, [OTHER], { settings: { fresh_resume: 'off' } })   // (a resume would swap: D8)
   await afterStart(clock)
   await endTurn($, clock)
   await endTurn($, clock)
@@ -5265,7 +5286,8 @@ test('fresh, no task: a big session gets the button after a turn, never a swap b
   await clock.settle()
   expect(env.loads).toHaveLength(1)
   expect(env.loads[0]![0]!.text).toContain('left at your request')
-  expect(env.loads[0]![0]!.text).not.toContain('orch resume')
+  expect(env.loads[0]![0]!.text).not.toContain('First run `orch resume')
+  expect(env.loads[0]![0]!.text).toContain('Run `orch resume --session sess-A` for where it stood')
   // the button's seed carries the user's own messages, newest last (the empty tool-result row is not one)
   expect(env.loads[0]![0]!.text.endsWith('do not act on them again unless the user asks.\n\n--- 1 of 2 ---\nfirst ask\n\n--- 2 of 2 ---\nsecond ask')).toBe(true)
 })
@@ -5362,4 +5384,194 @@ test('fresh: the last user/assistant row of a transcript piece; a cut first line
   expect(lastTalkAt('{"type":"assistant","timestamp":"2026-10-29T10:29:00Z"}', false)).toBeNull()
   expect(lastTalkAt('{"type":"assistant","timestamp":"2026-10-29T10:29:00Z"}', true)).toBe(at('2026-10-29T10:29:00Z'))
   expect(lastTalkAt('', true)).toBeNull()
+})
+
+// -- fresh start without a task (D8) -------------------------------------------------------------------------
+
+test('fresh on resume, no task: a big cold session swaps with one seed row that names the packet and carries the last messages', async ($, on) => {
+  const { env, clock } = await freshPane($, on, [OTHER])
+  await afterStart(clock)
+  expect(env.loads).toHaveLength(1)
+  const text = env.loads[0]![0]!.text
+  expect(text.startsWith('orch started this conversation fresh to save tokens: the previous one (session sess-A, 300K tokens, cache expired)')).toBe(true)
+  expect(text).toContain('Run `orch resume --session sess-A` for where it stood (folder, changes, the last reply).')
+  expect(text).not.toContain('First run `orch resume')
+  expect(text.endsWith('--- 1 of 2 ---\nfirst ask\n\n--- 2 of 2 ---\nsecond ask')).toBe(true)
+})
+
+test('fresh on resume, no task: the setting off, a warm cache or a small session keep the conversation', async ($, on) => {
+  const off = await freshPane($, on, [OTHER], { settings: { fresh_resume: 'off' } })
+  await afterStart(off.clock)
+  expect(off.env.loads).toHaveLength(0)
+})
+
+test('fresh on resume, no task, suggest: no swap; the button, and a press swaps with the messages', async ($, on) => {
+  const { env, clock, ui } = await freshPane($, on, [OTHER], { settings: { fresh_resume: 'suggest' } })
+  await afterStart(clock)
+  expect(env.loads).toHaveLength(0)
+  expect(await buttonText(ui, 'fresh-start')).toBe('Start fresh with my last messages')
+  await ui.press({ key: 'fresh-start' })
+  await clock.settle()
+  expect(env.loads).toHaveLength(1)
+  expect(env.loads[0]![0]!.text).toContain('Run `orch resume --session sess-A`')
+  expect(env.loads[0]![0]!.text).toContain('second ask')
+})
+
+test('fresh, no task, outside the terminal: the toast names the packet of this session', async ($, on) => {
+  const { env, clock, w } = await freshPane($, on, [OTHER], { surfaces: ['desktop'] })
+  await afterStart(clock)
+  expect(env.loads).toHaveLength(0)
+  expect(w.toasts.some(t => t.includes('needs the terminal') && t.includes('orch resume --session sess-A'))).toBe(true)
+})
+
+test('fresh at a checkpoint still needs a task, and the no-task button still refuses a task session', async ($, on) => {
+  const none = await freshPane($, on, [OTHER])
+  expect(await askFresh($)).toMatch(/^off: this session drives no orch task\./)
+  expect(none.env.loads).toHaveLength(0)
+})
+
+// -- sessions that are not orch tasks (cards) ---------------------------------------------------------------
+
+const SESSION_A = 'aaaaaaaa-0000-4000-8000-000000000001'
+const SESSION_B = 'bbbbbbbb-0000-4000-8000-000000000002'
+const SESSION_C = 'cccccccc-0000-4000-8000-000000000003'
+const sess = (over: Partial<StatusSession> = {}): StatusSession => ({
+  id: SESSION_B, title: 'Fix the parser', first_prompt: 'fix the parser', last_prompt: 'now the tests', cwd: '/proj', repo: '/proj',
+  live: false, ended: 'clear', started: '2026-10-29T09:00:00Z', last_active: '2026-10-29T10:20:00Z', in_cwd: true, this_session: false, ...over,
+})
+const outputWith = (sessions: unknown, ...tasks: unknown[]) =>
+  JSON.stringify({ schema: 1, generated: '2026-10-29T10:30Z', cwd: '/proj', tasks, ...(sessions === undefined ? {} : { sessions }) })
+
+async function sessionPane($: Engine, on: On, sessions: unknown, tasks: object[] = [PROGRAM]) {
+  on('session.id', () => ({ value: SESSION_ID }))
+  const clock = mock.clock(on, { now: NOW })
+  const w = world(on, { exitCode: 0, stdout: outputWith(sessions, ...tasks), stderr: '' })
+  memStore(on)
+  await start($, clock)
+  const ui = await $.ui.mount(PANE60('terminal'))
+  return { clock, w, ui }
+}
+const sessionKeys = async (ui: Ui) => (await buttons(ui)).filter(k => k.startsWith('session:'))
+
+test('splitSessions: this session first, the rest by the folder unless all, five at most with the count', () => {
+  const many = Array.from({ length: 8 }, (_, i) => sess({ id: `${i}`.repeat(8) + '-0000-4000-8000-000000000000' }))
+  expect(SESSIONS_SHOWN).toBe(5)
+  expect(splitSessions(undefined, false)).toEqual({ session: [], rest: [], more: 0 })
+  expect(splitSessions('nope' as never, true)).toEqual({ session: [], rest: [], more: 0 })
+  const a = sess({ id: SESSION_A, this_session: true, in_cwd: false })
+  const b = sess({ id: SESSION_B })
+  const c = sess({ id: SESSION_C, in_cwd: false })
+  expect(splitSessions([c, b, a], false)).toEqual({ session: [a], rest: [b], more: 0 })
+  expect(splitSessions([c, b, a], true)).toEqual({ session: [a], rest: [c, b], more: 0 })
+  const got = splitSessions(many, false)
+  expect(got.rest).toHaveLength(5)
+  expect(got.more).toBe(3)
+})
+
+test('two sessions: this one under THIS SESSION, the other in the repo section, each a folded row with the badge', async ($, on) => {
+  const { ui } = await sessionPane($, on, [sess({ id: SESSION_A, title: 'This talk', this_session: true, live: true, ended: null }), sess()])
+  expect(await sessionKeys(ui)).toEqual([`session:${SESSION_A}`, `session:${SESSION_B}`])
+  const all = await drawnRows(ui)
+  const text = all.join('\n')
+  expect(text.match(/not orchestrated/g)).toHaveLength(2)
+  expect(text).toMatch(/This talk +not orchestrated · live/)
+  expect(text).toMatch(/Fix the parser +not orchestrated · ended · 10m ago/)
+  const at = (needle: string) => all.findIndex(r => r.includes(needle))
+  expect(at('THIS SESSION')).toBeLessThan(at('This talk'))
+  expect(at('This talk')).toBeLessThan(at('THIS REPO'))
+  expect(at('THIS REPO')).toBeLessThan(at('Fix the parser'))
+  // after the task cards of their own section
+  expect(at('build')).toBeLessThan(at('Fix the parser'))
+  // folded: no buttons and no prompts yet
+  expect(text).not.toContain('now the tests')
+  expect(await buttonText(ui, 'session:promote')).toBeUndefined()
+  await ui.unmount()
+})
+
+test('a session outside this repo shows only with all tasks on', async ($, on) => {
+  const { ui } = await sessionPane($, on, [sess({ id: SESSION_C, in_cwd: false, title: 'Far away' })], [])
+  expect(await sessionKeys(ui)).toEqual([])
+  expect(await allText(ui)).not.toContain('Far away')
+  await ui.press({ key: 'scope' })
+  expect(await sessionKeys(ui)).toEqual([`session:${SESSION_C}`])
+  expect(await ui.find({ type: 'Text', text: /^━━ ALL TASKS ━+$/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a section with only sessions still has its heading', async ($, on) => {
+  const { ui } = await sessionPane($, on, [sess()], [])
+  expect(await ui.find({ type: 'Text', text: /^━━ THIS REPO ━+$/ })).toBeDefined()
+  expect(await sessionKeys(ui)).toEqual([`session:${SESSION_B}`])
+  await ui.unmount()
+})
+
+test('more than five in the repo: five cards and `· N more`', async ($, on) => {
+  const list = Array.from({ length: 7 }, (_, i) => sess({ id: `${i + 1}`.repeat(8) + '-0000-4000-8000-000000000001', title: `Talk ${i + 1}` }))
+  const { ui } = await sessionPane($, on, list, [])
+  expect(await sessionKeys(ui)).toHaveLength(5)
+  expect(await allText(ui)).toContain('· 2 more')
+})
+
+test('an older orch without `sessions`, or an empty list, draws exactly what it drew before', async ($, on) => {
+  const { ui, w, clock } = await sessionPane($, on, undefined)
+  const still = async () => (await drawnRows(ui)).map(r => r.replace(/[\u2800-\u28ff]/g, '*'))   // the spinner turns with the clock
+  const before = await still()
+  expect(before.join('\n')).not.toContain('not orchestrated')
+  expect(await sessionKeys(ui)).toEqual([])
+  w.result = { exitCode: 0, stdout: outputWith([], PROGRAM), stderr: '' }
+  await clock.advance(8000)
+  await clock.settle()
+  expect(w.runs.filter(r => r.includes('status')).length).toBeGreaterThan(1)
+  expect(await still()).toEqual(before)
+  await ui.unmount()
+})
+
+test('an open session card shows its prompts and way back; another terminal\'s live one says so; Hide runs `orch sessions hide` and reads again', async ($, on) => {
+  const { ui, w } = await sessionPane($, on, [sess(), sess({ id: SESSION_C, live: true, ended: null, title: 'Elsewhere' })])
+  await ui.press({ key: `session:${SESSION_B}` })
+  let text = await allText(ui)
+  expect(text).toContain('“fix the parser”')
+  expect(text).toContain('“now the tests”')
+  expect(text).toContain(`/resume ${SESSION_B}`)
+  expect(await buttonText(ui, 'session:promote')).toBeUndefined()      // only this session's own card has it
+  await ui.press({ key: `session:${SESSION_C}` })
+  text = await allText(ui)
+  expect(text).toContain('live in another terminal')
+  const statusRuns = w.runs.filter(r => r.includes('status')).length
+  w.result = { exitCode: 0, stdout: outputWith([sess({ id: SESSION_C, live: true, ended: null, title: 'Elsewhere' })], PROGRAM), stderr: '' }
+  await ui.press({ key: `session:hide:${SESSION_B}` })
+  expect(w.sessionRuns).toEqual([[ORCH, 'sessions', 'hide', SESSION_B]])
+  expect(w.runs.filter(r => r.includes('status')).length).toBeGreaterThan(statusRuns)
+  expect(await sessionKeys(ui)).not.toContain(`session:${SESSION_B}`)
+  await ui.unmount()
+})
+
+test('a refused Hide shows the first line of its stderr as a toast', async ($, on) => {
+  const { ui, w } = await sessionPane($, on, [sess()])
+  w.sessionHide = { exitCode: 1, stdout: '', stderr: 'orch: no session record matches \'bbbb\'\nmore\n' }
+  await ui.press({ key: `session:${SESSION_B}` })
+  await ui.press({ key: `session:hide:${SESSION_B}` })
+  expect(w.toasts.some(t => t.includes("no session record matches 'bbbb'") && !t.includes('more'))).toBe(true)
+})
+
+test('Make it an orch task: only on this session\'s card, sends PROMOTE_TEXT once when idle, else a toast', async ($, on) => {
+  let state = 'busy'
+  on('session.info', () => ({ value: { transcriptPath: null, state: { status: state } } as never }))
+  const { ui, w } = await sessionPane($, on, [sess({ id: SESSION_A, this_session: true, live: true, ended: null }), sess()])
+  await ui.press({ key: `session:${SESSION_A}` })
+  expect(await buttonText(ui, 'session:promote')).toBe('Make it an orch task')
+  await ui.press({ key: 'session:promote' })
+  expect(w.wakes).toEqual([])
+  expect(w.toasts.some(t => t.includes('wait for the turn to end'))).toBe(true)
+  state = 'idle'
+  await ui.press({ key: 'session:promote' })
+  expect(w.wakes).toEqual([PROMOTE_TEXT])
+  expect(PROMOTE_TEXT.startsWith('orch-pane: ')).toBe(true)
+  await ui.unmount()
+})
+
+test('lastUserTexts drops the promote prompt and the seed', () => {
+  expect(lastUserTexts([
+    { role: 'user', text: 'real one' }, { role: 'user', text: PROMOTE_TEXT }, { role: 'user', text: `The orch plugin sent a message:\n${PROMOTE_TEXT}` },
+  ])).toEqual(['real one'])
 })

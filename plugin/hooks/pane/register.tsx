@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { About, AboutPart, AskState, ChangeDraft, DoctorState, Draft, Drafts, IndexStatus, PaData, PlainEntry, QState, Snapshot, StatusJson, StatusMilestone, StatusQuestion, StatusStep, StatusTask, Tab } from '../../types'
+import type { About, AboutPart, AskState, ChangeDraft, DoctorState, Draft, Drafts, IndexStatus, PaData, PlainEntry, QState, Snapshot, StatusJson, StatusMilestone, StatusQuestion, StatusSession, StatusStep, StatusTask, Tab } from '../../types'
 import {
   GREY, agentPalette, agentPct, agentPctTail, nestedBarW, shimmer,
   ago, askContext, barCells, barLayout, clip, dividerLine, elapsed, fold, headingLine, goalLine, hhmm, idleMinutes, indexCandidates, indexDetails, indexHeadline, indexTarget,
@@ -15,7 +15,7 @@ import {
   sentEntry, staleChange, unconfirmedParent, isLastToAsk, visibilityOf,
   COMPACT_SEND_NOTE, COMPACT_TOOL, COMPACT_TOOL_FULL, COMPACT_WAKE_TEXT, busyReason,
   FRESH_NAMES, NO_FRESH, nextFresh, parseFresh,
-  FRESH_BUTTON, FRESH_MIN_K, lastTalkAt, FRESH_TOOL, FRESH_TOOL_FULL, FRESH_WAKE_TEXT, freshMode, freshStepKey, freshTaskOf, freshThreshold, lastUserTexts, seedText,
+  FRESH_BUTTON, FRESH_MIN_K, PROMOTE_TEXT, SESSION_BADGE, lastTalkAt, sessionName, sessionState, splitSessions, FRESH_TOOL, FRESH_TOOL_FULL, FRESH_WAKE_TEXT, freshMode, freshStepKey, freshTaskOf, freshThreshold, lastUserTexts, seedText,
 } from './lib'
 import type { FreshName, FreshReason, FreshSettings, ItemState, MdLine, MemoryState } from './lib'
 import { noteTurnEnd } from '../pa/register'
@@ -100,7 +100,7 @@ const paRepo = atom({ plugin: 'orch', key: 'paRepo' } as const, null as string |
 const paBanner = atom({ plugin: 'orch', key: 'paBanner' } as const, null as string | null, { shape: 'pa-banner-1' })
 // A More-tab setting press the CLI refused: its row and the first line (shown until the next press or the next opening of More).
 const paSettingError = atom({ plugin: 'orch', key: 'paSettingError' } as const, null as { name: SettingName; line: string } | null, { shape: 'pa-setting-error-1' })
-// The More tab's Session section (fresh start and instructions): the five values, and a refused press's line (like paSettingError).
+// The More tab's Session section (fresh start and instructions): the six values, and a refused press's line (like paSettingError).
 const freshSettings = atom({ plugin: 'orch', key: 'freshSettings' } as const, NO_FRESH, { shape: 'fresh-settings-1' })
 const freshSettingError = atom({ plugin: 'orch', key: 'freshSettingError' } as const, null as { name: FreshName; line: string } | null, { shape: 'fresh-setting-error-1' })
 // The one action in flight (kept for the drawing; `paCurrent` is the truth, set before any await) and the line a finished one leaves
@@ -664,7 +664,7 @@ const freshNone = (why: string): FreshPlan => ({ act: 'none', why })
 
 // What an entry point may do now. `clicked`: the person pressed the button (their consent; the cache need not be cold).
 // `cached`: the turn-end hint reads what the pane already holds (the settings atom, the last status snapshot) instead of running
-// `orch setting get` five times and `orch status`; a setting changed from the CLI outside the pane is then seen late, which a
+// `orch setting get` six times and `orch status`; a setting changed from the CLI outside the pane is then seen late, which a
 // button hint can take. A swap or a tool answer always reads fresh.
 async function freshPlan($: EngineInterface, reason: FreshReason, clicked: boolean, cached = false): Promise<FreshPlan> {
   let s = cached ? ((await read($, freshSettings)) ?? NO_FRESH) : null
@@ -689,7 +689,8 @@ async function freshPlan($: EngineInterface, reason: FreshReason, clicked: boole
   const busy = busyReason(data.tasks)
   if (busy) return freshNone(`busy: ${busy}`)
   const task = freshTaskOf(data.tasks)
-  if (reason !== 'adhoc' && !task) return freshNone('off: this session drives no orch task')
+  // A checkpoint is a task's own business; a resume without a task starts fresh from the old session's messages (D8).
+  if (reason === 'checkpoint' && !task) return freshNone('off: this session drives no orch task')
   if (reason === 'adhoc' && task) return freshNone(`off: this session drives ${task.id}`)
   const key = task ? freshStepKey(task) : null
   if (key !== null && (await $.store.get(key)) != null) return freshNone('not needed: already started fresh in this step')
@@ -731,9 +732,9 @@ async function freshStart($: EngineInterface, reason: FreshReason, ctx: FreshCtx
   freshRunning = true
   try {
     const oldId = await $.session.id()
-    // Only the no-task button's seed carries the user's messages (revision 2): the others read none.
+    // A fresh start in a task reads no messages (revision 2); one without a task (the button, or a resume) carries the user's own.
     let rows: readonly { role: string; text?: unknown }[] = []
-    if (reason === 'adhoc') {
+    if (ctx.task === null) {
       try {
         const got = await $.session.messages({ last: 2000 })
         if (Array.isArray(got)) rows = got
@@ -770,7 +771,10 @@ async function offerFresh($: EngineInterface, reason: FreshReason, plan: Extract
     await update($, freshOffer, () => ({ reason, tokens: plan.ctx.tokens, task }))
     $.ui.toast(`This session is ${size}${reason === 'resume' ? ' with a cold cache' : ''} (${plan.why}): "${FRESH_BUTTON}" in the orch pane (/orch:pane) starts it again${task ? ` from ${task}` : ''}.`)
   } else {
-    $.ui.toast(`This session is ${size}; ${plan.why}. To start again${task ? ` from ${task}` : ''}: /clear, then \`orch resume${task ? ` ${task}` : ''}\`.`)
+    // Without a task the way back is the packet of this very session.
+    const oldId = task ? null : await $.session.id().catch(() => null)
+    const resume = task ? `orch resume ${task}` : oldId ? `orch resume --session ${oldId}` : 'orch resume'
+    $.ui.toast(`This session is ${size}; ${plan.why}. To start again${task ? ` from ${task}` : ''}: /clear, then \`${resume}\`.`)
   }
 }
 
@@ -1284,7 +1288,7 @@ async function loadPaSettings($: EngineInterface) {
   await update($, paSettings, s => ({ ...(s ?? NO_SETTINGS), ...next }))
 }
 
-// `orch setting get` of the five Session settings (in parallel); a read that fails or prints something else leaves its value as it was.
+// `orch setting get` of the six Session settings (in parallel); a read that fails or prints something else leaves its value as it was.
 // Returns the values as they now stand (the fresh-start engine reads them through this too).
 async function loadFreshSettings($: EngineInterface): Promise<FreshSettings> {
   const where = await whereIsOrch($)
@@ -1301,7 +1305,7 @@ async function loadFreshSettings($: EngineInterface): Promise<FreshSettings> {
   return now
 }
 
-// A press on a Session row: set the next value through the CLI (argv array), then read the five again. A value not read (`?`) takes no press.
+// A press on a Session row: set the next value through the CLI (argv array), then read the six again. A value not read (`?`) takes no press.
 async function pressFreshSetting($: EngineInterface, name: FreshName) {
   const where = await whereIsOrch($)
   if (!where) return
@@ -1312,6 +1316,29 @@ async function pressFreshSetting($: EngineInterface, name: FreshName) {
   if ('timedOut' in ran) await update($, freshSettingError, () => ({ name, line: sanitize(ran.error, 200) }))
   else if (ran.exitCode !== 0) await update($, freshSettingError, () => ({ name, line: refusalLine(ran.stderr) || `exit ${ran.exitCode}` }))
   await loadFreshSettings($)
+}
+
+// The `Hide` of a session card: `orch sessions hide <id>`, then the list is read again. A refusal shows its first line as a toast.
+async function hideSession($: EngineInterface, id: string) {
+  const where = await whereIsOrch($)
+  if (!where) return
+  const ran = await paExec($, where, ['sessions', 'hide', id], RUN_TIMEOUT_MS)
+  if ('timedOut' in ran) $.ui.toast(`Hide failed: ${sanitize(ran.error, 200)}`)
+  else if (ran.exitCode !== 0) $.ui.toast(refusalLine(ran.stderr) || `Hide failed: exit ${ran.exitCode}`)
+  await fetchStatus($)
+}
+
+// `Make it an orch task` on this session's card: one fixed prompt, only between turns (a prompt sent mid-turn would queue behind it).
+async function promoteSession($: EngineInterface) {
+  if (!(await isIdle($))) {
+    $.ui.toast('wait for the turn to end')
+    return
+  }
+  try {
+    await $.prompt.submit({ text: PROMOTE_TEXT })
+  } catch (err) {
+    $.ui.toast(`Could not send the request: ${errorText(err)}`)
+  }
 }
 
 // The repo root of this session's folder (one git call): the card's scope rule for "a new session in the same repo".
@@ -2837,6 +2864,46 @@ export const registerPane: Register = on => {
       return taskOpen(t) ? card(t, key) : foldedCard(t, key)
     }
 
+    // A terminal session that drives no task: one folded row (name, `not orchestrated`, state, age); open, its last prompts and
+    // the way back, and its buttons (Hide on every card, `Make it an orch task` on this session's own).
+    const sessionBlock = (x: StatusSession) => {
+      const key = `session:${x.id}`
+      const isOpen = isExpanded(key)
+      const right = [SESSION_BADGE, sessionState(x), ago(x.last_active, now)].filter(Boolean).join(' · ')
+      const stateColorOf = x.live ? 'success' : undefined
+      const label = clip(sessionName(x), Math.max(8, room - 6 - right.length))
+      const gap = ' '.repeat(Math.max(2, room - 4 - label.length - right.length))
+      const top = (
+        <Button key={key} plain onPress={toggle(key)}>
+          <Text color="subtle">{isOpen ? '▾ ' : '▸ '}</Text>
+          <Text bold>{label}</Text>
+          {gap}
+          <Text color={stateColorOf} dimColor={!x.live}>{right}</Text>
+        </Button>
+      )
+      if (!isOpen) return cardFrame(top)
+      const prompts = [...new Set([x.first_prompt, x.last_prompt].filter((p): p is string => !!p))]
+      return cardFrame([
+        top,
+        blank,
+        ...(x.cwd ? [<Box paddingLeft={2}><Text color="subtle">{clip(x.cwd, inner)}</Text></Box>] : []),
+        ...prompts.map(p => <Box paddingLeft={2}><Text dimColor>{clip(`“${p.replace(/\s+/g, ' ')}”`, inner)}</Text></Box>),
+        ...(x.this_session === true ? [] : [
+          <Box paddingLeft={2}><Text dimColor>{x.live ? 'live in another terminal' : clip(`/resume ${x.id}`, inner)}</Text></Box>,
+        ]),
+        blank,
+        <Box paddingLeft={2} flexDirection="row">
+          {x.this_session === true
+            ? <Button key="session:promote" plain onPress={() => promoteSession($)}><Text color="suggestion">Make it an orch task</Text></Button>
+            : null}
+          {x.this_session === true ? <Text>{'   '}</Text> : null}
+          <Button key={`session:hide:${x.id}`} plain onPress={() => hideSession($, x.id)}><Text color="suggestion">Hide</Text></Button>
+        </Box>,
+      ])
+    }
+    const { session: sessionCards, rest: restCards, more: moreCards } = splitSessions(snap.data?.sessions, all)
+    const moreLine = moreCards > 0 ? [<Text dimColor>{`· ${moreCards} more`}</Text>] : []
+
     const empty = snap.data && tasks.length === 0
       ? all ? 'No active tasks.' : 'No orchestration task for this folder.'
       : null
@@ -3051,6 +3118,7 @@ export const registerPane: Register = on => {
         row('fresh-set:adhoc', 'Fresh-start button', 'fresh_adhoc', 'a button for a session without a task; never automatic'),
         row('fresh-set:threshold', 'Big session from', 'fresh_threshold_k', 'context size that counts as big', n => `${n}K tokens`),
         row('fresh-set:instructions', 'orch instructions', 'instructions', 'inject: SessionStart adds them | file: the CLAUDE.md block'),
+        row('fresh-set:tracking', 'Track all sessions', 'session_tracking', 'on: orch records every terminal session, and the pane lists the ones that are not orch tasks'),
       ]
     }
 
@@ -3392,11 +3460,12 @@ export const registerPane: Register = on => {
 
     // A section: its heading over its cards, two blank rows below what precedes it. An empty one is not drawn. `extra` is
     // drawn after the cards (the Project agents card, in this session's section).
-    const section = (title: string, list: StatusTask[], extra: RenderChildren | null = null) =>
-      list.length === 0 && !extra ? null : (
+    const section = (title: string, list: StatusTask[], extra: RenderChildren | null = null, loose: RenderChildren[] = []) =>
+      list.length === 0 && !extra && loose.length === 0 ? null : (
         <Box flexDirection="column" marginTop={2}>
           {heading(title)}
           {list.map(taskBlock)}
+          {loose}
           {extra}
         </Box>
       )
@@ -3419,8 +3488,8 @@ export const registerPane: Register = on => {
             <Text dimColor>{clip(`${Math.round(offer.tokens / 1000)}K tokens: starts a new conversation from ${offer.task ?? 'your last messages'}; the old one stays resumable`, 200)}</Text>
           </Box>
         )}
-        {section('this session', sessionTasks, paBlock)}
-        {section(restTitle, repoTasks)}
+        {section('this session', sessionTasks, paBlock, sessionCards.map(sessionBlock))}
+        {section(restTitle, repoTasks, null, [...restCards.map(sessionBlock), ...moreLine])}
         {cardFrame([tabBar, ...tabBody], 2)}
       </Box>
     )
