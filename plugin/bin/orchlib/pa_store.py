@@ -458,13 +458,15 @@ def require_known_class(session_id):
     return cls
 
 
-def write_task(agent_id, text, opener_session_id):
+def write_task(agent_id, text, opener_session_id, opener_agent_id=None):
     """Write the agent's first-task file, stamped with the opener's permission class as it is now (`unknown` when its
-    mode is not known): `{"v":1,"at","class","text"}`. The class rule of the inbox holds for it too: take-task hands it
-    only to a session of that class (S2). An opener whose class is unknown writes nothing (D24, exit 2). Call it under
+    mode is not known) and with who the opener is, so the reply goes to it and not to an older owner of a reopened
+    agent: `{"v":1,"at","class","from":{"session_id","agent_id"},"text"}`. The class rule of the inbox holds for it
+    too: take-task hands it only to a session of that class (S2). An opener whose class is unknown writes nothing (D24, exit 2). Call it under
     lock()."""
     cls = require_known_class(_session(opener_session_id))
-    task = {"v": 1, "at": timestamp(), "class": cls, "text": check_text(text)}
+    sender = {"session_id": opener_session_id, "agent_id": opener_agent_id}
+    task = {"v": 1, "at": timestamp(), "class": cls, "from": sender, "text": check_text(text)}
     make_dir(root())
     write_atomic(task_path(agent_id), (json.dumps(task, sort_keys=True) + "\n").encode("utf-8"))
 
@@ -478,10 +480,20 @@ def remove_file(path):
         pass
 
 
+def _task_from(value):
+    """A task file's `from` as {"session_id", "agent_id"}; None when it has none (written by an older orch) or an odd one."""
+    if not isinstance(value, dict) or not is_uuid(value.get("session_id")):
+        return None
+    agent_id = value.get("agent_id")
+    if agent_id is not None and not is_agent_id(agent_id):
+        return None
+    return {"session_id": value["session_id"], "agent_id": agent_id}
+
+
 def read_task(agent_id):
     """(there, task) for the agent's first-task file: (False, None) when there is none; (True, None) when it is there
     but is no regular file or does not hold write_task's stamped shape (such a file is held, never handed out); else
-    (True, {"at", "class", "text"}), an odd class made `unknown`. It only reads: the taker deletes it."""
+    (True, {"at", "class", "from", "text"}), an odd class made `unknown` and an odd `from` None. It only reads: the taker deletes it."""
     path = task_path(agent_id)
     try:
         if not stat.S_ISREG(os.lstat(path).st_mode):    # a link, FIFO or folder: never followed or opened
@@ -503,7 +515,7 @@ def read_task(agent_id):
     except (ValueError, KeyError, TypeError, RecursionError, OrchError):
         return True, None
     return True, {"at": task["at"], "class": task["class"] if task["class"] in CLASS_NAMES else UNKNOWN_CLASS,
-                  "text": text}
+                  "from": _task_from(task.get("from")), "text": text}
 
 
 def _kept_next(path):

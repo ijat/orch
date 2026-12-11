@@ -24,7 +24,7 @@ live or not (null when unknown) and `twin` or not, and "unmanaged" lists the liv
 Neither `list` nor `status`'s records call a terminal.
 
 `send` queues a message inside a pair only: a main session and an agent it owns or is the root of, or two agents of
-which one owns the other. `poll` hands the receiver one message at a time, until `--ack` of it, and only between
+which one owns the other; to a main session that is not running it still queues, and says so on stderr. `poll` hands the receiver one message at a time, until `--ack` of it, and only between
 sessions of the same permission class (prompting or bypassing); anything else stays queued and is listed under `held`.
 A session whose permission mode orch does not know yet writes no message and no first task (D24, exit 2): `poll` could
 never hand it out. `poll --json` also prints "self": the polling session's own record as registry facts, or null.
@@ -450,7 +450,7 @@ def _phase_a(ns, caller, repo, key, text, drv, um_before, moves):
         how = "new"
     pa_store.write_record(rec)
     if text:
-        pa_store.write_task(rec["id"], text, caller)    # stamped with the caller's class (S2)
+        pa_store.write_task(rec["id"], text, caller, me["id"] if me else None)    # stamped with the caller and its class (S2)
     return None, (rec, how, fresh)
 
 
@@ -1005,7 +1005,7 @@ def cmd_take_task(ns):
                          % (rec["id"], TASK_HELD[reason]))
         return 0
     if ns.json:    # the mod re-checks the stamped class against the session's mode when the prompt is submitted (S1)
-        print(json.dumps({"text": task["text"], "class": task["class"]}, separators=(",", ":")))
+        print(json.dumps({"text": task["text"], "class": task["class"], "from": task["from"]}, separators=(",", ":")))
     else:
         sys.stdout.write(task["text"])
     return 0
@@ -1030,6 +1030,17 @@ def _is_pair(records, a_sid, a, b_sid, b):
     return _owns(rec, main_sid, None) or any(root["session_id"] == main_sid for root in pa_store.roots(records, rec))
 
 
+def _warn_not_running(receiver, rec, facts):
+    """Say on stderr that the main session `receiver` is not running, so nothing reads its inbox now, and which main
+    sessions that own the sender (`rec`, None for a main session) are. Nothing when the session files cannot tell."""
+    if _live(facts, receiver) is not False:
+        return
+    sids = dict.fromkeys(o["session_id"] for o in rec["owners"] if o["agent_id"] is None) if rec else {}
+    running = [s for s in sids if s != receiver and _live(facts, s)]
+    also = "; your owners that are running: %s" % ", ".join(running) if running else ""
+    sys.stderr.write("orch: main session %s is not running; the message waits until it is resumed%s\n" % (receiver, also))
+
+
 def cmd_send(ns):
     caller = _caller(ns)
     _require_on()
@@ -1044,6 +1055,8 @@ def cmd_send(ns):
         if receiver is None or not _is_pair(records, caller, _by_session(records, caller), receiver, them):
             raise OrchError("this session and %s are not a pair of orch's; nothing sent (use SendMessage)" % ns.to, 5)
         msg = pa_store.queue_message(receiver, _sender(records, caller), "message", text)
+    if them is None:
+        _warn_not_running(receiver, _by_session(records, caller), sessionfacts.read())    # outside the lock: it runs `ps`
     print(json.dumps({"queued": True, "seq": msg["seq"], "state": them["state"] if them else "main"},
                      separators=(",", ":")))
     return 0

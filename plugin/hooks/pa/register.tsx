@@ -537,7 +537,8 @@ async function takeTask($: EngineInterface, id: string, self: Self): Promise<boo
     debug($, 'take-task printed something that is not a task')
     return false
   }
-  pendingTask = { text: task.text, owner: self.owners[0] ?? null, cls: task.cls, tries: NO_TRIES }
+  // The reply goes to the opener of this very task: a reopened agent's first owner may be a session that ended long ago.
+  pendingTask = { text: task.text, owner: task.from ?? self.owners[0] ?? null, cls: task.cls, tries: NO_TRIES }
   await submitTask($, self)
   return true
 }
