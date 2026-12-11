@@ -496,6 +496,18 @@ class TestOpen(Env):
         self.assertEqual(words[-5:], [self.claude, "--resume", sid, "--append-system-prompt-file", pa.ROLE_FILE])
         self.assertEqual(ra["terminal"]["tab_id"], max(t["id"] for t in self.tabs()))
 
+    def test_a_reopened_agents_task_names_the_session_that_reopened_it(self):
+        """The first owner may have ended long ago: the reply must go to the one that sent this task."""
+        a = self.open(self.proj, "--task", "x")["id"]
+        self.report(a, "--state", "idle")
+        self.ok("project-agents", "close", a)
+        self.assertEqual(self.open(self.proj, "--task", "x", "--for", "again", caller=OTHER_MAIN)["opened"], "reopened")
+        ra = self.rec(a)
+        self.assertEqual([o["session_id"] for o in ra["owners"]], [MAIN, OTHER_MAIN])
+        self.known(ra["session_id"])
+        out = self.ok("project-agents", "take-task", "--session", ra["session_id"], "--json")[0]
+        self.assertEqual(json.loads(out)["from"], {"session_id": OTHER_MAIN, "agent_id": None})
+
     def unmanaged_here(self):
         facts = sessionfacts.Facts(sessionfacts.OK, (sessionfacts.Entry(4242, uid(50), self.proj, "busy one"),),
                                    frozenset())
@@ -943,7 +955,8 @@ class TestFirstTask(Env):
         self.assertIn("is held", err)
         self.mode(sid, "bypassPermissions")
         rc, out, err = self.pa("take-task", "--session", sid, "--json")
-        self.assertEqual((rc, json.loads(out), err), (0, {"text": "do it\nthen --this", "class": "bypassing"}, ""))
+        self.assertEqual((rc, json.loads(out), err), (0, {"text": "do it\nthen --this", "class": "bypassing",
+                                                         "from": {"session_id": MAIN, "agent_id": None}}, ""))
         self.assertFalse(os.path.lexists(store.task_path(a)))    # taken as ever
         self.assertEqual(self.pa("take-task", "--session", sid, "--json")[:2], (0, ""))
 
@@ -1015,6 +1028,19 @@ class TestFirstTask(Env):
         with store.lock():
             store.write_task(a, "well stamped", MAIN)
         self.assertEqual(self.take(sid)[0], "well stamped")
+
+    def test_a_task_with_no_opener_or_an_odd_one_is_still_handed_out(self):
+        a = self.open(self.proj, "--for", "t")["id"]
+        sid = self.known(self.rec(a)["session_id"])
+        path = store.task_path(a)
+        with open(path, encoding="utf-8") as fh:
+            task = json.load(fh)
+        for odd in (None, "x", {}, {"session_id": "nope", "agent_id": None}, {"session_id": MAIN, "agent_id": "pa-x"}):
+            with self.subTest(odd=odd):
+                with open(path, "w", encoding="utf-8", newline="\n") as fh:
+                    json.dump(dict(task, **{"from": odd}), fh)
+                rc, out, _err = self.pa("take-task", "--session", sid, "--json")
+                self.assertEqual((rc, json.loads(out)), (0, {"text": "t", "class": "prompting", "from": None}))
 
     def test_close_takes_a_held_task_away(self):
         a = self.open(self.proj, "--for", "t")["id"]

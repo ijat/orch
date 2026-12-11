@@ -9,7 +9,7 @@ from unittest import mock
 from pa_testbase import PABase, aid, owner, record, uid
 from test_project_agents import Env
 
-from orchlib import pa_check, pa_gate
+from orchlib import pa_check, pa_gate, sessionfacts
 from orchlib import pa_store as store
 
 MAIN = uid(1)
@@ -87,6 +87,24 @@ class TestPair(Hand):
         self.assertEqual(got, {"queued": True, "seq": 1, "state": "idle"})
         self.assertEqual(self.send(MAIN, A, "up"), {"queued": True, "seq": 1, "state": "main"})
         self.assertEqual(self.send(A, MAIN, "by session id")["seq"], 2)
+
+    def test_a_main_session_that_is_not_running_is_said(self):
+        """It still queues (the session may be resumed), but the sender hears that nobody reads it now."""
+        self.put(record(1, owners=[owner(MAIN), owner(OTHER_MAIN)]))
+        self.mode(A)
+
+        def said(*live, state=sessionfacts.OK):
+            entries = tuple(sessionfacts.Entry(40 + i, s, "/tmp/x", "") for i, s in enumerate(live))
+            with mock.patch.object(sessionfacts, "read", return_value=sessionfacts.Facts(state, entries, frozenset())):
+                rc, out, err = self.run_orch("project-agents", "send", MAIN, "--text", "up", "--caller", A)
+            self.assertEqual((rc, json.loads(out)["queued"]), (0, True))
+            return err
+        self.assertEqual(said(MAIN, A), "")
+        self.assertEqual(said(state=sessionfacts.UNKNOWN), "")
+        err = said(A)
+        self.assertIn("main session %s is not running" % MAIN, err)
+        self.assertNotIn(OTHER_MAIN, err)
+        self.assertIn("your owners that are running: %s" % OTHER_MAIN, said(A, OTHER_MAIN))
 
     def test_a_root_reaches_every_agent_below_and_is_reached(self):
         self.tree()

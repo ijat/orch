@@ -1642,7 +1642,7 @@ test('poll self: class and owners are read; an unknown class reads as null', () 
 
 // A fresh agent whose first task waits: the poll answers from `h`, a `hook mode` run makes the class known, `take-task`
 // prints the task once the class is known.
-type Hs = { stamp: string; cls: string | null; task: boolean; state: string; taken: number; text: string; held: boolean; inbox: Msg[]; owners?: Me['owners']; mode?: string | null }
+type Hs = { stamp: string; cls: string | null; task: boolean; state: string; taken: number; text: string; held: boolean; inbox: Msg[]; owners?: Me['owners']; from?: unknown; mode?: string | null }
 function fresh(on: On, init: Partial<Hs> = {}) {
   const w = world(on)
   const h: Hs = { stamp: 'prompting', cls: null, task: true, state: 'starting', taken: 0, text: 'do the thing', held: false, inbox: [], ...init }
@@ -1657,7 +1657,7 @@ function fresh(on: On, init: Partial<Hs> = {}) {
     h.taken++
     if (h.cls === null || h.held) return ok('', 'orch: the first task is held\n')
     h.task = false
-    return ok(JSON.stringify({ text: h.text, class: h.stamp }))
+    return ok(JSON.stringify({ text: h.text, class: h.stamp, from: h.from }))
   }
   return { w, h }
 }
@@ -1827,6 +1827,17 @@ test('a held task: nothing is submitted while the class is unknown; the inbox go
   expect(w.submits).toHaveLength(2) // held still: no task; the inbox message goes on
   expect(w.submits[1]).toMatch(/^\[orch\] Message 2/)
   expect(h.task).toBe(true)
+})
+
+test('a first task answers to the session that sent it, not to the agent\'s first owner', async ($, on) => {
+  const OPENER = '00000000-0000-4000-8000-0000000000aa'
+  const owners = [{ session_id: MAIN, agent_id: null }, { session_id: OPENER, agent_id: null }]
+  const { w } = fresh(on, { cls: 'prompting', mode: 'auto', state: 'idle', owners, from: { session_id: OPENER, agent_id: null } })
+  await start($, w)
+  await $.classic.UserPromptSubmit(prompted('auto'))
+  await w.clock.settle()
+  await tick(w)
+  expect(w.submits).toEqual([taskPrompt({ sessionId: OPENER, agentId: null }, 'do the thing')])
 })
 
 test('take-task is retried on each tick while a task waits and the class is known', async ($, on) => {

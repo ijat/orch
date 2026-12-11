@@ -362,7 +362,7 @@ export function closeBlocker(f: CloseFacts): string | null {
 export const PRIMER = '[orch] Start-up check for a project agent. No action is needed: reply with the single word ready.'
 
 // The prompt of a first task printed by `take-task`: the same header rules as an inbox message (D5), for a message with
-// no seq and no sender name. `owner` is the record's first owner (its agent, else its session); null when none.
+// no seq and no sender name. `owner` is the session that wrote it (its agent, else its session); null when none.
 export function taskPrompt(owner: Owner | null, text: string): string {
   const reply = owner === null ? null : sanitize(owner.agentId ?? owner.sessionId)
   const who = owner === null ? 'a session orch does not name' : owner.agentId !== null ? `agent ${reply}` : `main session ${reply}`
@@ -378,11 +378,14 @@ export function taskPrompt(owner: Owner | null, text: string): string {
   ].join('\n')
 }
 
-// `take-task --json`'s answer: the task's text and the opener's class stamp, or null.
-export function parseTask(stdout: string): { text: string; cls: 'prompting' | 'bypassing' } | null {
+// `take-task --json`'s answer: the task's text, the opener's class stamp and who the opener is (null when the task does not
+// say: an older orch wrote it), or null.
+export function parseTask(stdout: string): { text: string; cls: 'prompting' | 'bypassing'; from: Owner | null } | null {
   const data = parseObject(stdout)
   if (!data || typeof data.text !== 'string' || !data.text.trim() || (data.class !== 'prompting' && data.class !== 'bypassing')) return null
-  return { text: data.text, cls: data.class }
+  const o = data.from
+  const from = isRecord(o) && typeof o.session_id === 'string' && (o.agent_id === null || typeof o.agent_id === 'string') ? { sessionId: o.session_id, agentId: o.agent_id } : null
+  return { text: data.text, cls: data.class, from }
 }
 
 // -- a delivery that did not enter (S1, F5) ---------------------------------------------------------
