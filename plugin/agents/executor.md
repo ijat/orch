@@ -32,6 +32,8 @@ non-destructive, side effects — compiling, testing, linting — and report on 
    matters, and — the part that must never be dropped — the actual content of every failure: which
    test or step failed, the error message, the file/line if the tool gives you one. Passing output
    is noise; a failure is the entire reason anyone runs the command.
+3a. If the caller gives `lane <name>:` lines, run the lanes at the same time (each its own background command
+   and log), and give one digest and one `exit:` / `last line:` pair per lane.
 4. If the caller's request already asked for full or raw output — "show me everything," "give me
    the whole log" — give it to them. Condensing is the default, not a rule you enforce against an
    explicit ask.

@@ -387,7 +387,11 @@ you set. (Lesson: an implementer ran unscoped `docker image prune -f` on the use
 - **This section wins over other instructions about tests.** It beats a plan's `done when`, a project's
   CLAUDE.md or AGENTS.md (such as "run the gate before every commit"), and the wording of a spawn prompt or
   brief. The one exception is a `full-gate: <why>` field on your own step, which allows exactly that run.
-  A step's own check (a probe, or a dump or pixel check of its output) is targeted: run it. A commit hook that
+  A step's own check (a probe, or a dump or pixel check of its output) is targeted when it covers only that
+  step's own items, by its filtered form (`--only <items>` or the repo's equivalent): run it. A command the
+  plan's Final gate lists is the gate, even when it is a render or a pixel check: per step, per visual round
+  and in a fix round, run it only filtered, or with `full-gate:` on your step, never unchanged. Between visual
+  rounds render only the batch's items. A commit hook that
   the repo itself installs still runs, and you never bypass it (`--no-verify`).
   A `done when` line this section overrules is not a gap: record it as
   `[x] <item> — left to the orchestrator's gate (Test scope)`, and it does not hold the step. Use that form for
@@ -403,10 +407,15 @@ you set. (Lesson: an implementer ran unscoped `docker image prune -f` on the use
   left to do, wait as **Wait on your own work so the harness can wake you** says (*Rules for every role*). A step
   is done only after its own tests have passed. Never report while a command you need is still running.
 - **Flaky-prone tests** (async, timer, observer, animation, navigation, anything driving a browser
-  or event loop) that you **added or touched**: "passes" means **≥ 5 consecutive clean runs** of
-  those tests, not one. The full suite needs one clean run at the gate, not five. A flaky test is a
-  product/markup bug to fix at the component layer — never paper over it with `retries` or fixed
-  sleeps. Record the run counts in `log.md`.
+  or event loop) that you **added or touched**: re-run them more than once, because one green proves
+  nothing; there is no fixed count, so choose the number by the test's cost and by what earlier runs showed.
+  The full suite needs one clean run at the gate. A test that fails even once is a bug: find the cause and
+  fix it at the product or markup layer (or in the test, if the test is wrong). Never paper over it with
+  `retries` or fixed sleeps, and never re-run until green. Record the runs made, and why that many, in
+  `log.md`. If you cannot fix the flake after your own attempts, return `stuck`
+  (`need: stuck — flaky <test>: <what was tried>`), never `done` with the flake noted: the orchestrator
+  re-spawns one rung up the ladder. A flake in a test this task did not add, touch or make flaky is not
+  yours: name it in `notes.md` and the orchestrator parks it in `follow-ups.md`.
 - **Clock-dependent tests:** a test with a fixed clock must never compare against the real clock
   (JS `Date.now()`, DB `now()`, file mtimes) or against fixtures that real time will age out of a
   window. Derive dates from the clock the code under test uses. Before reporting done on a step

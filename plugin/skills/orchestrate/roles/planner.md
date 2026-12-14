@@ -226,6 +226,13 @@ gate beside review, and `orch plan-check` warns on a `done when` that asks for i
 field only where a step truly must run the whole gate itself (for example, the step changes the gate); it is
 the one thing that lets the implementer run it.
 
+A command the plan's Final gate lists is a gate command: a step's `done when` and Verification › Per step use
+it only in a filtered form (name the filter flag the repo has, such as `--only <items>`); a slow check with
+no filter runs only at the gate. `orch plan-check` warns on a gate command reused unchanged. When the Final
+gate holds commands that share no service, port or database, you may split it into `lane <name>:` lines;
+`orch:executor` runs the lanes together and reports each. Without lanes, nothing changes; keep commands
+that share a resource in one lane.
+
 For the few steps where a first attempt is likely to go wrong (algorithm core, concurrency protocol,
 delicate state change), also write a **sketch** at `<task-dir>/sketches/step-<N>.md` from
 `${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/templates/sketch.md`: pseudocode for the hard part plus the traps you expect. You can't compile or run

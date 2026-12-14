@@ -539,6 +539,56 @@ def whole_suite_command(text):
     return None
 
 
+_DIR_CHANGE_RE = re.compile(r"^(?:cd|pushd)(?:\s+\S+)?$")      # a bare directory change is a prefix, never a command to match
+# a Per step line or list item that opens with a step id: `Step 3a:`, `- 3:`, `Steps 3`
+_STEP_REF_RE = re.compile(r"\bSteps?\s+(\d+[a-z]?)\b|^[ \t]*[-*][ \t]+(\d+[a-z]?)[ \t]*[:.)]", re.M)
+
+
+def _per_step_text_without(block, skip_ids):
+    """`block` minus the segments that open with a reference to a step id in `skip_ids` (a step with `full-gate:`)."""
+    if not skip_ids:
+        return block
+    cuts = [m.start() for m in _STEP_REF_RE.finditer(block)]
+    segs = [block[a:b] for a, b in zip([0] + cuts, cuts + [len(block)]) if a != b]
+    keep = []
+    for seg in segs:
+        m = _STEP_REF_RE.match(seg)
+        if m and (m.group(1) or m.group(2)) in skip_ids:
+            continue
+        keep.append(seg)
+    return "".join(keep)
+
+
+def _command_parts(text):
+    """Every command in a backtick span of `text`: split on `&&`, `||`, `;`, trimmed, spaces collapsed; a bare `cd`/`pushd` dropped."""
+    out = []
+    for span in _SPAN_RE.findall(text or ""):
+        for part in re.split(r"\s*(?:&&|\|\||;)\s*", span.strip().lstrip("$").strip()):
+            part = " ".join(part.split())
+            if part and not _DIR_CHANGE_RE.match(part):
+                out.append(part)
+    return out
+
+
+def final_gate_commands(plan):
+    """The commands Verification > Final gate lists (whole-suite ones left to `whole_suite_command`), as a set."""
+    ver = plan.find("verification")
+    out = set()
+    for sub in (ver.subs if ver is not None else ()):
+        if "final gate" in sub.title.lower():
+            out.update(c for c in _command_parts(plan.block(sub.start + 1, sub.end))
+                       if not any(r.match(c) for r in SUITE_CMD_RES))
+    return out
+
+
+def reused_gate_command(text, gate):
+    """The first command in `text` that is one of `gate` unchanged (a filtered form differs, so it does not match)."""
+    for c in _command_parts(text):
+        if c in gate:
+            return c
+    return None
+
+
 def check_plan(plan, lite=False):
     """[(level, message)] with level FAIL or WARN."""
     out = []
@@ -583,6 +633,7 @@ def check_plan(plan, lite=False):
                 bad.append(tok)
         if bad:
             out.append(("WARN", "step %s: non-absolute path(s) in files: %s" % (st.id, ", ".join(bad[:4]) + (" …" if len(bad) > 4 else ""))))
+    gate = final_gate_commands(plan)
     # the binding block of every step: a revision that restates a step, or adds one, replaces the original text
     for st in plan.current_steps():
         dw = st.field_text("done when") or ""
@@ -596,12 +647,22 @@ def check_plan(plan, lite=False):
             if cmd:
                 out.append(("WARN", "step %s: `%s` runs the whole suite; the orchestrator runs the gate \u2014 name the step's "
                             "targeted tests, or add `full-gate: <why>`" % (st.id, cmd)))
+        if gate and st.field_text("full-gate") is None:
+            cmd = reused_gate_command(dw, gate)
+            if cmd:
+                out.append(("WARN", "step %s: `%s` is a Final-gate command; run it filtered, or add `full-gate: <why>`"
+                            % (st.id, cmd)))
     ver = plan.find("verification")
     for sub in (ver.subs if ver is not None else ()):
         if "per step" in sub.title.lower():
             cmd = whole_suite_command(plan.block(sub.start + 1, sub.end))
             if cmd:
                 out.append(("WARN", "Verification \u203a Per step: `%s` runs the whole suite per step; move it to Final gate" % cmd))
+            skip = {st.id for st in plan.current_steps() if st.field_text("full-gate") is not None}
+            cmd = reused_gate_command(_per_step_text_without(plan.block(sub.start + 1, sub.end), skip), gate)
+            if cmd:
+                out.append(("WARN", "Verification \u203a Per step: `%s` is a Final-gate command; run it filtered, or run it "
+                            "only at the gate" % cmd))
     if not plan.planned_against:
         out.append(("WARN", "no `planned against:` header (brief freshness checks will say unknown)"))
     if summary is not None and plan.steps:

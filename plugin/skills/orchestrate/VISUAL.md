@@ -16,6 +16,9 @@ strikes, a check-in stop, an escalation, a usage re-spawn; `orch brief implement
 director's accepts are final; its escalations arrive as `blocked` — one about a recorded user decision
 goes straight to the user (rungs 1–2 can't answer it), any other works the rung ladder first.
 
+Between rounds the implementer renders only the batch's items (the filtered form); the full render is the
+gate's, run once.
+
 **Pilot batches:** a step with `pilot: <items>` runs those items first as their own spawn, at the
 step's tier (`TIERS.md` pilots a gate-passing mechanical step with per-item checks at `haiku/medium`).
 Measure it by the 5h usage it moved: `orch usage` right before the spawn and right after the

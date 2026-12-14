@@ -890,7 +890,7 @@ worktree has uncommitted changes: the range sees only commits. Spawn
 may run concurrently.
 
 **Gate alongside review.** In the same turn, start `orch:executor` in the background on the plan's Verification
-commands at the same tip; it reads the tree and changes nothing. A failure is a finding: route it with the
+commands at the same tip (pass the Final gate's `lane <name>:` lines as written, so `orch:executor` runs the lanes together); it reads the tree and changes nothing. A failure is a finding: route it with the
 review's findings (step 9). The gate starts beside a **real review round** (round 1, a fresh round N+1, a round
 for a tip that moved after a pass), and after a **fix batch** at the tip where its check (or a security re-review)
 leaves nothing open, never beside that check: a check that opens more fixes moves the tip and the run
@@ -980,7 +980,7 @@ whole-repository review is a security round on the task branch: its findings are
 
 When review passes (no routed finding still open):
 
-1. Journal the final gate — the plan's Verification commands, once, via `orch:executor`, passed at the
+1. Journal the final gate — the plan's Verification commands (its `lane <name>:` lines as written), once, via `orch:executor`, passed at the
    task-branch tip. Step 8's run counts when no commit followed it; any later commit means running it again, unless every
    commit since is docs-only (`orch merge` accepts the gate at that ancestor):
    `orch journal final_gate verdict=pass sha=<tip> command="<gate command>"`.

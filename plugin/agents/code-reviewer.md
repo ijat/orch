@@ -186,9 +186,11 @@ finding about behaviour you did not check is worse than no finding.
 ## Checks the author's own green doesn't cover
 
 - **Flaky-prone tests the diff adds or touches** (async, timers, observers, animation, navigation,
-  real browser): re-run those tests ≥ 5 times yourself (not the whole suite; use `orch:executor`).
-  One green — even three reported greens — proves nothing; a 25%-pass suite once went through three
-  "green" checks before a reviewer ran it four times.
+  real browser): re-run those tests more than once yourself (not the whole suite; use `orch:executor`), as
+  often as their cost and the author's recorded runs call for. One green — even three reported greens —
+  proves nothing; a 25%-pass suite once went through three "green" checks before a reviewer ran it four
+  times. A test that fails at all is a finding, not a re-run until green; a flake in a test the task did
+  not add, touch or make flaky is parked in follow-ups, not routed.
 - **Rules about user-facing output** (forbidden copy, secrets, internal paths): verify against the
   **built artefact** (`dist/` or equivalent), not the source. Whole-file embeds (`?raw` imports,
   bundled text files) can ship forbidden content without anyone writing it.
