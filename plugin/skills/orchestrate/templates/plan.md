@@ -99,13 +99,17 @@
 ### Per step (targeted)
 
 <!-- Per step: the exact command(s) running only the tests that cover the files that step touches
-     or adds. Never the full suite here. Flaky-prone (async/timer/browser) tests added or touched:
-     ≥ 5 consecutive clean runs. -->
+     or adds. Never the full suite here, and never a command listed in the Final gate unchanged: use its
+     filtered form (`--only <items>` or the repo's equivalent). Flaky-prone (async/timer/browser) tests
+     added or touched: re-run more than once, the number by cost and history; a failure is fixed at its
+     cause, never re-run until green. -->
 
 ### Final gate (once, alongside review)
 
 <!-- Exact full-suite, lint and build commands, run once after the last step via `orch:executor` (one
-     clean run), plus any manual check automation can't cover. -->
+     clean run), plus any manual check automation can't cover. Optional: split it into `lane <name>:`
+     lines for commands that share no service, port or database; `orch:executor` runs the lanes together
+     and reports each. -->
 
 ## Risks and unknowns
 
