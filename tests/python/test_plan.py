@@ -482,6 +482,36 @@ class TestCheck(unittest.TestCase):
         # a filtered form in Per step is fine
         self.assertEqual(self.reuse_warns(base.replace("Run from the repo root.\n", "Run `just miniapp-screens --only S11`.\n", 1)), [])
 
+    def test_reuse_warning_ignores_a_directory_prefix_in_the_gate(self):
+        base = fixture("standard.md").replace("`pytest -q` and `ruff check src`.", "`cd app && just miniapp-screens` and `ruff check src`.")
+        old = "- done when: the views test passes."
+        for filtered in ("`cd app && just miniapp-screens --only S11`", "`just miniapp-screens --only S11`",
+                         "`cd app && pnpm vitest run src/x.test.ts`", "`pushd app && cargo build`"):
+            self.assertEqual(self.reuse_warns(base.replace(old, "- done when: %s passes." % filtered)), [], filtered)
+        # the unfiltered command still warns once, naming the command and not the `cd`
+        w = self.reuse_warns(base.replace(old, "- done when: `cd app && just miniapp-screens` passes."))
+        self.assertEqual(len(w), 1, w)
+        self.assertIn("`just miniapp-screens`", w[0])
+        self.assertNotIn("`cd app`", w[0])
+
+    def test_per_step_reuse_warning_skips_a_step_with_full_gate(self):
+        base = fixture("standard.md").replace("`pytest -q` and `ruff check src`.", "`just miniapp-screens` and `ruff check src`.")
+        old = "- Step 3: `pytest tests/test_views.py`. Step 3a: `pytest tests/test_redirect.py`."
+        self.assertIn(old, base)
+        # step 3 names the gate command: warns without `full-gate:`, silent with it
+        text = base.replace(old, "- Step 3: `just miniapp-screens`. Step 3a: `pytest tests/test_redirect.py`.")
+        self.assertEqual(len(self.reuse_warns(text)), 1)
+        done = "- done when: the views test passes."
+        with_fg = text.replace(done, done + "\n- full-gate: this step changes the screens.")
+        self.assertEqual(self.reuse_warns(with_fg), [])
+        # a list item form, and another step's mention still warns
+        listed = base.replace(old, "- 3: `just miniapp-screens`\n- 3a: `just miniapp-screens`")
+        self.assertEqual(len(self.reuse_warns(listed)), 1)
+        self.assertEqual(self.reuse_warns(listed.replace(done, done + "\n- full-gate: why")).__len__(), 1)  # step 3a still names it
+        # text before any step reference is kept
+        pre = base.replace("Run from the repo root.\n", "Run from the repo root. Never run `just miniapp-screens` here.\n", 1)
+        self.assertEqual(len(self.reuse_warns(pre.replace(done, done + "\n- full-gate: why"))), 1)
+
     def test_no_reuse_warning_without_a_final_gate_or_for_a_suite_command(self):
         base = fixture("standard.md")
         old = "- done when: the views test passes."

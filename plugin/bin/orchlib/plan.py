@@ -539,13 +539,33 @@ def whole_suite_command(text):
     return None
 
 
+_DIR_CHANGE_RE = re.compile(r"^(?:cd|pushd)(?:\s+\S+)?$")      # a bare directory change is a prefix, never a command to match
+# a Per step line or list item that opens with a step id: `Step 3a:`, `- 3:`, `Steps 3`
+_STEP_REF_RE = re.compile(r"\bSteps?\s+(\d+[a-z]?)\b|^[ \t]*[-*][ \t]+(\d+[a-z]?)[ \t]*[:.)]", re.M)
+
+
+def _per_step_text_without(block, skip_ids):
+    """`block` minus the segments that open with a reference to a step id in `skip_ids` (a step with `full-gate:`)."""
+    if not skip_ids:
+        return block
+    cuts = [m.start() for m in _STEP_REF_RE.finditer(block)]
+    segs = [block[a:b] for a, b in zip([0] + cuts, cuts + [len(block)]) if a != b]
+    keep = []
+    for seg in segs:
+        m = _STEP_REF_RE.match(seg)
+        if m and (m.group(1) or m.group(2)) in skip_ids:
+            continue
+        keep.append(seg)
+    return "".join(keep)
+
+
 def _command_parts(text):
-    """Every command in a backtick span of `text`: split on `&&`, `||`, `;`, trimmed, spaces collapsed."""
+    """Every command in a backtick span of `text`: split on `&&`, `||`, `;`, trimmed, spaces collapsed; a bare `cd`/`pushd` dropped."""
     out = []
     for span in _SPAN_RE.findall(text or ""):
         for part in re.split(r"\s*(?:&&|\|\||;)\s*", span.strip().lstrip("$").strip()):
             part = " ".join(part.split())
-            if part:
+            if part and not _DIR_CHANGE_RE.match(part):
                 out.append(part)
     return out
 
@@ -638,7 +658,8 @@ def check_plan(plan, lite=False):
             cmd = whole_suite_command(plan.block(sub.start + 1, sub.end))
             if cmd:
                 out.append(("WARN", "Verification \u203a Per step: `%s` runs the whole suite per step; move it to Final gate" % cmd))
-            cmd = reused_gate_command(plan.block(sub.start + 1, sub.end), gate)
+            skip = {st.id for st in plan.current_steps() if st.field_text("full-gate") is not None}
+            cmd = reused_gate_command(_per_step_text_without(plan.block(sub.start + 1, sub.end), skip), gate)
             if cmd:
                 out.append(("WARN", "Verification \u203a Per step: `%s` is a Final-gate command; run it filtered, or run it "
                             "only at the gate" % cmd))
