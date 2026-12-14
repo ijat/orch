@@ -456,6 +456,50 @@ class TestCheck(unittest.TestCase):
         self.assertEqual(self.suite_warns(base.replace("## Files and areas touched\n", "## Files and areas touched\n\n`make test`\n", 1)), [])
         self.assertEqual(self.suite_warns(base), [])
 
+    def reuse_warns(self, text):
+        return [m for m in self.warns(text) if "is a Final-gate command" in m]
+
+    def test_warn_final_gate_command_reused_in_a_step_or_per_step(self):
+        base = fixture("standard.md").replace("`pytest -q` and `ruff check src`.", "`just miniapp-screens` and `ruff check src`.")
+        old = "- done when: the views test passes."
+        self.assertEqual(self.reuse_warns(base), [])
+        # M14 shape: the gate command, unchanged, in a step's done when; extra spaces do not hide it
+        for written in ("`just miniapp-screens`", "`just  miniapp-screens `", "`cd app && just miniapp-screens`"):
+            w = self.reuse_warns(base.replace(old, "- done when: %s passes." % written))
+            self.assertEqual(len(w), 1, written)
+            self.assertIn("step 3: `just miniapp-screens`", w[0])
+            self.assertIn("run it filtered, or add `full-gate: <why>`", w[0])
+        # a filtered form is a different command
+        self.assertEqual(self.reuse_warns(base.replace(old, "- done when: `just miniapp-screens --only S11` passes.")), [])
+        # full-gate: lets the step run it
+        ok = base.replace(old, "- done when: `just miniapp-screens` passes.\n- full-gate: this step changes the screens.")
+        self.assertEqual(self.reuse_warns(ok), [])
+        # the gate command named in Per step
+        text = base.replace("Run from the repo root.\n", "Run from the repo root. After step 3 run `just miniapp-screens`.\n", 1)
+        w = self.reuse_warns(text)
+        self.assertEqual(len(w), 1, w)
+        self.assertIn("Verification \u203a Per step: `just miniapp-screens` is a Final-gate command", w[0])
+        # a filtered form in Per step is fine
+        self.assertEqual(self.reuse_warns(base.replace("Run from the repo root.\n", "Run `just miniapp-screens --only S11`.\n", 1)), [])
+
+    def test_no_reuse_warning_without_a_final_gate_or_for_a_suite_command(self):
+        base = fixture("standard.md")
+        old = "- done when: the views test passes."
+        no_gate = base.replace("### Final gate (once, before review)\n\n`pytest -q` and `ruff check src`.\n", "")
+        self.assertNotIn("Final gate", no_gate)
+        self.assertEqual(self.reuse_warns(no_gate.replace(old, "- done when: `just miniapp-screens` passes.")), [])
+        # a suite command that is also in Final gate keeps only the existing warning
+        text = base.replace(old, "- done when: `pytest -q` passes.")
+        self.assertEqual(self.reuse_warns(text), [])
+        self.assertEqual(len(self.suite_warns(text)), 1)
+        cargo = base.replace("`pytest -q` and `ruff check src`.", "`cargo test` and `ruff check src`.").replace(old, "- done when: `cargo test` passes.")
+        self.assertEqual(self.reuse_warns(cargo), [])
+        self.assertEqual(len(self.suite_warns(cargo)), 1)
+        # the same command with a suite-gate warning plus a reused non-suite gate command: one line each
+        both = base.replace(old, "- done when: `pytest -q` and `ruff check src` pass.")
+        self.assertEqual(len(self.reuse_warns(both)), 1)
+        self.assertEqual(len(self.suite_warns(both)), 1)
+
     def test_full_gate_is_a_known_field(self):
         text = fixture("standard.md").replace("- done when: the views test passes.", "- done when: x.\n- full-gate: why")
         st = [s for s in pl.parse_plan(text).steps if s.id == "3"][0]
