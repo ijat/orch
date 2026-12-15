@@ -78,6 +78,13 @@ class TestSetting(core.Base):
         self.assertEqual(self.ok("setting", "get", "artifact_autoprune")[0], "off\n")
         self.assertIn("must be one of: on | off", self.refuse(1, "setting", "set", "artifact_autoprune", "maybe"))
 
+    def test_tool_view_settings_default_on_and_take_on_off(self):
+        for name in ("outline_reads", "compact_grep"):
+            self.assertEqual(self.ok("setting", "get", name)[0], "on\n")
+            self.ok("setting", "set", name, "off")
+            self.assertEqual(self.ok("setting", "get", name)[0], "off\n")
+            self.assertIn("must be one of: on | off", self.refuse(1, "setting", "set", name, "maybe"))
+
     def test_session_tracking_defaults_on_and_takes_on_off(self):
         self.assertEqual(self.ok("setting", "get", "session_tracking")[0], "on\n")
         self.ok("setting", "set", "session_tracking", "off")
