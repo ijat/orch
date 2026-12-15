@@ -1,5 +1,4 @@
-"""orch hook view: the PostToolUse hook that shortens a whole-file Read of a big task .md file (and, from step 2,
-long grep output). Runs the real launcher with ORCH_DIR and ORCH_DATA on a temp dir."""
+"""orch hook view: the PostToolUse hook that shortens a whole-file Read of a big task .md file and long grep output. Runs the real launcher with ORCH_DIR and ORCH_DATA on a temp dir."""
 import json
 import os
 import shutil
@@ -197,17 +196,175 @@ class ReadOutline(Case):
         self.assertTrue(rows[21].startswith("L31-"), rows[21])
 
 
+class GrepCompaction(Case):
+    def bash(self, cmd, stdout, **resp):
+        p = {"tool_name": "Bash", "tool_input": {"command": cmd},
+             "tool_response": dict({"stdout": stdout, "stderr": "warn", "interrupted": False, "isImage": False}, **resp)}
+        res = self.run_hook(json.dumps(p))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return res.stdout
+
+    def compacted(self, cmd, stdout, **resp):
+        out = self.bash(cmd, stdout, **resp)
+        self.assertTrue(out, "expected a compacted view for %r" % cmd)
+        h = json.loads(out)["hookSpecificOutput"]
+        self.assertEqual(h["hookEventName"], "PostToolUse")
+        new = h["updatedToolOutput"]
+        self.assertLess(len(new["stdout"]), len(stdout))
+        self.assertEqual(new["stderr"], "warn")
+        self.assertEqual(new["interrupted"], False)
+        return new["stdout"]
+
+    def files(self, n_files=80, per=5, width=60):
+        return "".join("src/f%02d.py:%d:%s\n" % (f, i + 1, "x" * width) for f in range(n_files) for i in range(per))
+
+    def test_rg_over_80_files_is_grouped(self):
+        out = self.files()
+        self.assertGreater(len(out), 6000)
+        text = self.compacted("rg -n foo", out)
+        rows = text.split("\n")
+        self.assertTrue(rows[0].startswith("[orch view: grep output compacted by the orch plugin; 400 lines in 80 files ("), rows[0])
+        self.assertIn("ORCH_RAW=1", rows[0])
+        self.assertIn("setting compact_grep", rows[0])
+        self.assertEqual(rows[1], "src/f00.py (5 lines)")
+        self.assertEqual(rows[2], "  1:" + "x" * 60)
+        # 150 shown lines, 5 per file: 30 files shown, 50 omitted
+        self.assertIn("\u2192 150 shown;", rows[0])
+        self.assertEqual(rows.count("src/f29.py (5 lines)"), 1)
+        self.assertNotIn("src/f30.py (5 lines)", rows)
+        more = [r for r in rows if r.startswith("\u2026 50 more files not shown: ")]
+        self.assertEqual(len(more), 1)
+        self.assertTrue(more[0].startswith("\u2026 50 more files not shown: src/f30.py (5), src/f31.py (5)"))
+        self.assertEqual(more[0].count("("), 40)
+        self.assertIn("\u2026 and 10 more files", rows)
+
+    def test_at_most_10_lines_per_file(self):
+        out = "".join("a.py:%d:%s\n" % (i, "y" * 50) for i in range(1, 201)) + "b.py:1:" + "z" * 50 + "\n"
+        rows = self.compacted("rg -n y", out).split("\n")
+        self.assertEqual(rows[1], "a.py (200 lines)")
+        self.assertEqual(rows[2:12], ["  %d:%s" % (i, "y" * 50) for i in range(1, 11)])
+        self.assertEqual(rows[12], "b.py (1 lines)")
+
+    def test_context_lines_and_separators(self):
+        out = ""
+        for f in range(60):
+            out += "plugin/bin/orchlib/f%d.py-%d-ctx %s\nplugin/bin/orchlib/f%d.py:%d:hit %s\n--\n" % (f, 4, "c" * 100, f, 5, "h" * 100)
+        self.assertGreater(len(out), 6000)
+        rows = self.compacted("grep -rn -C 2 hit d", out).split("\n")
+        self.assertIn("120 lines in 60 files", rows[0])    # separators are not counted
+        self.assertEqual(rows[1], "plugin/bin/orchlib/f0.py (2 lines)")
+        self.assertEqual(rows[2], "  4-ctx " + "c" * 100)
+        self.assertEqual(rows[3], "  5:hit " + "h" * 100)
+        self.assertNotIn("--", rows)
+
+    def test_hyphenated_path_context_uses_the_path_just_seen(self):
+        out = "".join("my-file-2-x.py:%d:%s\nmy-file-2-x.py-%d-%s\n" % (i, "a" * 100, i + 1, "b" * 100) for i in range(1, 60, 2))
+        self.assertGreater(len(out), 6000)
+        rows = self.compacted("rg -n -A1 a", out).split("\n")
+        self.assertEqual(rows[1], "my-file-2-x.py (60 lines)")
+
+    def test_single_file_grep_is_cut_and_capped(self):
+        out = "".join("%d:%s\n" % (i, "w" * 80) for i in range(1, 301))
+        rows = self.compacted("grep -n w f", out).split("\n")
+        self.assertTrue(rows[0].startswith("[orch view: grep output compacted by the orch plugin; 300 lines ("), rows[0])
+        self.assertEqual(len(rows), 1 + 150 + 1 + 1)       # header, 150 lines, "more lines", trailing newline
+        self.assertEqual(rows[1], "1:" + "w" * 80)
+        self.assertEqual(rows[151], "\u2026 150 more lines not shown")
+
+    def test_unparsable_lines_ungroup(self):
+        good = "".join("a/f%d.py:%d:%s\n" % (i % 7, i, "g" * 300) for i in range(60))      # 60 of 100 lines parse
+        bad = "".join("no path here %d %s\n" % (i, "u" * 300) for i in range(40))
+        out = good + bad
+        self.assertGreater(len(out), 6000)
+        rows = self.compacted("rg -n x", out).split("\n")
+        self.assertTrue(rows[0].startswith("[orch view: grep output compacted by the orch plugin; 100 lines (%d characters)" % len(out)), rows[0])
+        cut = lambda line: line[:200] + "\u2026[+%d chars]" % (len(line) - 200)
+        self.assertEqual(rows[1], cut("a/f0.py:0:" + "g" * 300))      # in order, not grouped, each line cut
+        self.assertEqual(rows[2], cut("a/f1.py:1:" + "g" * 300))
+        self.assertEqual(rows[61], cut("no path here 0 " + "u" * 300))
+        self.assertEqual(len(rows), 1 + 100 + 1)               # all 100 lines fit under the cap; trailing newline
+
+    def test_a_few_unparsable_lines_stay_in_their_file(self):
+        out = "".join("plugin/bin/orchlib/f%d.py:%d:%s\n" % (i % 30, i, "g" * 60) for i in range(95)) + "".join("odd line %d\n" % i for i in range(5))
+        self.assertGreater(len(out), 6000)
+        rows = self.compacted("rg -n x", out).split("\n")
+        self.assertIn("100 lines in 30 files", rows[0])
+        self.assertEqual(rows[1], "plugin/bin/orchlib/f0.py (4 lines)")      # 4 matches of f0 (i = 0, 30, 60, 90); the odd lines join f29, the last file
+
+    def test_a_5000_character_line_is_cut_with_the_count(self):
+        out = "big.txt:1:" + "q" * 5000 + "\n" + self.files(10, 10, 40)
+        rows = self.compacted("rg -n q", out).split("\n")
+        self.assertEqual(rows[1], "big.txt (1 lines)")
+        self.assertEqual(rows[2], "  1:" + "q" * 200 + "\u2026[+4800 chars]")
+
+    def test_last_pipeline_stage_decides(self):
+        out = self.files()
+        self.assertEqual(self.bash("grep -rn x . | wc -l", out), "")
+        self.assertEqual(self.bash("rg -n foo | head -5", out), "")
+        self.assertEqual(self.bash('echo "grep" ; ls', out), "")
+        self.assertEqual(self.bash("rg foo; echo done", out), "")
+        self.assertEqual(self.bash("rg foo || echo none", out), "")
+        self.compacted("cd d && rg foo", out)
+        self.compacted("ls | rg foo", out)
+        self.compacted("FOO=1 command grep -rn foo .", out)
+        self.compacted("rg foo 2>/dev/null", out)
+        self.compacted("rg foo 2>&1", out)
+        self.compacted("git -C repo grep -n foo", out)
+        self.compacted("git -c core.quotepath=off -C repo grep -n foo", out)
+        self.compacted("egrep -rn foo .", out)
+        self.compacted("fgrep -rn foo .", out)
+
+    def test_commands_that_are_not_a_plain_match_list(self):
+        out = self.files()
+        for cmd in ("grep -c x *", "grep --count x *", "rg --count-matches x", "rg -l x", "rg -rl x", "grep -rL x .",
+                    "rg --files-with-matches x", "rg --files", "rg --json x", "grep -q x f", "rg --quiet x",
+                    "rg --files-without-match x", "rg --heading x", "grep -rn x . > out.txt", "rg foo >> out.txt",
+                    "rg foo > out.txt", "rg foo >/dev/null", "rg foo 1>out.txt", "rg foo &>out.txt", "rg foo>out.txt",
+                    "rg foo &", "rg foo $(pwd)", "rg `pwd` x", "(rg foo)", "rg foo <<EOF\nx\nEOF", "ORCH_RAW=1 rg foo",
+                    "rg foo; ORCH_RAW=1 true", "cat f", "ls -la", "python3 -c 'print(1)'"):
+            self.assertEqual(self.bash(cmd, out), "", cmd)
+        self.assertEqual(self.bash("rg 'foo", out), "")      # unbalanced quote
+        self.assertEqual(self.bash("rg foo", out, isImage=True), "")
+        self.assertTrue(self.bash("rg foo", out))            # control
+
+    def test_flag_after_double_dash_is_a_path(self):
+        self.compacted("rg -n foo -- -l", self.files())
+
+    def test_size_threshold(self):
+        line = "a.py:1:" + "x" * 52 + "\n"      # 60 characters
+        self.assertEqual(len(line * 100), 6000)
+        self.assertEqual(self.bash("rg foo", line * 100), "")      # at the limit: left alone
+        self.assertTrue(self.bash("rg foo", line * 100 + "a.py:2:x\n"))
+
+    def test_a_result_that_is_not_shorter_is_dropped(self):
+        # 31 lines of exactly 200 characters, one per file: nothing is cut, and the view adds a header and file rows
+        out = "".join("f%02d.py:1:" % i + "x" * 189 + "\n" for i in range(31))
+        self.assertGreater(len(out), 6000)
+        self.assertEqual(self.bash("rg foo", out), "")
+
+    def test_setting_off(self):
+        out = self.files()
+        self.assertTrue(self.bash("rg foo", out))
+        self.set_setting("compact_grep", "off")
+        self.assertEqual(self.bash("rg foo", out), "")
+        self.set_setting("outline_reads", "off")
+        self.set_setting("compact_grep", "on")
+        self.assertTrue(self.bash("rg foo", out))      # the two settings are independent
+
+    def test_other_tool_keys_unchanged(self):
+        out = self.files()
+        p = {"tool_name": "Bash", "tool_input": {"command": "rg foo"},
+             "tool_response": {"stdout": out, "stderr": "e", "interrupted": False, "isImage": False, "backgroundTaskId": "t1"}}
+        new = json.loads(self.run_hook(json.dumps(p)).stdout)["hookSpecificOutput"]["updatedToolOutput"]
+        self.assertEqual({k: v for k, v in new.items() if k != "stdout"},
+                         {k: v for k, v in p["tool_response"].items() if k != "stdout"})
+
+
 class FailOpen(Case):
     def test_malformed_stdin(self):
         for text in ("", "not json", "[]", "null", '{"tool_name": "Read"}', '{"tool_name":"Read","tool_input":3,"tool_response":4}'):
             res = self.run_hook(text)
             self.assertEqual((res.returncode, res.stdout), (0, ""), text)
-
-    def test_bash_stub(self):
-        p = {"tool_name": "Bash", "tool_input": {"command": "grep -rn x ."},
-             "tool_response": {"stdout": "a:1:x\n" * 5000, "stderr": ""}}
-        res = self.run_hook(json.dumps(p))
-        self.assertEqual((res.returncode, res.stdout), (0, ""))
 
     def test_other_tool(self):
         res = self.run_hook(json.dumps({"tool_name": "Write", "tool_input": {}, "tool_response": {}}))
