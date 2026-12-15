@@ -1,7 +1,7 @@
 import { expect, mock } from 'claude-code/testing'
 import type { On } from 'claude-code'
 import type { Engine, MockClock } from 'claude-code/testing'
-import { SLOW_TEST_MS, test } from './fixtures/budget'
+import { test } from './fixtures/budget'
 import { l6 } from './fixtures/pa-l6-poll-sequence'
 
 import {
@@ -2144,7 +2144,8 @@ test('S1: a hook-mode run that throws blocks', async ($, on) => {
   expect(acks(w)).toEqual([])
 })
 
-test('S1: a delivery check past the hook budget (its mode run waits behind a slow one) blocks; the message stays queued', { timeoutMs: SLOW_TEST_MS }, async ($, on) => {
+// timeoutMs: about 2.5 x the kit's 40 s no-JIT hook budget; S1 waits ~1.5 x the budget for the cut and its late runs.
+test('S1: a delivery check past the hook budget (its mode run waits behind a slow one) blocks; the message stays queued', { timeoutMs: 100_000 }, async ($, on) => {
   const { w, k } = crossing(on)
   w.engine = () => 'auto'
   w.fire = e => $.classic.UserPromptSubmit(e as never)
@@ -2153,17 +2154,14 @@ test('S1: a delivery check past the hook budget (its mode run waits behind a slo
   expect(acks(w)).toEqual(['--ack=3'])
   // The kit's budget, not a fixed 10 s: 40 s in a build with no JIT (where `claude plugin test` runs hooks), 10 s otherwise.
   expect(w.budgetMs).toBeGreaterThan(0)
-  const slowMs = w.budgetMs + 2_000
+  // Each mode run takes 0.75 x the budget, under it, since the test's own process.run is a hook cut at the same budget.
+  // The check's run queues behind the typed prompt's, so the check waits ~1.5 x the budget and is cut at the budget.
+  const slowMs = w.budgetMs * 0.75
   const base = w.mode
-  let slow = true // only the typed prompt's run is slow; the check's own run, queued behind it, is quick
-  w.mode = stdin => {
-    if (!slow) return base(stdin)
-    slow = false
-    return new Promise<Ran>(resolve => setTimeout(() => resolve(base(stdin) as Ran), slowMs))
-  }
-  await $.classic.UserPromptSubmit(prompted('default')) // a typed prompt: its mode run starts and outlasts the hook budget
+  w.mode = stdin => new Promise<Ran>(resolve => setTimeout(() => resolve(base(stdin) as Ran), slowMs))
+  await $.classic.UserPromptSubmit(prompted('default')) // a typed prompt: its mode run starts and takes 0.75 x the budget
   w.poll = () => pollOut({ inbox: [{ seq: 4, text: 'next' }], mode: k.mode })
-  const deadline = Date.now() + slowMs + 10_000
+  const deadline = Date.now() + 2 * w.budgetMs + 10_000
   void tick(w)
   while (w.blocks.length === 0 && Date.now() < deadline) await new Promise(r => setTimeout(r, 100))
   expect(w.blocks).toHaveLength(1)
