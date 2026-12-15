@@ -33,11 +33,15 @@ GREP_TOOLS = ("grep", "egrep", "fgrep", "rg")
 # so that the lines do not carry their file
 DENY_LONG = ("--count", "--count-matches", "--files-with-matches", "--files-without-match", "--files", "--json",
              "--quiet", "--heading", "--null", "--null-data", "--name-only", "--open-files-in-pager", "--help",
-             "--type-list", "--version")
-# short letters, also inside a cluster such as `-rl`, per tool: count, list, quiet, and the null separators; rg's `-h` is
-# its help (grep's and git grep's `-h` is no-filename, which stays); git grep's `-O` opens a pager. `-0` is rg's null.
+             "--type-list", "--version", "--pretty")
+# short letters, anywhere in a cluster such as `-rl`, per tool: count, list, quiet, and the null separators; rg's `-h` is
+# its help (grep's and git grep's `-h` is no-filename, which stays); git grep's `-O` opens a pager.
 DENY_SHORT = {"grep": "clLqZz", "rg": "clLqh", "git": "clLqOz"}
-DENY_WORD = {"rg": ("-0",)}
+# rg's null separator `-0` and its `-p` (headings) are also common in values glued to a flag (`-A0`, `-m10`, `-tpy`): rg
+# reads the rest of a cluster after a letter that takes a value as that value, so these count only before such a letter
+# (`-n0` is `-n -0`; `-nA0` is `-n -A 0`).
+RG_DENY_SWITCH = "0p"
+RG_VALUE_SHORT = "ABCEMTdefgjmrt"     # rg 14.1.1 --help: the short flags that take a value
 
 _HEADING = re.compile(r"^(#{1,3}) +(\S.*?)\s*$")
 _FENCE = re.compile(r"^\s{0,3}(```|~~~)")
@@ -174,6 +178,21 @@ def _stdout_redirected(seg):
     return False
 
 
+def _denied_short(word, family):
+    """Whether a short-flag word (`-rl`, `-n0`) holds a denied switch: a DENY_SHORT letter anywhere in it (a value glued
+    to its flag may hold one too: no compaction, which is safe), or for rg a RG_DENY_SWITCH before its first letter
+    that takes a value."""
+    if any(ch in DENY_SHORT[family] for ch in word[1:]):
+        return True
+    if family == "rg":
+        for ch in word[1:]:
+            if ch in RG_DENY_SWITCH:
+                return True
+            if ch in RG_VALUE_SHORT:
+                return False
+    return False
+
+
 def grep_command(cmd):
     """None unless the command's last pipeline stage is a plain grep-family search whose stdout is its matching lines;
     then the list of revision words that git grep puts in front of each path (`HEAD:path:12:text`), empty for the rest."""
@@ -221,7 +240,7 @@ def grep_command(cmd):
             if w.split("=", 1)[0] in DENY_LONG:
                 return None
         elif w.startswith("-") and len(w) > 1:
-            if w in DENY_WORD.get(family, ()) or any(ch in DENY_SHORT[family] for ch in w[1:]):
+            if _denied_short(w, family):
                 return None
         elif tool == "git" and "$" in w:
             return None           # a revision held in a variable: its prefix is not known

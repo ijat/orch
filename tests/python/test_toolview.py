@@ -441,6 +441,15 @@ class GrepCompaction(Case):
         self.compacted("rg -z foo", out)
         self.compacted("rg -A0 -n foo", out)
 
+    # fix round 2
+
+    def test_rg_null_separator_and_headings_in_a_short_cluster_are_left_alone(self):
+        out = self.files()
+        for cmd in ("rg -n0 foo", "rg -in0 foo", "rg -0n foo", "rg -p foo", "rg -np foo", "rg --pretty foo"):
+            self.assertEqual(self.bash(cmd, out), "", cmd)
+        for cmd in ("rg -nA0 foo", "rg -m10 foo", "rg -C0 foo", "rg -tpy foo", "rg -e0 foo"):     # 0 and p as values
+            self.compacted(cmd, out)
+
 
 class FailOpen(Case):
     def test_malformed_stdin(self):
