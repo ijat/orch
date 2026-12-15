@@ -193,7 +193,8 @@ class ReadOutline(Case):
         rows = self.outline_of(self.view(path, lines))["file"]["content"].split("\n")
         pre = rows[1:21]
         self.assertTrue(all(len(r) <= 200 for r in pre))
-        self.assertTrue(rows[21].startswith("L31-"), rows[21])
+        self.assertEqual(rows[21], "\u2026 preamble L21-30 not shown")
+        self.assertTrue(rows[22].startswith("L31-"), rows[22])
 
 
 class GrepCompaction(Case):
@@ -358,6 +359,62 @@ class GrepCompaction(Case):
         new = json.loads(self.run_hook(json.dumps(p)).stdout)["hookSpecificOutput"]["updatedToolOutput"]
         self.assertEqual({k: v for k, v in new.items() if k != "stdout"},
                          {k: v for k, v in p["tool_response"].items() if k != "stdout"})
+
+    # fix round 1
+
+    def test_git_grep_with_a_revision_groups_by_revision_and_path(self):
+        out = "".join("HEAD:plugin/bin/orchlib/f%d.py:%d:def run_%d(): return 'x'\n" % (f, i, i) for f in range(47) for i in range(1, 4))
+        self.assertGreater(len(out), 6000)
+        for cmd in ("git -C /x grep -n 'def ' HEAD -- plugin/bin/orchlib", "git grep -n x HEAD", "git grep -n x HEAD -- a b"):
+            rows = self.compacted(cmd, out).split("\n")
+            self.assertIn("141 lines in 47 files", rows[0], cmd)
+            self.assertEqual(rows[1], "HEAD:plugin/bin/orchlib/f0.py (3 lines)")
+            self.assertEqual(rows[2], "  1:def run_1(): return 'x'")
+        out2 = "".join("%s:plugin/bin/orchlib/f%d.py:%d:def run_%d(): return 'x'\n" % (("main~2", "HEAD")[f % 2], f, i, i)
+                       for f in range(47) for i in range(1, 4))
+        self.assertIn("141 lines in 47 files", self.compacted("git grep -n x main~2 HEAD", out2).split("\n")[0])
+        self.assertEqual(self.bash("git grep -n x $REV", out), "")      # a revision in a variable: prefix unknown
+
+    def test_plain_grep_text_with_a_word_colon_number_is_not_a_revision(self):
+        out = "".join("plugin/bin/orchlib/f%d.py:key:12:%s\n" % (f, "x" * 60) for f in range(30) for _ in range(4))
+        rows = self.compacted("rg key", out).split("\n")
+        self.assertIn("120 lines in 30 files", rows[0])
+        self.assertEqual(rows[1], "plugin/bin/orchlib/f0.py (4 lines)")
+        self.assertEqual(rows[2], "  key:12:" + "x" * 60)
+
+    def test_a_file_named_with_a_date_is_a_file(self):
+        out = ""
+        for name, n in (("src/a.py", 30), ("2026-11-02-lesson.md", 5), ("src/b.py", 30), ("src/c.py", 30)):
+            out += "".join("%s:%d:%s\n" % (name, i + 1, "y" * 60) for i in range(n))
+        rows = self.compacted("rg -n y", out).split("\n")
+        self.assertIn("95 lines in 4 files", rows[0])
+        self.assertIn("2026-11-02-lesson.md (5 lines)", rows)
+        self.assertIn("src/a.py (30 lines)", rows)
+        first = "".join("%s:%d:%s\n" % ("2026-11-02-lesson.md", i + 1, "y" * 60) for i in range(5)) + self.files(60, 3, 60)
+        rows = self.compacted("rg -n y", first).split("\n")
+        self.assertEqual(rows[1], "2026-11-02-lesson.md (5 lines)")
+        self.assertNotIn("(no path) (5 lines)", rows)
+        ctx = "2026-11-02-lesson.md:3:hit " + "y" * 80 + "\n2026-11-02-lesson.md-4-ctx " + "y" * 80 + "\n"
+        rows = self.compacted("rg -n -A1 y", ctx * 30).split("\n")
+        self.assertEqual(rows[1], "2026-11-02-lesson.md (60 lines)")
+
+    def test_single_file_output_stays_ungrouped_even_with_text_that_looks_like_a_path(self):
+        out = "".join("%d:%s\n" % (i, "w" * 80) for i in range(1, 200)) + "".join("%d:foo:12:%s\n" % (i, "w" * 80) for i in range(200, 210))
+        rows = self.compacted("grep -n w f", out).split("\n")
+        self.assertTrue(rows[0].startswith("[orch view: grep output compacted by the orch plugin; 209 lines ("), rows[0])
+        self.assertEqual(rows[1], "1:" + "w" * 80)
+
+    def test_output_that_is_not_a_match_list_is_left_alone(self):
+        out = self.files()
+        for cmd in ("git grep --name-only -e e", "git grep -O -e e", "git grep --open-files-in-pager -e e", "git grep -z -e e",
+                    "rg --help", "grep --help", "rg --type-list", "rg --version", "rg -h", "rg -0 foo", "grep -Z foo f",
+                    "grep -rZ foo .", "grep -z foo f", "egrep -Z foo f", "git grep -nO foo"):
+            self.assertEqual(self.bash(cmd, out), "", cmd)
+        # the same letters mean something else for the other tools
+        self.compacted("git grep -n -h foo", out)
+        self.compacted("grep -rnh foo .", out)
+        self.compacted("rg -z foo", out)
+        self.compacted("rg -A0 -n foo", out)
 
 
 class FailOpen(Case):

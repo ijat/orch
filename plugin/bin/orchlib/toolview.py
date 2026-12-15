@@ -29,11 +29,15 @@ PER_FILE = 10                  # lines shown per file
 OMITTED_NAMES = 40             # names listed after "more files not shown"
 PARSE_FLOOR = 0.9              # share of lines that must carry a path to group
 GREP_TOOLS = ("grep", "egrep", "fgrep", "rg")
-# flags after which the output is not a list of matching lines (counts, file names, JSON, nothing), or is laid out so
-# that the lines do not carry their file
+# flags after which the output is not a list of matching lines (counts, file names, JSON, help, nothing), or is laid out
+# so that the lines do not carry their file
 DENY_LONG = ("--count", "--count-matches", "--files-with-matches", "--files-without-match", "--files", "--json",
-             "--quiet", "--heading", "--null", "--null-data")
-DENY_SHORT = "clLq"
+             "--quiet", "--heading", "--null", "--null-data", "--name-only", "--open-files-in-pager", "--help",
+             "--type-list", "--version")
+# short letters, also inside a cluster such as `-rl`, per tool: count, list, quiet, and the null separators; rg's `-h` is
+# its help (grep's and git grep's `-h` is no-filename, which stays); git grep's `-O` opens a pager. `-0` is rg's null.
+DENY_SHORT = {"grep": "clLqZz", "rg": "clLqh", "git": "clLqOz"}
+DENY_WORD = {"rg": ("-0",)}
 
 _HEADING = re.compile(r"^(#{1,3}) +(\S.*?)\s*$")
 _FENCE = re.compile(r"^\s{0,3}(```|~~~)")
@@ -87,6 +91,8 @@ def outline(lines, name):
            "(setting outline_reads). Read a part with offset/limit from the line numbers below; plan.md also has "
            "orch plan --section/--step. Read with offset 1 and limit %d for the whole file.]" % (name, total, total)]
     out.extend(_cut(line) for line in lines[:min(heads[0][1] - 1, PREAMBLE_LINES)])
+    if heads[0][1] - 1 > PREAMBLE_LINES:
+        out.append("\u2026 preamble L%d-%d not shown" % (PREAMBLE_LINES + 1, heads[0][1] - 1))
     if len(rows) > MAX_HEADINGS:
         hidden = rows[HEAD_KEEP:len(rows) - TAIL_KEEP]
         out.extend(r[2] for r in rows[:HEAD_KEEP])
@@ -168,52 +174,60 @@ def _stdout_redirected(seg):
     return False
 
 
-def is_grep_command(cmd):
-    """Whether the command's last pipeline stage is a plain grep-family search whose stdout is its matching lines."""
+def grep_command(cmd):
+    """None unless the command's last pipeline stage is a plain grep-family search whose stdout is its matching lines;
+    then the list of revision words that git grep puts in front of each path (`HEAD:path:12:text`), empty for the rest."""
     if "ORCH_RAW=1" in cmd or "$(" in cmd or "`" in cmd or "<<" in cmd or cmd.rstrip().endswith("&"):
-        return False
+        return None
     import shlex
     from .gitrules import ASSIGN_RE, Unreadable, split_segments
     try:
         segs = split_segments(cmd)
         if any(spliced for _, spliced in segs):
-            return False
+            return None
         last = [text for text, _ in segs if text.strip()]
         if not last:
-            return False
+            return None
         last = last[-1]
         if _stdout_redirected(last):
-            return False
+            return None
         words = shlex.split(last)
     except (Unreadable, ValueError):
-        return False
+        return None
     k = 0
     while k < len(words) and ASSIGN_RE.match(words[k]):
         k += 1
     if k < len(words) and words[k] == "command":
         k += 1
     if k >= len(words):
-        return False
+        return None
     tool = os.path.basename(words[k])
     args = words[k + 1:]
+    family = "grep" if tool in ("egrep", "fgrep") else tool
     if tool == "git":
         i = 0
         while i < len(args) and args[i] in ("-C", "-c", "--no-pager"):
             i += 1 if args[i] == "--no-pager" else 2
         if i >= len(args) or args[i] != "grep":
-            return False
+            return None
         args = args[i + 1:]
     elif tool not in GREP_TOOLS:
-        return False
+        return None
+    revs = []
     for w in args:
         if w == "--":
             break
         if w.startswith("--"):
             if w.split("=", 1)[0] in DENY_LONG:
-                return False
-        elif w.startswith("-") and len(w) > 1 and any(ch in DENY_SHORT for ch in w[1:]):
-            return False
-    return True
+                return None
+        elif w.startswith("-") and len(w) > 1:
+            if w in DENY_WORD.get(family, ()) or any(ch in DENY_SHORT[family] for ch in w[1:]):
+                return None
+        elif tool == "git" and "$" in w:
+            return None           # a revision held in a variable: its prefix is not known
+        elif tool == "git" and not re.search(r"\s", w):
+            revs.append(w)        # the pattern, a revision or a path: only a line that starts with `<word>:` makes it a prefix
+    return revs
 
 
 _MATCH = re.compile(r"^((?:[A-Za-z]:[\\/])?.+?):(\d+):(.*)$", re.S)
@@ -222,9 +236,15 @@ _COLON = re.compile(r"^((?:[A-Za-z]:[\\/])?[^\s:]+):(.*)$", re.S)
 _NUM_ONLY = re.compile(r"^(\d+)([:-])(.*)$", re.S)
 
 
-def parse_line(line, last):
+def _plausible(path):
+    """A path holds no whitespace and no colon (past a drive letter): that rules out a text holding `:5:` or `-5-`."""
+    return not re.search(r"\s", path) and ":" not in re.sub(r"^[A-Za-z]:[\\/]", "", path)
+
+
+def parse_line(line, last, prefixes=()):
     """(path, num, sep, text) for a grep output line, ("--",) for a separator, None for a line that carries no path.
-    path is None for `NUM:text` (one file, no name); num is None for `path:text`; sep is ":" or "-" (context)."""
+    path is None for `NUM:text` (one file, no name); num is None for `path:text`; sep is ":" or "-" (context).
+    A line that starts with one of `prefixes` + ":" (git grep's revision) is read after it and keeps it in its path."""
     if line == "--":
         return ("--",)
     if last and line.startswith(last) and len(line) > len(last):
@@ -233,23 +253,30 @@ def parse_line(line, last):
             m = re.match(r"^(\d+)" + re.escape(rest[0]) + r"(.*)$", rest[1:], re.S)
             if m:
                 return (last, int(m.group(1)), rest[0], m.group(2))
+    for prefix in prefixes:
+        if line.startswith(prefix + ":") and len(line) > len(prefix) + 1:
+            p = parse_line(line[len(prefix) + 1:], None, ())
+            if p and len(p) == 4 and p[0] is not None:
+                return (prefix + ":" + p[0],) + p[1:]
+    # A numbered reading with a plausible path first (`2026-11-02-x.md:3:t` is a file); then `NUM:text` (one file, no
+    # name: `5:foo:12:bar`); then `path:text`; with no plausible reading at all, the earliest path end.
+    found = []
+    for rx, sep, numbered in ((_MATCH, ":", True), (_CONTEXT, "-", True)):
+        m = rx.match(line)
+        if m and _plausible(m.group(1)):
+            return (m.group(1), int(m.group(2)), sep, m.group(3))
+        if m:
+            found.append((len(m.group(1)), (m.group(1), int(m.group(2)), sep, m.group(3))))
     m = _NUM_ONLY.match(line)
     if m:
         return (None, int(m.group(1)), m.group(2), m.group(3))
-    found = []
-    for rx, sep, numbered in ((_MATCH, ":", True), (_CONTEXT, "-", True), (_COLON, ":", False)):
-        m = rx.match(line)
-        if m:
-            found.append((len(m.group(1)), (m.group(1), int(m.group(2)) if numbered else None, sep,
-                                            m.group(3) if numbered else m.group(2))))
+    m = _COLON.match(line)
+    if m:
+        found.append((len(m.group(1)), (m.group(1), None, ":", m.group(2))))
+        if _plausible(m.group(1)):
+            return found[-1][1]
     if not found:
         return None
-    # A path holds no whitespace and no colon (past a drive letter): that rules out a text that holds `:5:` or `-5-`.
-    # Among the plausible readings the first of the order above wins (`a-b-2-c.py:5:t` is a match line); with none
-    # plausible, the earliest path end.
-    for _, reading in found:
-        if not re.search(r"\s", reading[0]) and ":" not in re.sub(r"^[A-Za-z]:[\\/]", "", reading[0]):
-            return reading
     return min(found, key=lambda f: f[0])[1]
 
 
@@ -257,7 +284,7 @@ def _cut_text(text, n=LINE_CUT):
     return text if len(text) <= n else "%s\u2026[+%d chars]" % (text[:n], len(text) - n)
 
 
-def compact_grep(stdout):
+def compact_grep(stdout, prefixes=()):
     """The shortened text for a grep's stdout, or None when it is not shorter."""
     lines = stdout.split("\n")
     if lines and lines[-1] == "":
@@ -268,7 +295,7 @@ def compact_grep(stdout):
         return None
     parsed, last = [], None
     for line in body:
-        p = parse_line(line, last)
+        p = parse_line(line, last, prefixes)
         parsed.append(p)
         if p and len(p) == 4 and p[0] is not None:
             last = p[0]
@@ -324,9 +351,12 @@ def view_bash(payload):
     stdout, cmd = resp.get("stdout"), tool_input.get("command")
     if not isinstance(stdout, str) or len(stdout) <= GREP_MIN_CHARS or not isinstance(cmd, str):
         return None
-    if "ORCH_RAW=1" in cmd or not _on("compact_grep") or not is_grep_command(cmd):
+    if "ORCH_RAW=1" in cmd or not _on("compact_grep"):
         return None
-    text = compact_grep(stdout)
+    prefixes = grep_command(cmd)
+    if prefixes is None:
+        return None
+    text = compact_grep(stdout, prefixes)
     if text is None:
         return None
     return {"hookSpecificOutput": {"hookEventName": "PostToolUse",
