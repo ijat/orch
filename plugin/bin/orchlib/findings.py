@@ -2,7 +2,7 @@
 parser and a few validated writes. `orch brief fix` reads the same parser, so the brief and the counts agree.
 
 Findings are described, never judged: a status is closed, open, disputed, unknown or parked, `unknown` counts as open,
-and whatever the parser cannot place is counted or listed as `unparsed`. The loop rules (SKILL.md, Review loops) stay
+and whatever the parser cannot place is counted or listed as `unparsed`. The loop rules (SKILL.md and REVIEW.md, Review loops) stay
 with the orchestrator. Python 3.9 compatible, standard library only."""
 import os
 import re

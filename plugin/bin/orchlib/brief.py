@@ -925,7 +925,7 @@ def cap_text(rnd, last):
              "earlier and uses up no cycle)" % (cycle, rnd, cycle))
     if type(last.get("blockers")) is int and last["blockers"] > 0:
         return ("round %d used its %d fix-and-check cycles and check %d left %d finding(s) open, a blocker among them. The "
-                "cycle cap is never raised (SKILL.md step 9): park a question for the user (`orch ask`, options naming the "
+                "cycle cap is never raised (REVIEW.md step 9): park a question for the user (`orch ask`, options naming the "
                 "stuck finding). After the user's answer (`orch answer`) `orch brief review` briefs round %d; there is no "
                 "check %d." % (rnd, CHECK_CYCLES, cycle, open_count(last), rnd + 1, CHECK_CYCLES + 1))
     return ("round %d used its %d fix-and-check cycles and check %d left %d should-fix open. There is no check %d: park each "

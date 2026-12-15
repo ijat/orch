@@ -241,8 +241,8 @@ These apply to every `orch:*` role. Where your own sections are stricter, they w
   where you are to your deliverable or `notes.md`, set your row `blocked` with the reason it gave,
   and return. Don't start anything new first.
 - **When a lesson line in your brief changes what you do**, run `orch cite <id> --for "<what it changed>" --as <role>` (`<id>` is `global/<file name>` or `<repo>/<file name>` without `.md`); a line that changes nothing needs no call.
-- **Need a rule from `SKILL.md`?** It is the orchestrator's procedure (~40 KB). `grep -n` it for the
-  topic and read that section only, not the whole file.
+- **Need a rule from `SKILL.md`?** It is the orchestrator's procedure, split into `SKILL.md` and side files beside it.
+  `grep -n <topic> ${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/SKILL.md` and the other `.md` files in that folder find it; read that section only, not the whole file.
 - **Wait on your own work so the harness can wake you.** A turn ended with only a `Monitor` running makes the harness
   demand your report, and that report ends your run. A job that should end within about 9 minutes: wait in the
   foreground with `until <check>; do sleep 5; done` (`timeout: 600000`). A longer one: run it with Bash

@@ -36,7 +36,7 @@ invariants, decisions, the swap points). Stay under the 200-line guidance
 | Mode | Trigger | Writes the repo? |
 |---|---|---|
 | `new` | orchestrate step 3a, or request on a new/empty repo | yes, once, after approval |
-| `refresh` | once, after the first merge on an initialized repo (orchestrate step 11 / PROGRAM.md §2) | yes, once, after approval |
+| `refresh` | once, after the first merge on an initialized repo (orchestrate `REVIEW.md` step 11 / PROGRAM.md §2) | yes, once, after approval |
 | `audit` | user request, any repo | never; writes a findings file |
 
 `new` refuses a repo with a build manifest or an instruction file: from step 3a, return silently; on a direct request, tell the user and offer `audit`
@@ -128,7 +128,7 @@ instead. Never overwrite an existing `CLAUDE.md`.
    reading (each "if set up": after a skip they do not exist and the brief omits them), and the init
    commit is the base the plan is made against. The planner treats DECISIONS.md rows as settled ("don't re-open unless the
    user asks"). The refresh runs once after the first merge (below). Before that merge, when `orch setting get mythos_review` prints `on`, orchestrate offers a whole-repository Mythos
-   security review (SKILL.md step 5, `init_first`): optional, asked as a panel question, never assumed.
+   security review (`REVIEW.md` § Mythos security review, `init_first`): optional, asked as a panel question, never assumed.
 
 ## Mode `refresh`
 

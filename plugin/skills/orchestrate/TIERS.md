@@ -188,7 +188,7 @@ decision.
 
 ### Mythos security review
 
-A security review on `mythos/high` is optional and never automatic: the user accepts an offer or asks (SKILL.md step 5 has the four
+A security review on `mythos/high` is optional and never automatic: the user accepts an offer or asks (`REVIEW.md` § Mythos security review has the four
 offer points, the offer form, the run path and the journal line). `mythos/high` is the only Mythos tier. It is not on the failure
 ladder, never a rung toward Fable and never a Fable substitute; no other role runs it.
 
@@ -205,7 +205,7 @@ ladder, never a rung toward Fable and never a Fable substitute; no other role ru
   when usage is `OK` and `opus/high` at 5h `WARN`, `STALE` or `UNKNOWN`: no proactive Mythos under pressure, as with Fable.
 - **Failure:** a run that fails (no access, 404 under an API key, refusal) falls back to `opus/high` on the normal subagent path,
   journaled; the offer is not repeated in that task. A declined offer changes nothing about the security rule.
-- **Timing:** finish-point offers run before the merge (SKILL.md step 10), so the findings are fixed on the task branch.
+- **Timing:** finish-point offers run before the merge (`REVIEW.md` step 10), so the findings are fixed on the task branch.
 
 ## Implementer routing
 
@@ -326,7 +326,7 @@ When a Haiku spawn returns `done`, read its `contract-check` in `notes.md` befor
 - Code Haiku wrote that gets any routed finding → `sonnet/high` (`post-failure`).
 - A round-2 finding in a class already raised in round 1 → the next rung (`post-failure`,
   `review_pattern`); "already raised" is the `class repeat:` line `orch brief fix` prints for a finding's `class:`
-  (matched exactly; a recommendation, `orch spawn` does not refuse). At the cap, SKILL.md step 9 and § Review loops.
+  (matched exactly; a recommendation, `orch spawn` does not refuse). At the cap, `REVIEW.md` step 9 and SKILL.md § Review loops.
 - **Pilots:** a mechanical step that passes the Haiku gate and whose items each have their own check pilots at `haiku/medium`. It
   continues at `haiku/medium`, in spawns of ≤ ~10 items, only if the pilot passed its gates with
   every `contract-check` line `[x]`; otherwise offer the retier to `sonnet/high` at the pilot gate. Other pilots run

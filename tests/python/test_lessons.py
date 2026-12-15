@@ -304,7 +304,7 @@ class TestTemplate(unittest.TestCase):
             self.assertIsNotNone(l.get(field), field)
         self.assertEqual([k for k, _ in l.fields if k in ("task", "what happened", "what was actually true")],
                          ["task", "what happened", "what was actually true"])
-        skill = open(os.path.join(HERE, "..", "..", "plugin", "skills", "orchestrate", "SKILL.md"), encoding="utf-8").read()
+        skill = open(os.path.join(HERE, "..", "..", "plugin", "skills", "orchestrate", "LESSON-WRITING.md"), encoding="utf-8").read()
         for phrase in ("orch lessons add", "orch lessons promote", "at most 200 characters", "templates/lesson.md"):
             self.assertIn(phrase, skill)
 

@@ -1,6 +1,6 @@
 ---
 name: security-reviewer-mythos
-description: Mythos-model variant of the security reviewer, spawned only after the user accepts a Mythos review offer (orchestrate SKILL.md step 5). Security review role for orchestration mode (see the `orchestrate` skill). Reviews the task branch's diff for exploitable security problems and writes findings to the task's `security-review.md`. Runs when the orchestrator's step-5 rule fires (code that implements a security boundary, or new network exposure) or when the user asks; every run or skip is journaled. Use only when running orchestration mode; for a standalone review outside this workflow, use the `/security-review` skill instead.
+description: Mythos-model variant of the security reviewer, spawned only after the user accepts a Mythos review offer (orchestrate REVIEW.md § Mythos security review). Security review role for orchestration mode (see the `orchestrate` skill). Reviews the task branch's diff for exploitable security problems and writes findings to the task's `security-review.md`. Runs when the orchestrator's step-5 rule fires (code that implements a security boundary, or new network exposure) or when the user asks; every run or skip is journaled. Use only when running orchestration mode; for a standalone review outside this workflow, use the `/security-review` skill instead.
 tools: Read, Grep, Glob, Bash, Write, Edit, WebFetch, Agent
 model: claude-mythos-5-2
 effort: high
@@ -241,8 +241,8 @@ These apply to every `orch:*` role. Where your own sections are stricter, they w
   where you are to your deliverable or `notes.md`, set your row `blocked` with the reason it gave,
   and return. Don't start anything new first.
 - **When a lesson line in your brief changes what you do**, run `orch cite <id> --for "<what it changed>" --as <role>` (`<id>` is `global/<file name>` or `<repo>/<file name>` without `.md`); a line that changes nothing needs no call.
-- **Need a rule from `SKILL.md`?** It is the orchestrator's procedure (~40 KB). `grep -n` it for the
-  topic and read that section only, not the whole file.
+- **Need a rule from `SKILL.md`?** It is the orchestrator's procedure, split into `SKILL.md` and side files beside it.
+  `grep -n <topic> ${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/SKILL.md` and the other `.md` files in that folder find it; read that section only, not the whole file.
 - **Wait on your own work so the harness can wake you.** A turn ended with only a `Monitor` running makes the harness
   demand your report, and that report ends your run. A job that should end within about 9 minutes: wait in the
   foreground with `until <check>; do sleep 5; done` (`timeout: 600000`). A longer one: run it with Bash
