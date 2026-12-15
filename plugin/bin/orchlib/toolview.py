@@ -237,8 +237,20 @@ _NUM_ONLY = re.compile(r"^(\d+)([:-])(.*)$", re.S)
 
 
 def _plausible(path):
-    """A path holds no whitespace and no colon (past a drive letter): that rules out a text holding `:5:` or `-5-`."""
-    return not re.search(r"\s", path) and ":" not in re.sub(r"^[A-Za-z]:[\\/]", "", path)
+    """A path holds no whitespace and no colon (past a drive letter), and is not digits only: that rules out a text
+    holding `:5:` or `-5-`, and a line number read as a path (`3:10:01:01 ERROR`)."""
+    return (not re.search(r"\s", path) and ":" not in re.sub(r"^[A-Za-z]:[\\/]", "", path)
+            and not re.fullmatch(r"\d+", path))
+
+
+def _single_file(body):
+    """Whether the lines read as one file's `NUM:text` / `NUM-text` output: at least PARSE_FLOOR of the lines other
+    than `--` start with a line number, and those numbers rise strictly, as grep prints one file. A dated file name
+    (`2026-11-02-x.md:3:t`) repeats its leading number over its lines, so many files' output does not read as one."""
+    lines = [line for line in body if line != "--"]
+    nums = [int(m.group(1)) for m in map(_NUM_ONLY.match, lines) if m]
+    return (bool(lines) and len(nums) / float(len(lines)) >= PARSE_FLOOR
+            and all(a < b for a, b in zip(nums, nums[1:])))
 
 
 def parse_line(line, last, prefixes=()):
@@ -294,8 +306,9 @@ def compact_grep(stdout, prefixes=()):
     if not body:
         return None
     parsed, last = [], None
+    single = _single_file(body)    # one file's output stays ungrouped whatever its text looks like
     for line in body:
-        p = parse_line(line, last, prefixes)
+        p = None if single else parse_line(line, last, prefixes)
         parsed.append(p)
         if p and len(p) == 4 and p[0] is not None:
             last = p[0]

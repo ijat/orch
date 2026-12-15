@@ -404,6 +404,31 @@ class GrepCompaction(Case):
         self.assertTrue(rows[0].startswith("[orch view: grep output compacted by the orch plugin; 209 lines ("), rows[0])
         self.assertEqual(rows[1], "1:" + "w" * 80)
 
+    def assert_ungrouped(self, cmd, out, first):
+        rows = self.compacted(cmd, out).split("\n")
+        self.assertRegex(rows[0], r"^\[orch view: grep output compacted by the orch plugin; \d+ lines \(", rows[0])
+        self.assertNotIn(" files ", rows[0])
+        self.assertEqual(rows[1], first)
+
+    def test_single_file_time_led_lines_stay_ungrouped(self):
+        out = "".join("%d:10:01:%02d ERROR %s\n" % (3 * i, i % 60, "w" * 60) for i in range(1, 600))
+        self.assert_ungrouped("grep -n ERROR app.log", out, "3:10:01:01 ERROR " + "w" * 60)
+
+    def test_single_file_iso_dated_context_lines_stay_ungrouped(self):
+        hunks = []
+        for h in range(40):
+            base = 20 * h + 1
+            hunks.append("".join("%d-2026-12-01T10:%02d:00Z note %s\n" % (base + k, k, "w" * 60) for k in range(5))
+                         + "%d:2026-12-01T10:05:00Z x hit\n" % (base + 5)
+                         + "".join("%d-2026-12-01T10:%02d:00Z note %s\n" % (base + 6 + k, k, "w" * 60) for k in range(5)))
+        out = "--\n".join(hunks)
+        self.assert_ungrouped("grep -n -C5 x log", out, "1-2026-12-01T10:00:00Z note " + "w" * 60)
+
+    def test_git_grep_of_one_path_with_time_led_text_keeps_the_path(self):
+        out = "".join("README.md:%d:10:30 %s\n" % (i, "w" * 80) for i in range(1, 120))
+        rows = self.compacted("git grep -n foo README.md", out).split("\n")
+        self.assertEqual(rows[1], "README.md (119 lines)")
+
     def test_output_that_is_not_a_match_list_is_left_alone(self):
         out = self.files()
         for cmd in ("git grep --name-only -e e", "git grep -O -e e", "git grep --open-files-in-pager -e e", "git grep -z -e e",
