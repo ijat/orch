@@ -206,8 +206,12 @@ class TestNextLine(Case):
         self.transcript([assistant(REAL_USAGE)])
         fresh.mark(TASK, "milestone-end", milestone=1)
         line = fresh.next_line(SID)
-        self.assertEqual(line, "next: a fresh start is due (milestone-end, 444K tokens): end your turn now and spawn nothing; "
-                               "orch-pane starts this session fresh and wakes you")
+        self.assertTrue(line.startswith("next: decide this milestone-end boundary once (session 444K): "
+                                        "`orch fresh decide clear|clear-cold|compact|keep --reason"), line)
+        for phrase in ("clear:", "clear-cold:", "compact:", "keep:", "--saved", "--keep", "at most half", "No decision = keep",
+                       "after clear or compact end your turn and spawn nothing", "after clear-cold or keep carry on"):
+            self.assertIn(phrase, line)
+        self.assertNotIn("\n", line)
         self.assertTrue(self.state()["due"]["told"])
         self.assertEqual(fresh.next_line(SID), line)
 
@@ -215,29 +219,31 @@ class TestNextLine(Case):
         self.transcript([assistant({"input_tokens": 5, "cache_read_input_tokens": 99000})])
         fresh.mark(TASK, "started")
         self.setting(fresh_boundary_k=50)
-        self.assertIn("(started, 99K tokens)", fresh.next_line(SID))
+        self.assertIn("this started boundary once (session 99K)", fresh.next_line(SID))
 
     def test_an_unknown_size_is_told_as_question_mark_k(self):
         fresh.mark(TASK, "started")
-        self.assertIn("(started, ?K tokens)", fresh.next_line(SID))
+        self.assertIn("this started boundary once (session ?K)", fresh.next_line(SID))
 
-    def test_approved_and_ended_say_to_answer_first_and_ended_does_not_promise_a_wake(self):
+    def test_approved_and_ended_say_to_answer_first_and_ended_to_give_the_summary(self):
         self.transcript([assistant(REAL_USAGE)])
         fresh.mark(TASK, "approved")
         line = fresh.next_line(SID)
-        self.assertTrue(line.startswith("next: after any reply you owe the user, end your turn"), line)
-        self.assertTrue(line.endswith("and wakes you"), line)
+        self.assertTrue(line.startswith("next: after any reply you owe the user, decide this approved boundary"), line)
+        self.assertNotIn("summary", line)
         fresh.mark(TASK, "ended")
         line = fresh.next_line(SID)
-        self.assertTrue(line.startswith("next: after any reply you owe the user, end your turn"), line)
-        self.assertNotIn("wakes you", line)
+        self.assertTrue(line.startswith("next: after any reply you owe the user (give the summary first), decide this ended"), line)
+        fresh.mark(TASK, "started")
+        self.assertTrue(fresh.next_line(SID).startswith("next: decide this started boundary"))
 
     def test_suggest_and_off(self):
         self.transcript([assistant(REAL_USAGE)])
         fresh.mark(TASK, "milestone-end", milestone=3)
         self.setting(fresh_boundary="suggest")
-        self.assertEqual(fresh.next_line(SID), "next: this session is 444K at a boundary; the user may start fresh from "
-                                               "orch-pane; carry on")
+        line = fresh.next_line(SID)
+        self.assertTrue(line.startswith("next: decide this milestone-end boundary once (session 444K)"), line)
+        self.assertIn("(a clear becomes an offer to the user)", line)
         self.setting(fresh_boundary="off")
         self.assertIsNone(fresh.next_line(SID))
 
@@ -346,8 +352,8 @@ class TestBoundaries(core.Base):
         out, _ = self.ok("init", "myapp", "add-login", "--repo-path", "/home/u/Projects/myapp", "--base", "main",
                          "--request", "Add a login page")
         self.assertEqual(self.due(), TASK + ":started")
-        self.assertEqual(out.splitlines()[-1], "next: a fresh start is due (started, 300K tokens): end your turn now and "
-                                              "spawn nothing; orch-pane starts this session fresh and wakes you")
+        self.assertTrue(out.splitlines()[-1].startswith("next: decide this started boundary once (session 300K): "
+                                                        "`orch fresh decide clear|clear-cold|compact|keep"), out)
         self.assertTrue(self.state()["due"]["told"])
 
     def test_a_small_session_clears_the_marker_and_prints_nothing(self):
@@ -366,7 +372,7 @@ class TestBoundaries(core.Base):
         self.ok("set", "task_state=awaiting_approval", "-t", TASK)
         out, _ = self.ok("set", "task_state=implementing", "-t", TASK)
         self.assertEqual(self.due(), TASK + ":approved")
-        self.assertTrue(out.splitlines()[-1].startswith("next: after any reply you owe the user, end your turn"), out)
+        self.assertTrue(out.splitlines()[-1].startswith("next: after any reply you owe the user, decide this approved"), out)
         self.ok("set", "task_state=reviewing", "-t", TASK)           # not from awaiting_approval
         self.assertEqual(self.state()["due"]["boundary"], "approved")
 
@@ -385,7 +391,7 @@ class TestBoundaries(core.Base):
         self.assertEqual(self.due(), TASK + ":approved:M1")
         out, _ = self.ok("journal", "milestone_end", "milestone:=1", "outcome=done", "-t", TASK)
         self.assertEqual(self.due(), TASK + ":milestone-end:M1")
-        self.assertIn("(milestone-end, 300K tokens)", out.splitlines()[-1])
+        self.assertIn("decide this milestone-end boundary once (session 300K)", out.splitlines()[-1])
         self.ok("journal", "milestone_end", "milestone:=1", "outcome=done", "-t", TASK)     # again: marked again only if not done
         self.assertEqual(self.due(), TASK + ":milestone-end:M1")
 
@@ -394,8 +400,8 @@ class TestBoundaries(core.Base):
         self.init()
         out, _ = self.ok("end", "merged", "--force", "-t", TASK)
         self.assertEqual(self.due(), TASK + ":ended")
-        self.assertTrue(out.splitlines()[-1].startswith("next: after any reply you owe the user"), out)
-        self.assertNotIn("wakes you", out.splitlines()[-1])
+        self.assertTrue(out.splitlines()[-1].startswith("next: after any reply you owe the user (give the summary first), "
+                                                        "decide this ended boundary"), out)
 
     def test_no_session_marks_nothing_and_off_marks_nothing(self):
         self.transcript(300000)
@@ -429,22 +435,236 @@ class TestBoundaries(core.Base):
         self.assertEqual(rc, 0)
         self.assertTrue(out.splitlines()[-1].startswith("next: after any reply you owe the user"), out)
 
-    def test_checkpoint_with_nothing_due_prints_the_size_line_over_the_checkpoint_bar(self):
+    def test_checkpoint_with_nothing_due_marks_and_asks_over_the_checkpoint_bar(self):
         self.init(env={"CLAUDE_CODE_SESSION_ID": ""})
         self.transcript(300000)
         out, _ = self.ok("checkpoint", "-t", TASK)
-        self.assertEqual(out.splitlines()[-1], "next: this session is 300K: call mcp__orch__fresh_when_idle (everything needed "
-                                              "is in the task files) or compact_when_idle with what to keep, then end the turn")
-        self.transcript(200000)
+        self.assertTrue(out.splitlines()[-1].startswith("next: decide this checkpoint boundary once (session 300K): "
+                                                        "`orch fresh decide clear|clear-cold|compact|keep"), out)
+        self.assertEqual(self.due(), TASK + ":checkpoint:2026-03-01T10:00")
+        self.assertEqual(self.state()["due"]["boundary"], "checkpoint")
+        out, _ = self.ok("checkpoint", "-t", TASK)             # still due: the ask again
+        self.assertIn("decide this checkpoint boundary", out.splitlines()[-1])
+        self.transcript(200000)                                # compacted meanwhile: below the bar, cleared as skipped
         self.assertNotIn("next:", self.ok("checkpoint", "-t", TASK)[0])
+        self.assertIsNone(self.due())
+        self.assertEqual(self.state()["done"], [TASK + ":checkpoint:2026-03-01T10:00"])
         self.transcript(300000)
+        self.assertNotIn("next:", self.ok("checkpoint", "-t", TASK)[0])     # that minute's key is done: no second ask
         with open(os.path.join(self.root, ".orch-settings.json"), "w", encoding="utf-8", newline="\n") as fh:
             json.dump({"fresh_checkpoint": "off"}, fh)
-        out, _ = self.ok("checkpoint", "-t", TASK)
-        self.assertEqual(out.splitlines()[-1], "next: this session is 300K: call mcp__orch__compact_when_idle with what to keep "
-                                              "if useful talk is not in the task files, then end the turn")
+        out, _ = self.ok("checkpoint", "-t", TASK, now="2026-03-01T10:05Z")
+        line = out.splitlines()[-1]
+        self.assertTrue(line.startswith("next: decide this checkpoint boundary once (session 300K): "
+                                        "`orch fresh decide compact|keep"), line)
+        self.assertIn("a clear is off at checkpoints", line)
+        self.assertNotIn("clear-cold", line)
         os.unlink(os.path.join(self.root, ".orch-settings.json"))
-        self.assertNotIn("next:", self.ok("checkpoint", "-t", TASK, env={"CLAUDE_CODE_SESSION_ID": ""})[0])
+        self.assertNotIn("next:", self.ok("checkpoint", "-t", TASK, env={"CLAUDE_CODE_SESSION_ID": ""}, now="2026-03-01T10:09Z")[0])
+
+    def test_a_checkpoint_asks_even_with_fresh_boundary_off(self):
+        self.init()
+        self.transcript(300000)
+        with open(os.path.join(self.root, ".orch-settings.json"), "w", encoding="utf-8", newline="\n") as fh:
+            json.dump({"fresh_boundary": "off"}, fh)
+        out, _ = self.ok("checkpoint", "-t", TASK)
+        self.assertIn("decide this checkpoint boundary", out.splitlines()[-1])
+        self.assertEqual(self.due(), TASK + ":checkpoint:2026-03-01T10:00")
+
+    def test_decide_journals_the_decision_in_the_marker_task(self):
+        self.init(env={"CLAUDE_CODE_SESSION_ID": ""})
+        self.transcript(300000)
+        self.ok("checkpoint", "-t", TASK)
+        saved = os.path.join(self.tmp, "plan.md")
+        with open(saved, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("x" * 4000)
+        out, _ = self.ok("fresh", "decide", "clear-cold", "--reason", "all in files", "--saved", saved)
+        self.assertEqual(out, "decided: clear-cold (re-read ~2K vs session 300K)\n")
+        line = self.journal_lines(self.tdir())[-1]
+        self.assertEqual({k: line[k] for k in ("kind", "boundary", "action", "reason", "saved", "tokens", "reread_tokens")},
+                         {"kind": "fresh_decision", "boundary": "checkpoint", "action": "clear-cold", "reason": "all in files",
+                          "saved": [saved], "tokens": 300000, "reread_tokens": 1200})
+        self.assertEqual(self.state()["due"]["decision"]["action"], "clear-cold")
+        self.ok("fresh", "decide", "keep", "--reason", "changed my mind")
+        self.assertEqual(self.journal_lines(self.tdir())[-1]["action"], "keep")
+        self.assertIsNone(self.state()["due"])
+
+
+class TestDecide(Case):
+    def setUp(self):
+        super().setUp()
+        self.transcript([assistant(REAL_USAGE)])
+        fresh.mark(TASK, "milestone-end", milestone=1)
+        self.big = os.path.join(self.tmp, "packet.md")
+        with open(self.big, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("y" * 4001)            # 1001 tokens + the seed
+
+    def decision(self):
+        return self.state()["due"].get("decision")
+
+    def test_clear_cold_stores_the_decision_with_the_documented_shape(self):
+        rc, out, _ = self.cli("fresh", "decide", "clear-cold", "--reason", "state is in the files", "--saved", self.big)
+        self.assertEqual((rc, out), (0, "decided: clear-cold (re-read ~2K vs session 444K)\n"))
+        d = self.decision()
+        self.assertEqual({k: d[k] for k in ("action", "reason", "saved", "keep", "at", "reread_tokens", "tokens")},
+                         {"action": "clear-cold", "reason": "state is in the files", "saved": [self.big], "keep": None, "at": NOW,
+                          "reread_tokens": 1001 + fresh.SEED_TOKENS, "tokens": 443966})
+        data = json.loads(self.cli("fresh", "status", "--json")[1])
+        self.assertEqual(data["due"]["decision"]["action"], "clear-cold")
+        self.assertIn("decided: clear-cold", self.cli("fresh", "status")[1])
+        line = fresh.next_line(SID)
+        self.assertIn("clear-cold decided", line)
+        self.assertIn("carry on", line)
+
+    def test_saved_takes_commas_repeats_and_a_tilde(self):
+        other = os.path.join(self.tmp, "b.md")
+        with open(other, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("z" * 400)
+        with mock.patch.dict(os.environ, {"HOME": self.tmp, "USERPROFILE": self.tmp}):
+            rc, out, err = self.cli("fresh", "decide", "clear", "--reason", "r", "--saved", "%s,~/b.md" % self.big,
+                                    "--saved", "~/b.md")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.decision()["saved"], [self.big, other, other])
+        self.assertEqual(self.decision()["reread_tokens"], 1001 + 100 + 100 + fresh.SEED_TOKENS)
+
+    def test_refusals_write_nothing(self):
+        before = self.state()
+        missing = os.path.join(self.tmp, "nope.md")
+        cases = [
+            (("decide", "bogus", "--reason", "r"), "action must be one of"),
+            (("decide", "keep", "--reason", "  "), "--reason"),
+            (("decide", "clear", "--reason", "r"), "needs --saved"),
+            (("decide", "clear-cold", "--reason", "r", "--saved", ","), "needs --saved"),
+            (("decide", "clear", "--reason", "r", "--saved", self.big + "," + missing), missing),
+            (("decide", "clear", "--reason", "r", "--saved", self.tmp), "is a directory"),
+            (("decide", "compact", "--reason", "r"), "needs --keep"),
+            (("decide", "compact", "--reason", "r", "--keep", " "), "needs --keep"),
+            (("decide",), "usage"),
+        ]
+        for argv, text in cases:
+            rc, out, err = self.cli("fresh", *argv)
+            self.assertEqual((rc, out), (1, ""), argv)
+            self.assertIn(text, err, argv)
+        self.assertEqual(self.state(), before)
+        self.assertEqual(self.cli("fresh", "status", "--reason", "x")[0], 1)
+        self.assertEqual(self.cli("fresh", "decide", "keep", "--reason", "r", "--json")[0], 1)
+
+    def test_nothing_due_and_no_session(self):
+        fresh.done(SID, TASK + ":milestone-end:M1", "swapped")
+        rc, _, err = self.cli("fresh", "decide", "keep", "--reason", "r")
+        self.assertEqual(rc, 1)
+        self.assertIn("nothing due", err)
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": ""}):
+            self.assertEqual(self.cli("fresh", "decide", "keep", "--reason", "r")[0], 1)
+
+    def test_a_clear_whose_reread_is_over_half_the_session_is_refused_with_both_numbers(self):
+        with open(self.big, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("y" * (4 * 222000))     # 222,000 tokens + the seed > half of 443,966
+        before = self.state()
+        for action in ("clear", "clear-cold"):
+            rc, out, err = self.cli("fresh", "decide", action, "--reason", "r", "--saved", self.big)
+            self.assertEqual((rc, out), (1, ""))
+            self.assertIn("re-read ~223K vs session 444K", err)
+        self.assertEqual(self.state(), before)
+        with open(self.big, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("y" * (4 * 221000))     # 221,200 <= 221,983: just inside
+        self.assertEqual(self.cli("fresh", "decide", "clear", "--reason", "r", "--saved", self.big)[0], 0)
+        # compact and keep do not re-read anything: never refused for size
+        self.assertEqual(self.cli("fresh", "decide", "compact", "--reason", "r", "--keep", "the open design talk")[0], 0)
+        self.assertEqual(self.decision()["keep"], "the open design talk")
+        self.assertEqual(self.decision()["saved"], [])
+
+    def test_an_unknown_size_refuses_a_clear(self):
+        os.unlink(os.path.join(self.claude, "projects", "-scratch-proj", SID + ".jsonl"))
+        rc, _, err = self.cli("fresh", "decide", "clear", "--reason", "r", "--saved", self.big)
+        self.assertEqual(rc, 1)
+        self.assertIn("re-read ~2K vs session ?K", err)
+        self.assertEqual(self.cli("fresh", "decide", "keep", "--reason", "r")[0], 0)
+
+    def test_the_last_decision_wins_and_each_is_journaled(self):
+        patch = mock.patch.dict(os.environ, {"ORCH_NOW": "2026-12-10T12:00Z"})     # the journal's own minute format
+        patch.start()
+        self.addCleanup(patch.stop)
+        task_dir = os.path.join(self.root, "myapp", "add-login")
+        os.makedirs(task_dir)
+        self.assertEqual(self.cli("fresh", "decide", "compact", "--reason", "first", "--keep", "k")[0], 0)
+        self.assertEqual(self.cli("fresh", "decide", "clear", "--reason", "second", "--saved", self.big)[0], 0)
+        self.assertEqual((self.decision()["action"], self.decision()["reason"]), ("clear", "second"))
+        with open(os.path.join(task_dir, "journal.jsonl"), encoding="utf-8") as fh:
+            lines = [json.loads(l) for l in fh]
+        self.assertEqual([(l["kind"], l["action"], l["reason"], l["boundary"], l["task"]) for l in lines],
+                         [("fresh_decision", "compact", "first", "milestone-end", "add-login"),
+                          ("fresh_decision", "clear", "second", "milestone-end", "add-login")])
+        self.assertEqual(lines[0]["saved"], [])
+        self.assertEqual(lines[1]["reread_tokens"], 1001 + fresh.SEED_TOKENS)
+        self.assertEqual(lines[0]["tokens"], 443966)
+
+    def test_no_task_dir_means_no_journal_and_no_failure(self):
+        self.assertEqual(self.cli("fresh", "decide", "keep", "--reason", "r")[0], 0)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "myapp")))
+
+    def test_keep_closes_the_marker_as_kept(self):
+        rc, out, _ = self.cli("fresh", "decide", "keep", "--reason", "still working on it")
+        self.assertEqual((rc, out), (0, "decided: keep\n"))
+        self.assertIsNone(self.state()["due"])
+        self.assertEqual(self.state()["done"], [TASK + ":milestone-end:M1"])
+        self.assertIsNone(fresh.next_line(SID))
+        self.assertEqual(self.cli("fresh", "done", "k", "--outcome", "compacted")[0], 0)
+        self.assertEqual(self.cli("fresh", "done", "k", "--outcome", "kept")[0], 0)
+
+    def test_a_clear_cold_decision_never_expires_but_an_undecided_marker_or_another_decision_does(self):
+        self.assertEqual(self.cli("fresh", "decide", "clear-cold", "--reason", "r", "--saved", self.big)[0], 0)
+        later = {"ORCH_NOW": "2026-12-10T16:00:00Z"}        # 4 h on
+        with mock.patch.dict(os.environ, later):
+            self.assertEqual(fresh.pending(SID)["decision"]["action"], "clear-cold")
+            self.assertIn("clear-cold decided", fresh.next_line(SID))
+        self.assertEqual(self.cli("fresh", "decide", "clear", "--reason", "r", "--saved", self.big)[0], 0)
+        with mock.patch.dict(os.environ, later):
+            self.assertIsNone(fresh.pending(SID))
+        self.assertIsNone(self.state()["due"])
+        fresh.mark(TASK, "ended")
+        with mock.patch.dict(os.environ, {"ORCH_NOW": "2026-12-10T15:00:01Z"}):
+            self.assertIsNone(fresh.pending(SID))
+
+    def test_an_old_marker_without_a_decision_reads_as_undecided_and_a_bad_decision_is_dropped(self):
+        path = os.path.join(sessions.store_dir(), "fresh-due", SID + ".json")
+        for decision in (3, {"action": "bogus"}):
+            data = self.state()
+            data["due"]["decision"] = decision
+            with open(path, "w", encoding="utf-8", newline="\n") as fh:
+                json.dump(data, fh)
+            self.assertNotIn("decision", fresh.pending(SID))
+        self.assertIn("decide this milestone-end boundary", fresh.next_line(SID))
+
+    def test_at_a_checkpoint_with_fresh_checkpoint_off_a_clear_is_refused_and_a_compact_is_not(self):
+        self.setting(fresh_checkpoint="off")
+        fresh.mark(TASK, "checkpoint")
+        rc, _, err = self.cli("fresh", "decide", "clear", "--reason", "r", "--saved", self.big)
+        self.assertEqual(rc, 1)
+        self.assertIn("off at a checkpoint", err)
+        self.assertEqual(self.cli("fresh", "decide", "clear-cold", "--reason", "r", "--saved", self.big)[0], 1)
+        self.assertEqual(self.cli("fresh", "decide", "compact", "--reason", "r", "--keep", "k")[0], 0)
+        self.assertIn("compact decided", fresh.next_line(SID))
+
+    def test_the_checkpoint_bar_is_the_threshold_not_the_boundary_bar(self):
+        fresh.mark(TASK, "checkpoint")
+        self.transcript([assistant({"input_tokens": 200000})])      # over the 100K boundary bar, under the 250K checkpoint bar
+        self.assertIsNone(fresh.next_line(SID))
+        self.assertIsNone(self.state()["due"])
+
+    def test_decided_lines_in_suggest_mode_and_for_ended(self):
+        self.setting(fresh_boundary="suggest")
+        self.assertEqual(self.cli("fresh", "decide", "clear", "--reason", "r", "--saved", self.big)[0], 0)
+        self.assertIn("offers the user a fresh start", fresh.next_line(SID))
+        self.setting(fresh_boundary="auto")
+        fresh.mark(TASK, "ended")
+        self.assertEqual(self.cli("fresh", "decide", "clear", "--reason", "r", "--saved", self.big)[0], 0)
+        line = fresh.next_line(SID)
+        self.assertIn("clear decided (ended", line)
+        self.assertNotIn("wakes you", line)
+        fresh.mark(TASK, "approved")
+        self.assertEqual(self.cli("fresh", "decide", "clear", "--reason", "r", "--saved", self.big)[0], 0)
+        self.assertIn("wakes you", fresh.next_line(SID))
 
 
 if __name__ == "__main__":

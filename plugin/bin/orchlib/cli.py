@@ -165,15 +165,15 @@ def fresh_mark(task_id, boundary, milestone=None):
         return False
 
 
-def fresh_tell(checkpoint=False):
-    """Print the `next:` line when a fresh start is due for this session (and, at a checkpoint with nothing due, the size
-    line). Never raises."""
+def fresh_tell(checkpoint=False, task_id=None):
+    """Print the `next:` line when a decision on a fresh start is due for this session (and, at a checkpoint with nothing due
+    in a big session, mark the checkpoint and print the same ask for `task_id`). Never raises."""
     try:
         from . import fresh
         sid = fresh.session_id()
         line = fresh.next_line(sid)
         if line is None and checkpoint:
-            line = fresh.checkpoint_line(sid)
+            line = fresh.checkpoint_line(sid, task_id)
         if line:
             print(line)
     except Exception as exc:
