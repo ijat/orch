@@ -4,7 +4,7 @@ Read this when the task's mode is lite. Everything in `SKILL.md` applies except 
 
 One `orch:implementer` plans **and** implements, so the repo gets explored once instead of twice.
 Everything else stays: task dir, journal, plan gate, worktree, code review, retro — and the standard
-stop policy (step 5 rule, assumed decisions, parked questions, step 10's automatic merge).
+stop policy (step 5 rule, assumed decisions, parked questions, `REVIEW.md` step 10's automatic merge).
 
 **Eligible only if all hold** (judge from the request plus a quick look; when unsure, standard):
 about ≤ 5 files and ≤ 3 steps; no sensitive area (step 5 list); no concurrency, performance-
@@ -26,7 +26,7 @@ earn `fable/high` as planner). The user may force lite anyway — journal it as 
 - **Step 7:** after creating the worktree, `SendMessage` the **same** agent — its context is the
   saving — with the worktree path and "phase 2: implement" (no brief). If that agent is gone (crash,
   resumed session), spawn a fresh one at the same tier on phase 2; `plan.md` carries everything.
-- **Step 9:** cycle 1 fixes go to the same agent the same way, under SKILL.md § Review loops (blockers and should-fix in
+- **Step 9:** cycle 1 fixes go to the same agent the same way, under `REVIEW.md` step 9 and SKILL.md § Review loops (blockers and should-fix in
   one batch; open findings get fix-and-check cycles, and a blocker chain then a fresh round). Cycles 2 and 3 of a round
   follow the cycle route `orch brief fix` prints (`TIERS.md` § Fix rounds), as in standard: climb is a fresh spawn at a
   higher tier, stay resumes the same agent. **Max 2 rounds**; a blocker still open after

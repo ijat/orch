@@ -75,7 +75,7 @@ def make_variant(role, base, suffix, model, effort):
     fm, body = base[:end + 1], base[end + 1:]
     label = suffix.capitalize()
     prefix = (f"{label}-model variant of the {role.replace('-', ' ')}, spawned only after the user accepts a "
-              f"{label} review offer (orchestrate SKILL.md step 5). ")
+              f"{label} review offer (orchestrate REVIEW.md § Mythos security review). ")
     def sub(key, fn):
         nonlocal fm
         fm, n = re.subn(rf'^{key}:[ \t]*(.*?)[ \t]*$', lambda mm: f"{key}: {fn(mm.group(1))}", fm, count=1, flags=re.M)

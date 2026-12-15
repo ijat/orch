@@ -67,11 +67,11 @@ reason — every time (`orch merge` reads the row, so last milestone's value mus
    over `git diff <reviewed_through>..HEAD` — every milestone since the previous review point.
    Brief the reviewers with that range (`orch brief review` — it defaults to `<reviewed_through>..<tip>`
    once `reviewed_through` is a sha; `--range A..B` overrides) and the milestone plans it spans; `review.md` goes in the review-point milestone's dir. Fix batches, checks, the
-   round and cycle caps and the stops are SKILL.md step 9 and § Review loops, per review point, under the standard rules even when a spanned
+   round and cycle caps and the stops are `REVIEW.md` step 9 and SKILL.md § Review loops, per review point, under the standard rules even when a spanned
    milestone ran lite (a check's range starts at the last reviewed sha in this milestone's journal lines). Journal `review_point`; on pass set `reviewed_through` to HEAD
    (`orch set reviewed_through=<sha>`).
 5. **Re-plan check** at each review point (§3).
-6. **If the row is a merge point:** SKILL.md step 10 — the sensitivity re-check, the final gate, then
+6. **If the row is a merge point:** `REVIEW.md` step 10 — the sensitivity re-check, the final gate, then
    `orch merge --recheck-ok`, which merges automatically when clean (`merge: ask` repos and a refused
    merge ask the user). After a merge point `orch merge` back-merges base into the task branch
    (`--no-ff`), journals `merge_point` and sets `merged_through`; when it reports `backmerge: null`,
@@ -91,7 +91,7 @@ itself, and `orch current` asks instead of resuming it. Resume only on the user'
 A lite milestone that returns `scope_exceeded` switches to standard as a lite task does.
 Sequential only: no two milestones run at once.
 
-After the first milestone's merge on a repo set up by the `orch:init` skill: if `<repo-name>/init.md` says `refresh: pending`, run the `orch:init` skill's refresh (SKILL.md step 11).
+After the first milestone's merge on a repo set up by the `orch:init` skill: if `<repo-name>/init.md` says `refresh: pending`, run the `orch:init` skill's refresh (`REVIEW.md` step 11).
 
 ## 3. Re-plan check and roadmap revisions
 
@@ -119,8 +119,8 @@ every remaining milestone depends on open questions.
 
 The last milestone is always a merge point, and a review point unless the user approved `skip` (the
 checker enforces it). Before that merge, when `orch setting get mythos_review` prints `on`, offer the Mythos whole-repository security review (`mythos_offer trigger=program_end`,
-SKILL.md steps 5 and 10); an accepted one is a security round on the program branch and its findings are fixed before the merge.
-Then SKILL.md step
+`REVIEW.md` § Mythos security review and step 10); an accepted one is a security round on the program branch and its findings are fixed before the merge.
+Then `REVIEW.md` step
 11 cleanup, `task_end`, and `retro.md` with its **Milestones: planned vs actual** table filled.
 
 ## Resume

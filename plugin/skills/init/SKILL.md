@@ -36,7 +36,7 @@ invariants, decisions, the swap points). Stay under the 200-line guidance
 | Mode | Trigger | Writes the repo? |
 |---|---|---|
 | `new` | orchestrate step 3a, or request on a new/empty repo | yes, once, after approval |
-| `refresh` | once, after the first merge on an initialized repo (orchestrate step 11 / PROGRAM.md §2) | yes, once, after approval |
+| `refresh` | once, after the first merge on an initialized repo (orchestrate `REVIEW.md` step 11 / PROGRAM.md §2) | yes, once, after approval |
 | `audit` | user request, any repo | never; writes a findings file |
 
 `new` refuses a repo with a build manifest or an instruction file: from step 3a, return silently; on a direct request, tell the user and offer `audit`
@@ -128,7 +128,7 @@ instead. Never overwrite an existing `CLAUDE.md`.
    reading (each "if set up": after a skip they do not exist and the brief omits them), and the init
    commit is the base the plan is made against. The planner treats DECISIONS.md rows as settled ("don't re-open unless the
    user asks"). The refresh runs once after the first merge (below). Before that merge, when `orch setting get mythos_review` prints `on`, orchestrate offers a whole-repository Mythos
-   security review (SKILL.md step 5, `init_first`): optional, asked as a panel question, never assumed.
+   security review (`REVIEW.md` § Mythos security review, `init_first`): optional, asked as a panel question, never assumed.
 
 ## Mode `refresh`
 
@@ -217,3 +217,18 @@ Orchestrate reads it to decide the refresh (only `pending` fires); `audit` reads
 init-record.md, proposal.md, audit.md, snippets.md}`; `references/architecture.md`;
 `references/{typescript, python, rust, go, dotnet, swift, godot, non-code}.md`. The role is
 `agents/init.md` (`skills/orchestrate/roles/init.md`).
+
+## Called from orchestrate step 3a
+
+Moved out of the orchestrator's `SKILL.md` step 3a word for word. The orchestrator reads it when step 3a applies (the repo is new or empty).
+
+Load the
+`orch:init` skill (`${CLAUDE_PLUGIN_ROOT}/skills/init/SKILL.md`) and run its mode `new` through its hand-off:
+it restates the project, offers the setup with a strong "don't skip" line, asks one question batch,
+shows the proposal, and has the `orch:init` agent write the files in the repo's main checkout on the
+base branch with one commit. The user may skip; journal the choice (`override` if they skipped against
+the recommendation, else `judgement`) and log `init: set up` or `init: skipped`. Then go on to step 4:
+if set up, the planner's brief names `CLAUDE.md`, `docs/STATE.md`, `docs/DECISIONS.md` and
+`~/.claude/orch-data/tasks/<repo-name>/init.md` as required reading (with the switch on, init puts the first three in the private
+store, linked at the same paths), and the init commit is the base the
+plan is made against; after a skip those files do not exist and the brief omits them.
