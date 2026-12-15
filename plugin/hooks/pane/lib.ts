@@ -1281,13 +1281,21 @@ export function lastUserTexts(rows: readonly { role: string; text?: unknown }[],
 const FRESH_WHY: Record<FreshReason, string> = { resume: 'cache expired', checkpoint: 'left at a checkpoint', adhoc: 'left at your request', boundary: 'left at a task boundary' }
 
 // The seed row's text (D2, revisions 1 and 2). `ended`: the task is over (a task-end boundary): no resume, its digest is its retro.md.
-export function seedText(a: { oldId: string; tokens: number; reason: FreshReason; task: string | null; last: readonly string[]; ended?: boolean }): string {
+export function seedText(a: { oldId: string; tokens: number; reason: FreshReason; task: string | null; last: readonly string[]; ended?: boolean; since?: readonly string[] }): string {
   const parts = [
     `${FRESH_SEED_START}: the previous one (session ${a.oldId}, ${Math.round(a.tokens / 1000)}K tokens, ${FRESH_WHY[a.reason]}) is kept; \`/resume ${a.oldId}\` returns to it.`,
   ]
   if (a.task && a.ended) parts.push(`The task ${a.task} ended: nothing of it is left to do; its digest is in its retro.md, in the task's folder.`)
   else if (a.task) parts.push(`First run \`orch resume ${a.task}\` and continue from its packet.`)
   else parts.push(`Run \`orch resume --session ${a.oldId}\` for where it stood (folder, changes, the last reply).`)
+  // D5: a clear-cold carried out on the user's prompt quotes what the user said after the agent decided it (the talk the task files
+  // may not hold); the held prompt itself follows as the next message.
+  if (a.task && a.since && a.since.length > 0) {
+    parts.push([
+      'Your messages since orch decided to start this conversation fresh, carried over by orch for context only: they were already handled in the previous conversation; do not act on them again unless the user asks.',
+      ...a.since.map((t, i) => `--- ${i + 1} of ${a.since!.length} ---\n${t}`),
+    ].join('\n\n'))
+  }
   // Revision 2 (user, Q7): a fresh start in a task (resume, checkpoint) carries no messages, the task's files say the rest; one
   // without a task (the button, or a resume) carries them.
   if (!a.task && a.last.length > 0) {
@@ -1297,6 +1305,57 @@ export function seedText(a: { oldId: string; tokens: number; reason: FreshReason
     ].join('\n\n'))
   }
   return parts.join('\n\n')
+}
+
+// -- clear-cold on the user's next prompt (D3, D5, D8) --
+
+// What the user sees in place of the held prompt, while orch starts the session fresh and sends it on.
+export const HOLD_TEXT = (task: string) => `orch is starting this session fresh (cache expired, decision of ${task}); your prompt follows`
+
+// D8: a typed prompt that is never held. A slash command, a prompt the person does not see as typed, attachments (a plugin's
+// re-submit carries none), an `@` mention (not expanded for a plugin's prompt), one typed over a running turn, or anything not the
+// person's own Enter at the terminal.
+export function holdPassThrough(e: { text: string; command?: unknown; isMeta?: boolean; attachments?: readonly unknown[]; turnId?: string; origin?: { kind: string } }): boolean {
+  return e.command !== undefined || e.isMeta === true || (e.attachments?.length ?? 0) > 0 || e.turnId !== undefined
+    || e.origin?.kind !== 'composer' || /(^|\s)@\S/.test(e.text)
+}
+
+// The time (ms) of each `user` or `assistant` row with a `uuid` in a piece of transcript (JSON lines), by uuid. `whole` as for
+// `lastTalkAt`: else the first, maybe cut, line is skipped.
+export function rowTimes(text: string, whole: boolean): Map<string, number> {
+  const out = new Map<string, number>()
+  const lines = text.split('\n')
+  for (let i = whole ? 0 : 1; i < lines.length; i++) {
+    const line = lines[i]!.trim()
+    if (!line) continue
+    let row: unknown
+    try {
+      row = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if (!row || typeof row !== 'object') continue
+    const { type, timestamp, uuid } = row as { type?: unknown; timestamp?: unknown; uuid?: unknown }
+    if ((type !== 'user' && type !== 'assistant') || typeof timestamp !== 'string' || typeof uuid !== 'string') continue
+    const at = Date.parse(timestamp)
+    if (Number.isFinite(at)) out.set(uuid, at)
+  }
+  return out
+}
+
+// D5: the messages after `from` (ms): those after the last row stamped at or before it; when every stamped row is later (the
+// decision is older than the transcript read), those from the first stamped one; none when no row's uuid has a stamp.
+export function rowsAfter<R extends { uuid?: string }>(rows: readonly R[], times: ReadonlyMap<string, number>, from: number): R[] {
+  let lastBefore = -1
+  let firstAfter = -1
+  rows.forEach((r, i) => {
+    const at = r.uuid === undefined ? undefined : times.get(r.uuid)
+    if (at === undefined) return
+    if (at <= from) lastBefore = i
+    else if (firstAfter < 0) firstAfter = i
+  })
+  if (lastBefore >= 0) return rows.slice(lastBefore + 1)
+  return firstAfter >= 0 ? rows.slice(firstAfter) : []
 }
 
 // The time (ms) of the last `user` or `assistant` row in a piece of transcript (JSON lines); null when there is none. `whole`: the

@@ -12,6 +12,7 @@ import {
   COMPACT_TOOL_FULL, COMPACT_WAKE_TEXT, busyReason,
   FRESH_TOOL_FULL, FRESH_WAKE_TEXT, freshMode, lastTalkAt, freshStepKey, lastUserTexts, seedText, NO_FRESH,
   BOUNDARY_CARRY_ON, boundaryWake, freshThreshold, parseFreshDue,
+  HOLD_TEXT, holdPassThrough, rowTimes, rowsAfter,
   PROMOTE_TEXT, SESSIONS_SHOWN, splitSessions,
   CHANGE_WAKE_TEXT, asksBecause, changeAnswerOf, changeArgv, changeEffects, differs, kindOf, listWindow, navList, paneVisibility, sendPairs,
   sentEntry, staleChange, isLastToAsk,
@@ -89,6 +90,8 @@ type World = {
   changes: string[][]; changed: Ran; onChange: () => void; idRuns: string[][]; ids?: string
   toasts: string[]
   wakes: string[]; notes: string[]
+  // Every prompt that reached the bottom (the whole input), the prompt box's text (`prompt.read`) and the `prompt.fill` texts.
+  submits: Record<string, unknown>[]; box: string; fills: string[]
   // The tools registered, `session.compact` calls (their instructions), how many of them fail first, and the order of effects.
   tools: string[]; compacts: (string | undefined)[]; compactFails: number; order: string[]
   // `orch setting` runs, the stored value of `mythos_review` (the CLI's file, default off) and whether a `set` fails.
@@ -154,7 +157,7 @@ function world(on: On, result: Ran = { exitCode: 0, stdout: OUTPUT, stderr: '' }
   const w: World = {
     runs: [], indexRuns: [], opens: 0, paneOpen: true, placed: true, result, index: INDEX_RAN,
     answers: [], answered: { exitCode: 0, stdout: 'Q1 answered', stderr: '' }, onAnswers: () => {}, groups: {}, groupRuns: [],
-    changes: [], changed: { exitCode: 0, stdout: 'Q1 changed', stderr: '' }, onChange: () => {}, idRuns: [], toasts: [], wakes: [], notes: [], tools: [], compacts: [], compactFails: 0, order: [], settingRuns: [], mythos: 'off', docsRuns: [], agentDocs: 'off', docsOut: 'orch docs enable: done', memoryRuns: [], memoryLocal: 'unset', memoryGlobal: 'unset',
+    changes: [], changed: { exitCode: 0, stdout: 'Q1 changed', stderr: '' }, onChange: () => {}, idRuns: [], toasts: [], wakes: [], submits: [], box: '', fills: [], notes: [], tools: [], compacts: [], compactFails: 0, order: [], settingRuns: [], mythos: 'off', docsRuns: [], agentDocs: 'off', docsOut: 'orch docs enable: done', memoryRuns: [], memoryLocal: 'unset', memoryGlobal: 'unset',
     doctorRuns: [], doctor: { exitCode: 0, stdout: '', stderr: '' }, doctorFixed: { exitCode: 0, stdout: '', stderr: '' },
     files: new Set(['/home/u/.claude/orch-data/bin/orch-index', 'C:/home/u/.claude/orch-data/bin/orch-index.exe']), uname: 'Darwin arm64\n',
     paRuns: [], paFull: [], gitRuns: [], gitOut: '/proj/.git\n',
@@ -324,7 +327,14 @@ function world(on: On, result: Ran = { exitCode: 0, stdout: OUTPUT, stderr: '' }
     return { value: { ...ran, isStdoutTruncated: false, isStderrTruncated: false } }
   })
   on('turn.complete', () => ({ text: '' }))
+  on('prompt.read', () => ({ value: { text: w.box, cursor: w.box.length } }))
+  on('prompt.fill', (_, e) => {
+    w.fills.push(e.text)
+    w.box = e.text
+    return { isFilled: true } as never
+  })
   on('prompt.submit', (_, e) => {
+    w.submits.push({ ...e })
     w.wakes.push(e.text)
     w.order.push('wake')
     return { text: e.text }
@@ -5045,10 +5055,12 @@ type FreshEnv = {
 
 // The pane with a session the fresh-start engine reads: its id, size, surfaces, state, transcript age, messages and `load`.
 // Defaults: a 300K-token terminal session, idle, its transcript two hours old (cold), settings as the CLI's defaults.
-async function freshPane($: Engine, on: On, tasks: object[], f: Partial<FreshEnv> & { settings?: Record<string, string> } = {}, seed: Record<string, unknown> = {}) {
+// `marker`: the boundary marker `orch fresh status` reports from the start on.
+async function freshPane($: Engine, on: On, tasks: object[], f: Partial<FreshEnv> & { settings?: Record<string, string>; marker?: Record<string, unknown> } = {}, seed: Record<string, unknown> = {}) {
   const clock = mock.clock(on, { now: NOW })
   const w = world(on, { exitCode: 0, stdout: output(...tasks), stderr: '' })
   Object.assign(w.fresh, f.settings ?? {})
+  if (f.marker !== undefined) w.freshDue = f.marker
   const env: FreshEnv = {
     id: 'sess-A', tokens: 300000, surfaces: ['terminal'], state: 'idle', transcript: talk(2 * 60), rows: FRESH_ROWS, loads: [], loadFails: null, skip: null, ...f,
   }
@@ -5507,7 +5519,8 @@ test('boundary: the wake after a swap resumes the task, none after a task ended;
 test('boundary: due, big and idle: the turn end swaps with the task\'s seed, no messages and no step key', async ($, on) => {
   const { env, clock, w, store } = await boundaryPane($, on, [FRESH_TASK], due('approved'))
   await endTurn($, clock)
-  expect(freshCalls(w, 'status')).toEqual([['fresh', 'status', '--json', '--session', 'sess-A']])
+  // The start's read (a clear-cold pending since an earlier run, step 3), then the turn end's.
+  expect(freshCalls(w, 'status')).toEqual([['fresh', 'status', '--json', '--session', 'sess-A'], ['fresh', 'status', '--json', '--session', 'sess-A']])
   expect(env.loads).toHaveLength(1)
   const text = env.loads[0]![0]!.text
   expect(text).toContain('(session sess-A, 300K tokens, left at a task boundary)')
@@ -5594,10 +5607,10 @@ test('boundary: a compaction that ran this turn defers the marker to the next tu
   await askCompact($)
   await endTurn($, clock)
   expect(w.compacts).toHaveLength(1)
-  expect(freshCalls(w, 'status')).toEqual([])
+  expect(freshCalls(w, 'status')).toHaveLength(1)     // the start's read only
   expect(env.loads).toHaveLength(0)
   await endTurn($, clock)
-  expect(freshCalls(w, 'status')).toHaveLength(1)
+  expect(freshCalls(w, 'status')).toHaveLength(2)
   expect(env.loads).toHaveLength(1)
 })
 
@@ -5641,7 +5654,7 @@ test('boundary: a big, idle session with an undecided marker is never swapped, h
   const { env, clock, w } = await boundaryPane($, on, [FRESH_TASK], due('approved', { told: true, decision: undefined }))
   await endTurn($, clock)
   await endTurn($, clock)
-  expect(freshCalls(w, 'status')).toHaveLength(2)
+  expect(freshCalls(w, 'status')).toHaveLength(3)     // the start's read and each turn end's
   expect(env.loads).toHaveLength(0)
   expect(w.compacts).toEqual([])
   expect(doneOf(w)).toEqual([])
@@ -5737,6 +5750,226 @@ test('boundary: the fresh_when_idle tool says what to do with an undecided marke
   expect(await askFresh($)).toBe('a compact is decided (started): end the turn now and spawn nothing; orch-pane acts on it when the turn ends.')
   expect(env.loads).toHaveLength(0)
   await clock.settle()
+})
+
+// -- clear-cold on the user's next typed prompt (step 3) ----------------------------------------------------------
+
+// A prompt the person typed at the terminal (Enter, the session idle), as the engine raises it.
+const typed = ($: Engine, text: string, over: Record<string, unknown> = {}) =>
+  $.prompt.submit({ text, origin: { kind: 'composer' }, wait: false, ...over } as never) as Promise<Record<string, unknown>>
+const coldDue = (over: Record<string, unknown> = {}) => due('milestone-end', { milestone: 2, decision: decided('clear-cold'), ...over })
+// A big, cold session whose clear-cold was decided before this run of the pane: the start's read sees it.
+const coldPane = ($: Engine, on: On, f: Partial<FreshEnv> = {}) =>
+  freshPane($, on, [FRESH_TASK], { ...f, marker: coldDue(), settings: { fresh_resume: 'off' } })
+// The prompts with this text that reached the bottom.
+const sentOf = (w: World, text: string) => w.submits.filter(s => s.text === text)
+const iso = (ms: number) => new Date(ms).toISOString()
+
+test('clear-cold: the pass-through cases (D8), the rows after a decision and the seed that quotes them (D5)', () => {
+  const plain = { text: 'go on', origin: { kind: 'composer' } }
+  expect(holdPassThrough(plain)).toBe(false)
+  expect(holdPassThrough({ ...plain, text: 'mail me at a@b.c' })).toBe(false)
+  for (const over of [
+    { command: { name: 'review', args: '' } }, { isMeta: true }, { attachments: [{ type: 'image' }] }, { text: 'look at @src/a.ts' },
+    { text: '@x first' }, { turnId: 't9' }, { origin: { kind: 'plugin' } }, { origin: { kind: 'bridge' } }, { origin: undefined },
+  ]) expect(holdPassThrough({ ...plain, ...over } as never)).toBe(true)
+  expect(holdPassThrough({ ...plain, attachments: [] })).toBe(false)
+
+  const lines = [
+    '{"type":"user","uuid":"cut',                                                    // a cut first line
+    JSON.stringify({ type: 'user', uuid: 'u1', timestamp: iso(NOW - 4 * 3600000) }),
+    JSON.stringify({ type: 'assistant', uuid: 'a1', timestamp: iso(NOW - 3.5 * 3600000) }),
+    JSON.stringify({ type: 'system', uuid: 's1', timestamp: iso(NOW - 3.2 * 3600000) }),
+    JSON.stringify({ type: 'user', uuid: 'u2', timestamp: iso(NOW - 2.5 * 3600000) }),
+    'junk',
+  ].join('\n')
+  const times = rowTimes(lines, false)
+  expect([...times.keys()]).toEqual(['u1', 'a1', 'u2'])
+  const rows = [{ uuid: 'u0' }, { uuid: 'u1' }, { uuid: 'a1' }, { uuid: 'x' }, { uuid: 'u2' }, {}]
+  expect(rowsAfter(rows, times, NOW - 3 * 3600000)).toEqual([{ uuid: 'x' }, { uuid: 'u2' }, {}])
+  expect(rowsAfter(rows, times, NOW - 5 * 3600000)).toEqual([{ uuid: 'u1' }, { uuid: 'a1' }, { uuid: 'x' }, { uuid: 'u2' }, {}])
+  expect(rowsAfter(rows, times, NOW)).toEqual([{}])
+  expect(rowsAfter(rows, new Map(), NOW)).toEqual([])
+
+  const seed = seedText({ oldId: 's', tokens: 150000, reason: 'boundary', task: 'app/build', last: ['ignored'], since: ['one', 'two'] })
+  expect(seed).toBe([
+    'orch started this conversation fresh to save tokens: the previous one (session s, 150K tokens, left at a task boundary) is kept; `/resume s` returns to it.',
+    'First run `orch resume app/build` and continue from its packet.',
+    'Your messages since orch decided to start this conversation fresh, carried over by orch for context only: they were already handled in the previous conversation; do not act on them again unless the user asks.\n\n--- 1 of 2 ---\none\n\n--- 2 of 2 ---\ntwo',
+  ].join('\n\n'))
+  expect(seedText({ oldId: 's', tokens: 150000, reason: 'boundary', task: 'app/build', last: [], since: [] }))
+    .toBe(seedText({ oldId: 's', tokens: 150000, reason: 'boundary', task: 'app/build', last: [] }))
+  expect(HOLD_TEXT('app/build')).toBe('orch is starting this session fresh (cache expired, decision of app/build); your prompt follows')
+})
+
+test('clear-cold: a typed prompt on a cold cache is held, the swap tried with the task seed, and the prompt submitted once as the user\'s own', async ($, on) => {
+  const { env, clock, w } = await coldPane($, on)
+  w.box = 'go on please'                                  // the engine puts a dropped prompt back in the box
+  expect(await typed($, 'go on please')).toEqual({ drop: HOLD_TEXT('app/build') })
+  await clock.settle()
+  expect(env.loads).toHaveLength(1)
+  const seed = env.loads[0]![0]!.text
+  expect(seed).toContain('(session sess-A, 300K tokens, left at a task boundary)')
+  expect(seed).toContain('First run `orch resume app/build`')
+  // The kit refuses every load (see freshPane): the prompt goes back into this conversation, once, as the user's own; the box that
+  // still held it is cleared; the refused decision is closed as a refused boundary swap is.
+  const sent = sentOf(w, 'go on please')
+  expect(sent).toHaveLength(1)
+  expect(sent[0]!.origin).toMatchObject({ kind: 'plugin', asUser: true })
+  expect(w.box).toBe('')
+  expect(doneOf(w)).toEqual([['app/build:milestone-end', '--outcome', 'offered', '--session', 'sess-A']])
+  expect(w.toasts.some(t => t.includes('no fresh start (the fresh start was refused); your prompt was sent to this conversation'))).toBe(true)
+  // Closed: the next typed prompt goes straight on, with no `orch` run.
+  const runs = [w.freshCli.length, w.runs.length, w.freshRuns.length]
+  expect(await typed($, 'and again')).toMatchObject({ text: 'and again' })
+  await clock.settle()
+  expect([w.freshCli.length, w.runs.length, w.freshRuns.length]).toEqual(runs)
+  expect(sentOf(w, 'and again')).toHaveLength(1)
+})
+
+test('clear-cold: a decision seen first at a turn end holds the next prompt; the seed quotes the user\'s messages since the decision (D5)', async ($, on) => {
+  const at = NOW - 3 * 3600000
+  const transcript = [
+    { type: 'user', uuid: 'u1', timestamp: iso(NOW - 4 * 3600000) },
+    { type: 'assistant', uuid: 'a1', timestamp: iso(at - 60000) },
+    { type: 'user', uuid: 'u2', timestamp: iso(NOW - 2.5 * 3600000) },
+    { type: 'assistant', uuid: 'a2', timestamp: iso(NOW - 2.4 * 3600000) },
+    { type: 'user', uuid: 'u3', timestamp: iso(NOW - 2.3 * 3600000) },
+    { type: 'user', uuid: 'u4', timestamp: iso(NOW - 2.2 * 3600000) },
+    { type: 'assistant', uuid: 'a3', timestamp: iso(NOW - 2 * 3600000) },
+  ].map(r => JSON.stringify(r)).join('\n') + '\n'
+  const rows = [
+    { uuid: 'u1', role: 'user', text: 'before the decision', toolUses: [] },
+    { uuid: 'a1', role: 'assistant', text: 'decided', toolUses: [] },
+    { uuid: 'u2', role: 'user', text: 'after one', toolUses: [] },
+    { uuid: 'a2', role: 'assistant', text: 'ok', toolUses: [] },
+    { uuid: 'u3', role: 'user', text: 'orch-pane: no fresh start now (x); carry on', toolUses: [] },
+    { uuid: 'u4', role: 'user', text: 'after two', toolUses: [] },
+    { uuid: 'a3', role: 'assistant', text: 'ok', toolUses: [] },
+  ]
+  const { env, clock, w } = await boundaryPane($, on, [FRESH_TASK], null, { transcript, rows })
+  expect(await typed($, 'first')).toMatchObject({ text: 'first' })    // nothing decided yet
+  w.freshDue = coldDue({ decision: decided('clear-cold', { at: iso(at) }) })
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(0)                                    // clear-cold does nothing at the turn end
+  expect(await typed($, 'second')).toEqual({ drop: HOLD_TEXT('app/build') })
+  await clock.settle()
+  expect(env.loads).toHaveLength(1)
+  const seed = env.loads[0]![0]!.text
+  expect(seed).toContain('Your messages since orch decided to start this conversation fresh')
+  expect(seed).toContain('--- 1 of 2 ---\nafter one\n\n--- 2 of 2 ---\nafter two')
+  expect(seed).not.toContain('before the decision')
+  expect(seed).not.toContain('orch-pane: no fresh start')
+  expect(sentOf(w, 'second')).toHaveLength(1)
+})
+
+test('clear-cold: a warm cache or a small session lets the prompt through and keeps the decision', async ($, on) => {
+  const warm = await coldPane($, on, { transcript: talk(10) })
+  expect(await typed($, 'hello')).toMatchObject({ text: 'hello' })
+  await warm.clock.settle()
+  expect(warm.env.loads).toHaveLength(0)
+  expect(doneOf(warm.w)).toEqual([])
+  expect(warm.w.freshDue).not.toBeNull()
+  expect(sentOf(warm.w, 'hello')).toHaveLength(1)
+  expect(warm.w.submits.filter(s => (s.origin as { kind?: string } | undefined)?.kind === 'plugin')).toEqual([])
+  // Small: below the boundary bar, nothing held either.
+  warm.env.transcript = talk(2 * 60)
+  warm.env.tokens = 60000
+  expect(await typed($, 'small')).toMatchObject({ text: 'small' })
+  await warm.clock.settle()
+  expect(warm.env.loads).toHaveLength(0)
+  expect(warm.w.freshDue).not.toBeNull()
+})
+
+test('clear-cold: with no clear-cold pending a typed prompt runs no `orch`', async ($, on) => {
+  const { clock, w, env } = await boundaryPane($, on, [FRESH_TASK], due('approved'))
+  const runs = [w.freshCli.length, w.runs.length, w.freshRuns.length]
+  expect(await typed($, 'hi')).toMatchObject({ text: 'hi' })
+  await clock.settle()
+  expect([w.freshCli.length, w.runs.length, w.freshRuns.length]).toEqual(runs)
+  expect(env.loads).toHaveLength(0)
+})
+
+test('clear-cold: each pass-through case (D8) goes straight on and holds nothing', async ($, on) => {
+  const { clock, w, env } = await coldPane($, on)
+  const cases: [string, Record<string, unknown>][] = [
+    ['a slash command', { command: { name: 'review', args: 'x' } }],
+    ['a meta prompt', { isMeta: true }],
+    ['an image', { attachments: [{ type: 'image', id: 'i1' }] }],
+    ['look at @src/a.ts', {}],
+    ['typed over a turn', { turnId: 't1' }],
+    ['from a peer', { origin: { kind: 'peer', from: 'x' } }],
+  ]
+  for (const [text, over] of cases) {
+    const r = await typed($, text, over)
+    expect(r.drop).toBeUndefined()
+    expect(sentOf(w, text)).toHaveLength(1)
+  }
+  await clock.settle()
+  expect(env.loads).toHaveLength(0)
+  expect(w.freshDue).not.toBeNull()
+  // A compaction running: the prompt goes on too.
+  await askCompact($)
+  w.compactFails = 99
+  await $.turn.complete(TURN)
+  await clock.settle()
+  expect((await typed($, 'during a compaction')).drop).toBeUndefined()
+  await clock.advance(10000)
+  await clock.settle()
+  expect(env.loads).toHaveLength(0)
+})
+
+test('clear-cold: a second prompt typed during a hold goes through; a session that never turns idle gets its held prompt back once', async ($, on) => {
+  const { clock, w, env } = await coldPane($, on)
+  env.state = 'busy'
+  expect(await typed($, 'held')).toEqual({ drop: HOLD_TEXT('app/build') })
+  await clock.settle()
+  expect(await typed($, 'meanwhile')).toMatchObject({ text: 'meanwhile' })
+  expect(sentOf(w, 'held')).toHaveLength(0)
+  await clock.advance(6000)
+  await clock.settle()
+  expect(env.loads).toHaveLength(0)
+  expect(sentOf(w, 'held')).toHaveLength(1)
+  expect(sentOf(w, 'meanwhile')).toHaveLength(1)
+  expect(doneOf(w)).toEqual([])
+  expect(w.toasts.some(t => t.includes('no fresh start (the session did not turn idle); your prompt was sent to this conversation'))).toBe(true)
+})
+
+test('clear-cold: a decision gone by the re-read, or a load that throws, sends the prompt back once; a box holding other text is left alone', async ($, on) => {
+  const { clock, w, env } = await coldPane($, on)
+  w.freshDue = null                                        // closed since the start read it
+  w.box = 'something else I typed'
+  expect(await typed($, 'gone')).toEqual({ drop: HOLD_TEXT('app/build') })
+  await clock.settle()
+  expect(env.loads).toHaveLength(0)
+  expect(sentOf(w, 'gone')).toHaveLength(1)
+  expect(w.box).toBe('something else I typed')
+  expect(w.fills).toEqual([])
+  expect(w.toasts.some(t => t.includes('no fresh start (the decision is no longer recorded)'))).toBe(true)
+  // Forgotten with the marker: the next prompt goes on with no `orch` run.
+  const runs = w.freshCli.length
+  expect(await typed($, 'next')).toMatchObject({ text: 'next' })
+  expect(w.freshCli.length).toBe(runs)
+})
+
+test('clear-cold: a hook that fails before its answer lets the prompt through once', async ($, on) => {
+  const { clock, w, env } = await coldPane($, on)
+  Object.defineProperty(env, 'id', { get: () => { throw new Error('no session id') } })
+  const r = await typed($, 'still goes')
+  expect(r.drop).toBeUndefined()
+  await clock.settle()
+  expect(sentOf(w, 'still goes')).toHaveLength(1)
+  expect(env.loads).toHaveLength(0)
+})
+
+test('clear-cold: a load that throws is a refused swap: the prompt goes back once', async ($, on) => {
+  const { clock, w, env } = await coldPane($, on, { loadFails: 'a turn is running' })
+  expect(await typed($, 'boom')).toEqual({ drop: HOLD_TEXT('app/build') })
+  await clock.settle()
+  expect(env.loads).toHaveLength(1)
+  expect(sentOf(w, 'boom')).toHaveLength(1)
+  expect(w.toasts.some(t => t.includes('Fresh start refused'))).toBe(true)
+  expect(doneOf(w)).toEqual([['app/build:milestone-end', '--outcome', 'offered', '--session', 'sess-A']])
 })
 
 // -- sessions that are not orch tasks (cards) ---------------------------------------------------------------
