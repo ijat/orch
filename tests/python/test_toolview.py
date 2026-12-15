@@ -443,6 +443,53 @@ class GrepCompaction(Case):
 
     # fix round 2
 
+    def context_output(self, names, width=60):
+        """grep -rn -C2 style output: two before-context lines, the match line, one after-context line, `--`."""
+        return "".join("{0}-6-before {1}\n{0}-7-before {1}\n{0}:8:hit {1}\n{0}-9-after {1}\n--\n".format(n, "c" * width)
+                       for n in names)
+
+    def test_context_lines_of_names_with_dash_digits_group_by_file(self):
+        for names in (["./2026-11-%02d-x.md" % i for i in range(1, 31)], ["notes/2026-11-%02d-x.md" % i for i in range(1, 31)],
+                      ["2026-11-%02d-x.md" % i for i in range(1, 31)], ["src/v2-%d-migrate.py" % i for i in range(1, 31)]):
+            out = self.context_output(names)
+            self.assertGreater(len(out), 6000)
+            rows = self.compacted("grep -rn -C2 hit .", out).split("\n")
+            self.assertIn("120 lines in 30 files", rows[0], names[0])
+            self.assertEqual(rows[1:6], ["%s (4 lines)" % names[0], "  6-before " + "c" * 60, "  7-before " + "c" * 60,
+                                         "  8:hit " + "c" * 60, "  9-after " + "c" * 60])
+            self.assertEqual(rows[6], "%s (4 lines)" % names[1])
+
+    def test_context_text_holding_a_colon_number_stays_in_its_file(self):
+        out = "".join("notes/2026-11-%02d-x.md-7-key:5:val %s\nnotes/2026-11-%02d-x.md:8:hit %s\n--\n" % (i, "c" * 60, i, "h" * 60)
+                      for i in range(1, 41))
+        rows = self.compacted("grep -rn -B1 hit .", out).split("\n")
+        self.assertIn("80 lines in 40 files", rows[0])
+        self.assertEqual(rows[1:4], ["notes/2026-11-01-x.md (2 lines)", "  7-key:5:val " + "c" * 60, "  8:hit " + "h" * 60])
+
+    def test_git_grep_context_with_a_revision_takes_the_longest_known_path(self):
+        # `HEAD:<path>-6-...` also reads as the file `HEAD` with text `<path>-6-...`; the longer known path wins
+        out = self.context_output(["HEAD:plugin/v2-%d-f.py" % i for i in range(30)])
+        rows = self.compacted("git grep -n -C2 hit HEAD", out).split("\n")
+        self.assertIn("120 lines in 30 files", rows[0])
+        self.assertEqual(rows[1:3], ["HEAD:plugin/v2-0-f.py (4 lines)", "  6-before " + "c" * 60])
+
+    def test_rg_without_line_numbers_over_dated_names_groups_by_file(self):
+        out = "".join("notes/2026-11-%02d-x.md:some text %s\n" % (i, "t" * 60) for i in range(1, 31) for _ in range(4))
+        rows = self.compacted("rg foo notes", out).split("\n")
+        self.assertIn("120 lines in 30 files", rows[0])
+        self.assertEqual(rows[1:3], ["notes/2026-11-01-x.md (4 lines)", "  some text " + "t" * 60])
+
+    def test_context_of_a_file_past_the_shown_cap_keeps_its_name(self):
+        names = ["./2026-11-%02d-x%d.md" % (i % 28 + 1, i) for i in range(60)]
+        # the output ends inside a file's before-context: no match line names that file, so its lines are not split
+        # at a guessed `-NUM-` (`./2026`); they join the file before them
+        cut = "./2026-12-01-y.md-6-before %s\n./2026-12-01-y.md-7-before %s\n" % ("c" * 60, "c" * 60)
+        rows = self.compacted("grep -rn -C2 hit .", self.context_output(names) + cut).split("\n")
+        self.assertIn("242 lines in 60 files", rows[0])
+        more = [r for r in rows if r.startswith("… ")][0]
+        self.assertIn("%s (6)" % names[-1], more)
+        self.assertNotIn("./2026 ", "\n".join(rows))
+
     def test_rg_null_separator_and_headings_in_a_short_cluster_are_left_alone(self):
         out = self.files()
         for cmd in ("rg -n0 foo", "rg -in0 foo", "rg -0n foo", "rg -p foo", "rg -np foo", "rg --pretty foo"):

@@ -272,12 +272,78 @@ def _single_file(body):
             and all(a < b for a, b in zip(nums, nums[1:])))
 
 
-def parse_line(line, last, prefixes=()):
+_DRIVE = re.compile(r"^[A-Za-z]:[\\/]")
+_PATH_END = re.compile(r":|-(?=\d+-)")      # where a known path may end: `path:`, `path:NUM:` or `path-NUM-`
+_DASH_NUM = re.compile(r"-(?=\d+-)")
+_NUM_COLON = re.compile(r"(\d+):")
+_NUM_DASH = re.compile(r"(\d+)-")
+
+
+def _first_colon_path(line):
+    """The text before a line's first colon (past a drive letter) when it is a plausible path, else None. A path holds
+    no colon, so on a `path:NUM:text` or `path:text` line this is the path, whatever the name or the text holds."""
+    i = line.find(":", 2 if _DRIVE.match(line) else 0)
+    if i <= 0:
+        return None
+    path = line[:i]
+    return path if _plausible(path) else None
+
+
+def known_paths(body, prefixes=()):
+    """The paths that the match lines name: the first-colon path of every line (behind a git grep revision from
+    `prefixes`, kept in the path). grep and rg print every file that has context lines on at least one match line, so a
+    context line's path is among these. A context line whose text holds a colon (`a.md-7-x:5:y`) yields a false one,
+    `a.md-7-x`; it is dropped, since it is a known path (`a.md`) followed by `-NUM-`."""
+    known = set()
+    for line in body:
+        path = None
+        for prefix in prefixes:
+            if line.startswith(prefix + ":"):
+                rest = _first_colon_path(line[len(prefix) + 1:])
+                if rest:
+                    path = prefix + ":" + rest
+                    break
+        path = path or _first_colon_path(line)
+        if path:
+            known.add(path)
+    return {k for k in known if not any(k[:m.start()] in known for m in _DASH_NUM.finditer(k))}
+
+
+def _known_reading(line, known, longest):
+    """(path, num, sep, text) for the longest known path that the line starts with, followed by `:NUM:`, `:` or `-NUM-`;
+    None when no known path fits."""
+    ends = []
+    for m in _PATH_END.finditer(line):
+        if m.start() > longest:
+            break
+        ends.append(m.start())
+    for i in reversed(ends):
+        path = line[:i]
+        if path not in known:
+            continue
+        if line[i] == "-":
+            m = _NUM_DASH.match(line, i + 1)
+            return (path, int(m.group(1)), "-", line[m.end():])
+        m = _NUM_COLON.match(line, i + 1)
+        if m:
+            return (path, int(m.group(1)), ":", line[m.end():])
+        return (path, None, ":", line[i + 1:])
+    return None
+
+
+def parse_line(line, last, prefixes=(), known=frozenset(), longest=None):
     """(path, num, sep, text) for a grep output line, ("--",) for a separator, None for a line that carries no path.
     path is None for `NUM:text` (one file, no name); num is None for `path:text`; sep is ":" or "-" (context).
-    A line that starts with one of `prefixes` + ":" (git grep's revision) is read after it and keeps it in its path."""
+    A line that starts with one of `prefixes` + ":" (git grep's revision) is read after it and keeps it in its path.
+    `known` (known_paths) decides first, longest path first: a `-` or `:` inside a name (`2026-11-02-x.md-7-t`,
+    `src/v2-1-x.py`) cannot end it there. A `-NUM-` split is only trusted for a known path; the other readings below are
+    for lines that no known path fits (a path with whitespace, `NUM:text`)."""
     if line == "--":
         return ("--",)
+    if known:
+        p = _known_reading(line, known, max(len(k) for k in known) if longest is None else longest)
+        if p:
+            return p
     if last and line.startswith(last) and len(line) > len(last):
         rest = line[len(last):]
         if rest[0] in ":-":
@@ -290,11 +356,14 @@ def parse_line(line, last, prefixes=()):
             if p and len(p) == 4 and p[0] is not None:
                 return (prefix + ":" + p[0],) + p[1:]
     # A numbered reading with a plausible path first (`2026-11-02-x.md:3:t` is a file); then `NUM:text` (one file, no
-    # name: `5:foo:12:bar`); then `path:text`; with no plausible reading at all, the earliest path end.
+    # name: `5:foo:12:bar`); then `path:text`; with no plausible reading at all, the earliest path end. A plausible
+    # `path-NUM-text` whose path no match line named is a guess (`./2026-11-02-x.md-7-t` read as `./2026`): no reading.
     found = []
-    for rx, sep, numbered in ((_MATCH, ":", True), (_CONTEXT, "-", True)):
+    for rx, sep in ((_MATCH, ":"), (_CONTEXT, "-")):
         m = rx.match(line)
         if m and _plausible(m.group(1)):
+            if sep == "-":
+                continue
             return (m.group(1), int(m.group(2)), sep, m.group(3))
         if m:
             found.append((len(m.group(1)), (m.group(1), int(m.group(2)), sep, m.group(3))))
@@ -326,8 +395,10 @@ def compact_grep(stdout, prefixes=()):
         return None
     parsed, last = [], None
     single = _single_file(body)    # one file's output stays ungrouped whatever its text looks like
+    known = set() if single else known_paths(body, prefixes)
+    longest = max((len(k) for k in known), default=0)
     for line in body:
-        p = None if single else parse_line(line, last, prefixes)
+        p = None if single else parse_line(line, last, prefixes, known, longest)
         parsed.append(p)
         if p and len(p) == 4 and p[0] is not None:
             last = p[0]
