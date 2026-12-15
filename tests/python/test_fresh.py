@@ -243,7 +243,7 @@ class TestNextLine(Case):
         self.setting(fresh_boundary="suggest")
         line = fresh.next_line(SID)
         self.assertTrue(line.startswith("next: decide this milestone-end boundary once (session 444K)"), line)
-        self.assertIn("(a clear becomes an offer to the user)", line)
+        self.assertIn("(a clear or clear-cold becomes an offer to the user)", line)
         self.setting(fresh_boundary="off")
         self.assertIsNone(fresh.next_line(SID))
 
@@ -470,6 +470,30 @@ class TestBoundaries(core.Base):
         out, _ = self.ok("checkpoint", "-t", TASK)
         self.assertIn("decide this checkpoint boundary", out.splitlines()[-1])
         self.assertEqual(self.due(), TASK + ":checkpoint:2026-03-01T10:00")
+
+    def test_a_pending_clear_cold_does_not_silence_a_later_checkpoint_ask(self):
+        self.transcript(300000)
+        self.to_gate()
+        self.ok("set", "task_state=implementing", "-t", TASK)
+        saved = os.path.join(self.tmp, "plan.md")
+        with open(saved, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("x" * 4000)
+        self.ok("fresh", "decide", "clear-cold", "--reason", "all in files", "--saved", saved)
+        out, _ = self.ok("checkpoint", "-t", TASK)
+        line = out.splitlines()[-1]
+        self.assertTrue(line.startswith("next: a clear-cold decided at the approved boundary is still pending (session 300K"), line)
+        self.assertIn("decide again to replace it, or carry on to keep it", line)
+        self.assertIn("`orch fresh decide clear|clear-cold|compact|keep", line)
+        self.assertEqual(self.due(), TASK + ":approved")                         # no decision: the clear-cold stays
+        self.assertEqual(self.state()["due"]["decision"]["action"], "clear-cold")
+        rc, out, _ = self.run_orch("return", "implementer", "--outcome", "done", "-t", TASK)   # not a checkpoint: carry on
+        self.assertIn("clear-cold decided", out.splitlines()[-1])
+        self.transcript(200000)                                                  # under the checkpoint bar: no ask
+        self.assertIn("clear-cold decided", self.ok("checkpoint", "-t", TASK)[0].splitlines()[-1])
+        self.transcript(300000)
+        self.ok("fresh", "decide", "compact", "--reason", "talk to keep", "--keep", "the design talk")
+        self.assertEqual(self.state()["due"]["decision"]["action"], "compact")   # a new decision replaces it
+        self.assertIn("compact decided", self.ok("checkpoint", "-t", TASK)[0].splitlines()[-1])
 
     def test_decide_journals_the_decision_in_the_marker_task(self):
         self.init(env={"CLAUDE_CODE_SESSION_ID": ""})

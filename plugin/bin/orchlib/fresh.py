@@ -204,8 +204,8 @@ def _clear_allowed(due):
     return not (due["boundary"] == "checkpoint" and _setting("fresh_checkpoint") == "off")
 
 
-def _ask(due, size, mode):
-    boundary = due["boundary"]
+def _choices(due, mode):
+    """(usage, actions, after) of the decision ask for this marker."""
     if _clear_allowed(due):
         usage = '`orch fresh decide clear|clear-cold|compact|keep --reason "<why>" [--saved <files>] [--keep "<text>"]`'
         actions = ("clear: fresh now, --saved = every file a resume re-reads (re-reading them must cost at most half this "
@@ -213,12 +213,18 @@ def _ask(due, size, mode):
                    "compact: keep the --keep text, for talk no file holds (do not re-read what it holds); keep: carry on")
         after = "after clear or compact end your turn and spawn nothing; after clear-cold or keep carry on"
         if mode == "suggest":
-            after += " (a clear becomes an offer to the user)"
+            after += " (a clear or clear-cold becomes an offer to the user)"
     else:
         usage = '`orch fresh decide compact|keep --reason "<why>" [--keep "<text>"]`'
         actions = ("compact: keep the --keep text, for talk no file holds (do not re-read what it holds); keep: carry on; "
                    "a clear is off at checkpoints")
         after = "after compact end your turn and spawn nothing; after keep carry on"
+    return usage, actions, after
+
+
+def _ask(due, size, mode):
+    boundary = due["boundary"]
+    usage, actions, after = _choices(due, mode)
     lead = {"ended": "after any reply you owe the user (give the summary first), ",
             "approved": "after any reply you owe the user, "}.get(boundary, "")
     return ("next: %sdecide this %s boundary once (session %s): %s. %s. %s. No decision = keep"
@@ -230,7 +236,7 @@ def _decided(due, size, mode):
     action = decision["action"]
     wake = "" if due["boundary"] == "ended" else " and wakes you"
     if action == "clear-cold":
-        who = "orch-pane offers the user a fresh start" if mode == "suggest" else \
+        who = "orch-pane offers the user a fresh start when this turn ends" if mode == "suggest" else \
             "orch-pane starts this session fresh on the user's next prompt once the cache has expired"
         return "next: clear-cold decided (%s, %s tokens): carry on; %s" % (due["boundary"], size, who)
     if action == "compact":
@@ -266,13 +272,25 @@ def next_line(sid):
     return _ask(due, size, mode)
 
 
+def _reask(due, size, mode):
+    usage, actions, after = _choices(due, mode)
+    return ("next: a clear-cold decided at the %s boundary is still pending (session %s; it waits for a cold cache): decide "
+            "again to replace it, or carry on to keep it: %s. %s. %s" % (due["boundary"], size, usage, actions, after))
+
+
 def checkpoint_line(sid, task_id=None):
-    """What `orch checkpoint` prints when nothing is due and the session is at or over `fresh_threshold_k`: it marks a
-    `checkpoint` boundary (key `<task>:checkpoint:<UTC minute>`) and asks for the decision. None when the size is unknown or
-    below the bar, there is no task, or the mark was not written (no session, key already done)."""
+    """What `orch checkpoint` prints in a session at or over `fresh_threshold_k`. Nothing due: it marks a `checkpoint`
+    boundary (key `<task>:checkpoint:<UTC minute>`) and asks for the decision. A pending clear-cold (it never expires, and
+    the cache stays warm while the agent works): the ask again on that marker, which a new decision replaces and no
+    decision keeps. None when the size is unknown or below the bar, there is no task, another marker is due (one its
+    setting turned off is replaced), or the mark was not written (no session, key already done)."""
     tokens = session_tokens(sid)
     if tokens is None or tokens < _setting("fresh_threshold_k") * 1000 or not task_id:
         return None
+    due = pending(sid)
+    mode = _mode(due) if due is not None else "off"
+    if mode != "off":       # a marker its setting silences (`off`) is replaced by the checkpoint's own
+        return _reask(due, _k(tokens), mode) if _cold_clear(due) else None
     if mark(task_id, "checkpoint", session=sid) is None:
         return None
     return next_line(sid)

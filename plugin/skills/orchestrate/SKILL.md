@@ -418,7 +418,8 @@ and do none of it.
   `orch fresh decide clear|clear-cold|compact|keep --reason "<why>" [--saved <files>] [--keep "<text>"]`
   - `clear`: start fresh now. `--saved` lists every file a resume must re-read (the task files, and any code the next step needs);
     orch refuses the decision unless re-reading them plus the seed costs at most half the session's tokens (it prints both
-    numbers), so a clear never just moves the tokens into a re-read. Then call `fresh_when_idle` (no arguments; it answers that a clear is
+    numbers), so a clear never just moves the tokens into a re-read. Refused: never drop a file a resume would really re-read just
+    to pass; drop only files it does not need (code you never read), else decide `compact` or `keep`. Then call `fresh_when_idle` (no arguments; it answers that a clear is
     decided and to end the turn, and makes sure the pane acts), end the turn and spawn nothing: orch-pane swaps
     when nothing runs, replaces the conversation by one note from orch (the old one stays resumable with `/resume`) and wakes you
     once (not after the task's end). Then run `orch resume <repo>/<slug>` and continue from its packet.
@@ -431,8 +432,8 @@ and do none of it.
     the turn and spawn nothing: orch-pane compacts once, between turns, with your `--keep` text, and wakes you. Do not re-read what
     the summary already holds.
   - `keep`: carry on; the marker is closed.
-  - A decision made later replaces the earlier one; `--reason` is journaled (`fresh_decision`). Setting `suggest` turns a `clear`
-    into an offer to the user (a button and a toast) and nothing else changes; a `next:` line saying so, or a pane message that
+  - A decision made later replaces the earlier one; `--reason` is journaled (`fresh_decision`). Setting `suggest` turns a `clear` or
+    `clear-cold` into an offer to the user at the turn end (a button and a toast) and nothing else changes; a `next:` line saying so, or a pane message that
     no fresh start was needed: carry on. `fresh_when_idle` and `compact_when_idle` still answer when called, but at a `next:` line
     `orch fresh decide` is the way; a pane refusal (it says why) is not retried before the next checkpoint.
 - **Never put a boundary command and `orch spawn` in one Bash call**, and never spawn later in a turn where a boundary command
@@ -443,7 +444,8 @@ and do none of it.
   (size at or over `fresh_threshold_k`) marks a `checkpoint` and prints the same ask. Choose by what a resume would need: everything
   is in the task files (`plan.md`, `notes.md`, `status.md`, `log.md`) → `clear` or `clear-cold`; useful talk is not yet on disk →
   write it to `notes.md` where it can be, then the same; only talk that cannot be written down → `compact`; a small session:
-  nothing is printed, do nothing. With `fresh_checkpoint` `off` only `compact` and `keep` are offered.
+  nothing is printed, do nothing. With `fresh_checkpoint` `off` only `compact` and `keep` are offered. A pending `clear-cold` gets
+  the ask again: a new decision replaces it, none keeps it.
 
 Afterwards (a fresh start or a compaction) re-read the state from `orch` (`orch resume`, `orch status --json`, `status.md`,
 `log.md`) and trust that, not memory. No tool, or a refusal, changes nothing: carry on as without it.
