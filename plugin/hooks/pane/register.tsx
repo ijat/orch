@@ -14,10 +14,11 @@ import {
   CHANGE_WAKE_TEXT, MULTI_SEP, answerText, asksBecause, changeAnswerOf, changeArgv, changeEffects, differs, isSent, kindOf, listWindow, navList, sendPairs,
   sentEntry, staleChange, unconfirmedParent, isLastToAsk, visibilityOf,
   COMPACT_SEND_NOTE, COMPACT_TOOL, COMPACT_TOOL_FULL, COMPACT_WAKE_TEXT, busyReason,
-  FRESH_NAMES, NO_FRESH, nextFresh, parseFresh, BOUNDARY_CARRY_ON, BOUNDARY_NOT_NOW, boundaryWake, parseFreshDue,
+  FRESH_NAMES, NO_FRESH, nextFresh, parseFresh, BOUNDARY_CARRY_ON, BOUNDARY_NOT_NOW, boundaryWake, parseFreshDue, freshDueFile,
   FRESH_BUTTON, FRESH_MIN_K, PROMOTE_TEXT, SESSION_BADGE, lastTalkAt, sessionName, sessionState, splitSessions, FRESH_TOOL, FRESH_TOOL_FULL, FRESH_WAKE_TEXT, freshMode, freshStepKey, freshTaskOf, freshThreshold, lastUserTexts, seedText,
+  HOLD_TEXT, holdPassThrough, rowTimes, rowsAfter,
 } from './lib'
-import type { FreshDue, FreshName, FreshReason, FreshSettings, ItemState, MdLine, MemoryState } from './lib'
+import type { FreshBoundary, FreshDue, FreshName, FreshReason, FreshSettings, ItemState, MdLine, MemoryState } from './lib'
 import { noteTurnEnd } from '../pa/register'
 import { parseGate, parsePoll, sanitize } from '../pa/lib'
 import type { Gate } from '../pa/lib'
@@ -732,8 +733,8 @@ async function waitIdle($: EngineInterface): Promise<boolean> {
 
 // The swap: one seed row (D2) in place of the conversation. True when it went through. A refusal is a toast and nothing else.
 // `given`: a boundary's task, named by orch's marker (a task that ended is no longer this session's in `orch status`), and whether
-// it ended (the seed then names its retro.md instead of `orch resume`).
-async function freshStart($: EngineInterface, reason: FreshReason, ctx: FreshCtx, given: { task: string; ended: boolean } | null = null): Promise<boolean> {
+// it ended (the seed then names its retro.md instead of `orch resume`); `since`: a clear-cold's carried messages (D5).
+async function freshStart($: EngineInterface, reason: FreshReason, ctx: FreshCtx, given: { task: string; ended: boolean; since?: readonly string[] } | null = null): Promise<boolean> {
   if (freshRunning) return false
   freshRunning = true
   try {
@@ -749,7 +750,7 @@ async function freshStart($: EngineInterface, reason: FreshReason, ctx: FreshCtx
         // no carried messages; the note still says how to go back
       }
     }
-    const text = seedText({ oldId, tokens: ctx.tokens, reason, task, last: lastUserTexts(rows), ended: given?.ended ?? false })
+    const text = seedText({ oldId, tokens: ctx.tokens, reason, task, last: lastUserTexts(rows), ended: given?.ended ?? false, since: given?.since ?? [] })
     let r
     try {
       r = await $.session.load({ messages: [{ role: 'user', text, toolUses: [] }] })
@@ -837,7 +838,16 @@ async function requestFresh($: EngineInterface): Promise<{ result: string }> {
   const marked = await readDue($)
   if (marked?.due) {
     drove = true
-    return { result: `a fresh start is due (${marked.due.boundary}): end the turn now and spawn nothing; orch-pane acts on it when the turn ends.` }
+    const decision = marked.due.decision
+    if (!decision) {
+      return { result: `a decision is due (${marked.due.boundary}): record it with \`orch fresh decide clear|clear-cold|compact|keep --reason "<why>"\` (see the next: line of the last orch command); orch-pane starts nothing without one.` }
+    }
+    if (decision.action === 'clear-cold') {
+      // Pending until the cache is cold, so a checkpoint's ask goes to the agent again: a new decision replaces it.
+      return { result: `clear-cold is decided (${marked.due.boundary}): orch-pane starts fresh on the user's next prompt once the prompt cache has expired. `
+        + 'To start fresh or compact now instead, record that with `orch fresh decide clear|compact|keep --reason "<why>"` (it replaces the clear-cold); else carry on.' }
+    }
+    return { result: `a ${decision.action} is decided (${marked.due.boundary}): end the turn now and spawn nothing; orch-pane acts on it when the turn ends.` }
   }
   const plan = await freshPlan($, 'checkpoint', false)
   if (plan.act === 'none') {
@@ -922,9 +932,24 @@ async function readDue($: EngineInterface): Promise<{ where: Where; sid: string;
       $.ui.log('orch-pane: orch fresh status printed an unsupported answer', { to: 'debug' })
       return null
     }
+    if (due?.badDecision) $.ui.log(`orch-pane: ${due.key}: the decision did not parse; read as none`, { to: 'debug' })
     return { where, sid, due }
   } catch {
     return null
+  }
+}
+
+// Whether orch keeps a marker file for this session (one `fs.exists`, no `orch` run). Never throws.
+async function hasDueFile($: EngineInterface): Promise<boolean> {
+  try {
+    const where = await whereIsOrch($)
+    const sid = await $.session.id()
+    if (!where || typeof sid !== 'string' || !sid) return false
+    const [data, dir, home] = await Promise.all([$.env.get('ORCH_DATA'), $.env.get('ORCH_DIR'), $.env.get('HOME')])
+    // orch's home is HOME on Windows too when it is set (paths.user_home)
+    return await $.fs.exists(freshDueFile({ home: (where.windows && home) || where.home, data, dir, sid }))
+  } catch {
+    return false
   }
 }
 
@@ -935,6 +960,7 @@ async function runDueFresh($: EngineInterface): Promise<void> {
   const log = (text: string) => $.ui.log(`orch-pane: boundary fresh start: ${text}`, { to: 'debug' })
   try {
     const marked = await readDue($)
+    if (marked) noteColdPlan(marked)
     if (!marked?.due) return
     await actOnDue($, marked.where, marked.sid, marked.due, log)
   } catch (err) {
@@ -944,27 +970,51 @@ async function runDueFresh($: EngineInterface): Promise<void> {
   }
 }
 
+// The pane acts only on the agent's recorded decision (`orch fresh decide`), never on size alone: none leaves the marker (orch
+// expires it), `clear-cold` waits for the user's next typed prompt, `compact` compacts with the agent's own words, `clear` swaps.
 async function actOnDue($: EngineInterface, where: Where, sid: string, due: FreshDue, log: (text: string) => void) {
-  const done = (outcome: 'swapped' | 'skipped' | 'offered') => freshCli($, where, ['done', due.key, '--outcome', outcome, '--session', sid])
+  const done = (outcome: 'swapped' | 'skipped' | 'offered' | 'compacted') => freshCli($, where, ['done', due.key, '--outcome', outcome, '--session', sid])
   const wake = (text: string) => $.prompt.submit({ text }).catch(() => undefined)
+  const decision = due.decision
+  if (!decision) return log(`${due.key} kept: no decision recorded`)
+  if (decision.action === 'clear-cold') return coldAtTurnEnd($, due, done, log)
+  if (decision.action !== 'clear' && decision.action !== 'compact') return log(`${due.key} kept: nothing to do for ${decision.action}`)
   // Busy: the marker stays, tried again at the next main-loop turn end.
   if (!(await waitIdle($))) return log(`${due.key} kept: the session is not idle`)
-  const plan = await freshPlan($, 'boundary', false)
+  if (decision.action === 'compact') {
+    const busy = await whyNotNow($)
+    if (busy) return log(`${due.key} kept: ${busy}`)
+    const why = await compactNow($, decision.keep)
+    if (why) {
+      // Refused (a toast says why): not tried again, so a told agent is not left waiting and no turn end loops on it.
+      $.ui.toast(`Compaction skipped: ${why}`)
+      await done('skipped')
+      if (due.told) await wake(BOUNDARY_NOT_NOW(`the compaction was refused: ${why}`))
+      return
+    }
+    await done('compacted')
+    if (due.boundary !== 'ended') await wake(COMPACT_WAKE_TEXT)       // a task that ended has nothing to re-read
+    return
+  }
+  // A checkpoint's clear follows the checkpoint setting and seed; a task boundary's, the boundary's.
+  const reason: FreshReason = due.boundary === 'checkpoint' ? 'checkpoint' : 'boundary'
+  const plan = await freshPlan($, reason, false)
   if (plan.act === 'none') {
-    if (plan.tokens === undefined && plan.why !== 'off') return log(`${due.key} kept: ${plan.why}`)
-    // Small (or the setting turned off since orch marked it): nothing to start; an agent told to end its turn is woken.
+    if (passingNone(plan.why)) return log(`${due.key} kept: ${plan.why}`)
+    // Small, the setting turned off since orch marked it, or a lasting no (a fresh start already in this step, no task): nothing
+    // to start, now or later; an agent told to end its turn is woken.
     await done('skipped')
-    if (due.told) await wake(plan.tokens !== undefined ? BOUNDARY_CARRY_ON(plan.tokens) : BOUNDARY_NOT_NOW('the setting is off'))
+    if (due.told) await wake(plan.tokens !== undefined ? BOUNDARY_CARRY_ON(plan.tokens) : BOUNDARY_NOT_NOW(plan.why === 'off' ? 'the setting is off' : plan.why))
     return
   }
   if (plan.ctx.task?.state === 'awaiting_approval') return log(`${due.key} kept: the task waits at a gate`)
   if (plan.act === 'suggest') {
-    await offerFresh($, 'boundary', plan)
+    await offerFresh($, reason, plan)
     await done('offered')
     if (due.told) await wake(BOUNDARY_NOT_NOW(`${plan.why}; the user was offered one`))
     return
   }
-  const swapped = await freshStart($, 'boundary', plan.ctx, { task: due.task, ended: due.boundary === 'ended' })
+  const swapped = await freshStart($, reason, plan.ctx, { task: due.task, ended: due.boundary === 'ended' })
   if (!swapped) {
     // Refused (a toast says why): not tried again, so a told agent is not left waiting and no turn end loops on it.
     await done('offered')
@@ -974,6 +1024,146 @@ async function actOnDue($: EngineInterface, where: Where, sid: string, due: Fres
   await done('swapped')
   const text = boundaryWake(due)
   if (text) await wake(text)
+}
+
+// A `none` that passes (the session busy, its size unread): the marker stays for the next turn end. Any other `none` lasts.
+function passingNone(why: string): boolean {
+  return why.startsWith('busy:') || why.startsWith('not needed: the session size could not be read')
+}
+
+// A clear-cold at the turn end: it waits for the user's next prompt while a swap could carry it out then. Under `suggest` (or
+// outside the terminal) no prompt will be held, so it becomes the offer now, as a clear does (D6); a lasting no closes it. The
+// agent was told to carry on: no wake either way.
+async function coldAtTurnEnd($: EngineInterface, due: FreshDue, done: (outcome: 'offered' | 'skipped') => Promise<unknown>, log: (text: string) => void) {
+  const reason: FreshReason = due.boundary === 'checkpoint' ? 'checkpoint' : 'boundary'
+  const plan = await freshPlan($, reason, false, true)
+  if (plan.act === 'swap') return log(`${due.key} kept: clear-cold waits for the user's next prompt`)
+  if (plan.act === 'none') {
+    if (passingNone(plan.why)) return log(`${due.key} kept: ${plan.why}`)
+    coldPlan = null
+    await done('skipped')
+    return log(`${due.key} skipped: ${plan.why}`)
+  }
+  if (plan.ctx.task?.state === 'awaiting_approval') return log(`${due.key} kept: the task waits at a gate`)
+  coldPlan = null
+  await offerFresh($, reason, plan)
+  await done('offered')
+  log(`${due.key} offered: ${plan.why}`)
+}
+
+// -- clear-cold: the agent's decision carried out on the user's next typed prompt (D3, D5, D8) -------------------
+// The agent decided at a boundary that the session starts fresh once its prompt cache has expired. The next prompt the person
+// types is held (dropped, with a line saying why), the conversation swapped for orch's seed, and the prompt submitted into the new
+// one as the person's own words; anything short of the swap submits it back into this conversation. Exactly once either way. A
+// warm cache lets the prompt through and keeps the decision; no agent turn and no compaction on this path.
+
+// This session's `clear-cold` decision as the last marker read saw it (each main-loop turn end, once at the start), so a typed
+// prompt costs no `orch` run unless one is pending. `sid`: the session it was read for (a swap or /clear since binds another).
+type ColdPlan = { key: string; task: string; sid: string; boundary: FreshBoundary }
+let coldPlan: ColdPlan | null = null
+// One held prompt at a time: a second one typed during a hold goes through.
+let holding = false
+// The engine's hook budget is 10 s; a hook past this much of it lets the prompt through instead of holding it, so a hook the
+// engine already gave up on (its `.catch` let the prompt through) never also holds it.
+const HOLD_DECIDE_MS = 5000
+
+function noteColdPlan(marked: { sid: string; due: FreshDue | null }) {
+  const due = marked.due
+  coldPlan = due?.decision?.action === 'clear-cold' ? { key: due.key, task: due.task, sid: marked.sid, boundary: due.boundary } : null
+}
+
+// The `prompt.submit` hook: the prompt goes on (`next`) or is held (`{ drop }`, the carrying started). Never throws past its checks.
+async function holdPrompt(
+  $: EngineInterface,
+  e: Parameters<typeof holdPassThrough>[0],
+): Promise<{ drop: string } | null> {
+  const plan = coldPlan
+  if (!plan || holding || freshRunning || compactRunning || holdPassThrough(e)) return null
+  const started = await $.clock.now()
+  if ((await $.session.id()) !== plan.sid) return null
+  if (!(await isCold($))) return null                                   // warm: the prompt goes on, the decision stays
+  const reason: FreshReason = plan.boundary === 'checkpoint' ? 'checkpoint' : 'boundary'
+  const fp = await freshPlan($, reason, false)
+  if (fp.act !== 'swap') {
+    $.ui.log(`orch-pane: clear-cold held nothing: ${fp.why}`, { to: 'debug' })
+    return null
+  }
+  if (holding || freshRunning || compactRunning || coldPlan !== plan) return null
+  if ((await $.clock.now()) - started > HOLD_DECIDE_MS) return null
+  holding = true
+  const text = e.text
+  void carryCold($, text, plan, reason, fp.ctx).finally(() => {
+    holding = false
+  })
+  return { drop: HOLD_TEXT(plan.task) }
+}
+
+// After the drop: the swap once the session is idle, then the held prompt submitted once, into whichever conversation is current.
+async function carryCold($: EngineInterface, text: string, plan: ColdPlan, reason: FreshReason, ctx: FreshCtx): Promise<void> {
+  let why: string | null = 'it stopped short'
+  try {
+    if (!(await waitIdle($))) {
+      why = 'the session did not turn idle'
+    } else {
+      // Re-read: the decision may have been replaced or closed since the turn end that saw it. Before any load (a new id).
+      const marked = await readDue($)
+      const due = marked?.due ?? null
+      if (!marked || !due || marked.sid !== plan.sid || due.key !== plan.key || due.decision?.action !== 'clear-cold') {
+        if (marked) noteColdPlan(marked)
+        why = 'the decision is no longer recorded'
+      } else {
+        const since = await userTextsSince($, due.decision.at)
+        const swapped = await freshStart($, reason, ctx, { task: due.task, ended: due.boundary === 'ended', since })
+        // Not tried again on the next prompt either way: a refused swap is closed as a refused boundary swap is (actOnDue).
+        coldPlan = null
+        why = swapped ? null : 'the fresh start was refused'
+        await freshCli($, marked.where, ['done', due.key, '--outcome', swapped ? 'swapped' : 'offered', '--session', marked.sid]).catch(() => null)
+      }
+    }
+  } catch (err) {
+    if (why !== null) why = errorText(err)
+  }
+  await resubmit($, text, why)
+}
+
+// The held prompt, submitted once as the person's own. The box (the engine puts a dropped prompt back in it) is cleared only while
+// it still holds exactly that text; a failed submit puts the text back in an empty box. `why`: null after a swap, else why not.
+async function resubmit($: EngineInterface, text: string, why: string | null): Promise<void> {
+  const held = text.trim()
+  const boxHolds = async () => (await $.prompt.read().catch(() => null))?.text.trim() === held
+  const clear = async () => {
+    if (await boxHolds()) await $.prompt.fill({ text: '', mode: 'replace' }).catch(() => undefined)
+  }
+  await clear()
+  try {
+    await $.prompt.submit({ text, asUser: true })
+  } catch (err) {
+    if (((await $.prompt.read().catch(() => null))?.text.trim() ?? '') === '') await $.prompt.fill({ text, mode: 'replace' }).catch(() => undefined)
+    $.ui.toast(`orch: your prompt could not be sent (${errorText(err)}); it is in the prompt box`)
+    return
+  }
+  await clear()                                                          // a put-back that came after the first look
+  $.ui.toast(why === null
+    ? 'orch: your prompt was sent to the new conversation'
+    : `orch: no fresh start (${why}); your prompt was sent to this conversation`)
+}
+
+// D5: the user's own messages after the decision (`lastUserTexts`: at most five, each cut, orch's own wakes left out). The
+// transcript stamps each row; the session's messages carry the same uuids. Anything unread is none: the seed as without.
+async function userTextsSince($: EngineInterface, at: string): Promise<string[]> {
+  const from = Date.parse(at)
+  if (!Number.isFinite(from)) return []
+  try {
+    const { transcriptPath } = await $.session.info()
+    if (!transcriptPath) return []
+    const { size } = await $.fs.stat(transcriptPath)
+    const offset = Math.max(0, size - FRESH_TAIL_MAX)
+    const times = rowTimes(await $.fs.read(transcriptPath, { offset, length: size - offset }), offset === 0)
+    const rows = await $.session.messages({ last: 2000 })
+    return Array.isArray(rows) ? lastUserTexts(rowsAfter(rows, times, from)) : []
+  } catch {
+    return []
+  }
 }
 
 // After each main-loop turn: keep the button true to the session. A session no longer big loses any offer; a big one without a
@@ -2238,6 +2428,8 @@ export async function startPane($: EngineInterface): Promise<void> {
   freshRunning = false
   drove = false
   dueRunning = false
+  coldPlan = null
+  holding = false
   lastSeen = await seenNow($)
   orchRefusesSession = false
   $.clock.every(POLL_MS, () => void refreshIfOpen($))
@@ -2264,6 +2456,13 @@ export async function startPane($: EngineInterface): Promise<void> {
   }
   void (async () => {
     const data = await fetchStatus($)
+    // A clear-cold decided in an earlier run of this session (it does not expire) waits for this one's first prompt. D10: only a
+    // session that drove a task, or one orch keeps a marker file for, asks `orch fresh` (a task that ended is in no status read).
+    if (drove || (await hasDueFile($))) {
+      const marked = await readDue($)
+      if (marked) noteColdPlan(marked)
+      if (marked?.due) drove = true                                  // the turn ends act on it too
+    }
     if (data?.tasks.some(isMine) && !(await read($, dismissed))) {
       await $.ui.open({ id: PANE, title: TITLE })
     }
@@ -2293,6 +2492,14 @@ export const registerPane: Register = on => {
 
   // The tool the model calls at a checkpoint to start fresh (served above).
   on('tool.call', { tool: FRESH_TOOL_FULL }, async $ => requestFresh($))
+
+  // A typed prompt with a clear-cold decision pending and a cold cache is held and carried into a fresh conversation (D3). A hook
+  // that failed before its answer lets the prompt through; past the answer it cannot fail (nothing is awaited after the drop).
+  // Matched to the person's own Enter: the module's unmatched `prompt.submit` is the project-agents mod's (pa/register.tsx).
+  on('prompt.submit', { origin: { kind: 'composer' } }, async ($, e, next) => {
+    const held = await holdPrompt($, e)
+    return held ?? next(e)
+  }).catch(($, e, next) => next(e))
 
   // A picker resume shows itself only here (see noteStateIdle).
   on('session.state', async ($, e, next) => {

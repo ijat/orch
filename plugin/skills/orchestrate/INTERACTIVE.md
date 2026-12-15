@@ -24,8 +24,8 @@ reason; never block. Record
 
 **Flow** — the standard procedure with these differences:
 
-- **Step 3:** `orch init … --mode interactive`. `orch init` marks the task-start boundary: when this session is big, orch-pane
-  may start it fresh right after (SKILL.md § Fresh start, compaction or nothing), which drops the design talk so far. Before
+- **Step 3:** `orch init … --mode interactive`. `orch init` marks the task-start boundary: when this session is big, its `next:` line
+  asks you whether to start it fresh (SKILL.md § Fresh start, compaction or nothing), which would drop the design talk so far. Before
   `orch init`, put what matters from it in `--request`, or in `notes.md` once the task directory exists, and follow a `next:`
   line from `orch init` only after that is on disk.
 - **Step 4:** after the pre-plan `orch:graph` call, you do the planner's job. Read `../../agents/planner.md` once and follow it as
@@ -39,7 +39,7 @@ reason; never block. Record
   reviewer (roadmaps, plans written at `fable/high`, plans whose Summary names an `undo:` artifact) and the approval are unchanged.
 - **At the gate**, add one line: the implement/review loop is cheaper in a fresh session (`/clear`,
   then "resume <repo>/<slug>") since this one carries the whole planning conversation; staying keeps
-  it at hand; orch-pane starts fresh by itself when a resumed big session has gone cold, and after approval when this one is big (the planning talk is in `plan.md` and `notes.md` by then). Their choice. A resumed session stays in interactive mode and under the same boundary.
+  it at hand; orch-pane starts fresh by itself when a resumed big session has gone cold; after approval, when this one is big, you are asked to decide (`orch fresh decide`; the planning talk is in `plan.md` and `notes.md` by then, so a `clear` or `clear-cold` fits). Their choice. A resumed session stays in interactive mode and under the same boundary.
 - **Program mode:** you write `roadmap.md`; milestone `plan.md`s are spawned per `PROGRAM.md` unless
   the user asks you to write one.
 - **Later plan revisions** (an implementer's `plan_flag`, a blocker, user feedback): you append them.

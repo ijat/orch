@@ -46,6 +46,7 @@ else was considered; may be `[]`). Unknown values are `null` — never omitted, 
 | `merge_point` | each merge to base | `milestone`, `sha`, `backmerge` (the back-merge commit on the task branch, or null), `tree_equal` (bool; null when there was no back-merge) |
 | `replan` | each re-plan check | `milestone`, `changed` (array of row numbers, `[]` if none), `why` |
 | `checkpoint` | a parked-question checkpoint | `questions` (open count), `asked` (bool) |
+| `fresh_decision` | `orch fresh decide` recorded the agent's decision on a fresh-start marker (a task boundary or a checkpoint); also `reread_tokens` (the estimated re-read of the `saved` files plus the seed, null for compact and keep) and `keep` (compact only) | `boundary` (started/approved/milestone-end/ended/checkpoint), `action` (clear/clear-cold/compact/keep), `reason`, `saved` (array of paths), `tokens` (the session's size then, or null) |
 | `auto_merge` | `orch merge` merged the task branch | `sha`, `base`, `branch`, `revert` (the command that undoes it) |
 | `auto_security` | every other security run or skip (the step 5 rule, a late finding, a user request, policy `always`) | `areas` (array), `ran` (bool), `rule` (step5/late/request/policy) |
 | `assumed_decision` | a reversible question was assumed instead of asked | `decision`, `reversible` (bool), `role`, `question` |
@@ -57,9 +58,9 @@ else was considered; may be `[]`). Unknown values are `null` — never omitted, 
 Types — `orch journal` coerces and checks these (`k=v` is coerced; `k:=json` must match or be `null`).
 A field not listed is a string, or free JSON when written with `:=`:
 
-- integer: `review_round.{round,blockers,should_fix,nits,cycle}`, `plan_review.{round,blockers,should,notes}`, `return.{tokens,tool_uses,duration_ms}`, `spawn.{usage_5h,usage_7d}`, `pause.usage_5h`, `resume.usage_5h`, `blocker.rung`, `task_end.rounds`, `checker.{fails,warns}`, `checkin.silent_min`, `pilot.{items,tokens,rounds,est_rest_tokens}`, `plan_revision.n`, `milestone_plan.revision`, `milestone_end.rounds`, `review_point.{rounds,blockers,should_fix,nits,late}`, `checkpoint.questions`, `continue_gate.ctx`, `*.milestone`
+- integer: `review_round.{round,blockers,should_fix,nits,cycle}`, `plan_review.{round,blockers,should,notes}`, `return.{tokens,tool_uses,duration_ms}`, `spawn.{usage_5h,usage_7d}`, `pause.usage_5h`, `resume.usage_5h`, `blocker.rung`, `task_end.rounds`, `checker.{fails,warns}`, `checkin.silent_min`, `pilot.{items,tokens,rounds,est_rest_tokens}`, `plan_revision.n`, `milestone_plan.revision`, `milestone_end.rounds`, `review_point.{rounds,blockers,should_fix,nits,late}`, `checkpoint.questions`, `fresh_decision.tokens`, `continue_gate.ctx`, `*.milestone`
 - boolean: `security_offer.late`, `sketch.{sketch_wrong,escalated}`, `plan_shape.overridden`, `checkpoint.asked`, `auto_security.ran`, `assumed_decision.reversible`, `merge_point.tree_equal`
-- array: `*.alternatives`, `spawn.steps`, `security_offer.areas`, `mythos_offer.areas`, `auto_security.areas`, `plan_shape.criteria`, `replan.changed`, `review_point.span`, `milestone_end.tiers`, `milestone_plan.rows`, `continue_gate.{steps,routed,reasons}`
+- array: `*.alternatives`, `spawn.steps`, `security_offer.areas`, `mythos_offer.areas`, `auto_security.areas`, `plan_shape.criteria`, `replan.changed`, `review_point.span`, `fresh_decision.saved`, `milestone_end.tiers`, `milestone_plan.rows`, `continue_gate.{steps,routed,reasons}`
 
 - enum: `mythos_offer.trigger={severe,program_end,init_first,request}`, `mythos_offer.answer={accepted,declined}`, `milestone_end.outcome={done,blocked,abandoned}` (any other value is refused; null stays allowed)
 
