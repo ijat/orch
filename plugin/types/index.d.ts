@@ -325,9 +325,9 @@ export type PaData = {
 export type PaSettings = { mode: 'auto' | 'offer' | 'off' | null; max: number | null; idleMin: number | null }
 export type SettingName = 'project_agents' | 'project_agents_max' | 'project_agent_idle_min'
 
-// The More tab's Session section: the eight settings (the value of each, null until a read gave one: a word, or a threshold in
+// The More tab's Session section: the ten settings (the value of each, null until a read gave one: a word, or a threshold in
 // thousands of tokens), and why a fresh start happens (resume, a checkpoint, the no-task button, or a task boundary orch marked).
-export type FreshName = 'fresh_resume' | 'fresh_checkpoint' | 'fresh_adhoc' | 'fresh_threshold_k' | 'fresh_boundary' | 'fresh_boundary_k' | 'instructions' | 'session_tracking'
+export type FreshName = 'fresh_resume' | 'fresh_checkpoint' | 'fresh_adhoc' | 'fresh_threshold_k' | 'fresh_boundary' | 'fresh_boundary_k' | 'instructions' | 'session_tracking' | 'outline_reads' | 'compact_grep'
 export type FreshSettings = Record<FreshName, string | number | null>
 export type FreshReason = 'resume' | 'checkpoint' | 'adhoc' | 'boundary'
 

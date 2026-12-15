@@ -1584,7 +1584,7 @@ async function loadPaSettings($: EngineInterface) {
   await update($, paSettings, s => ({ ...(s ?? NO_SETTINGS), ...next }))
 }
 
-// `orch setting get` of the eight Session settings (in parallel); a read that fails or prints something else leaves its value as it was.
+// `orch setting get` of the ten Session settings (in parallel); a read that fails or prints something else leaves its value as it was.
 // Returns the values as they now stand (the fresh-start engine reads them through this too).
 async function loadFreshSettings($: EngineInterface): Promise<FreshSettings> {
   const where = await whereIsOrch($)
@@ -1601,7 +1601,7 @@ async function loadFreshSettings($: EngineInterface): Promise<FreshSettings> {
   return now
 }
 
-// A press on a Session row: set the next value through the CLI (argv array), then read the eight again. A value not read (`?`) takes no press.
+// A press on a Session row: set the next value through the CLI (argv array), then read the ten again. A value not read (`?`) takes no press.
 async function pressFreshSetting($: EngineInterface, name: FreshName) {
   const where = await whereIsOrch($)
   if (!where) return
@@ -3445,6 +3445,8 @@ export const registerPane: Register = on => {
         row('fresh-set:boundary-k', 'Big at a boundary from', 'fresh_boundary_k', 'context size that counts as big at a task boundary', n => `${n}K tokens`),
         row('fresh-set:instructions', 'orch instructions', 'instructions', 'inject: SessionStart adds them | file: the CLAUDE.md block'),
         row('fresh-set:tracking', 'Track all sessions', 'session_tracking', 'on: orch records every terminal session, and the pane lists the ones that are not orch tasks'),
+        row('fresh-set:outline', 'Outline big task files', 'outline_reads', 'on: a whole-file Read of an orch task .md over 150 lines shows its table of contents; a Read with offset/limit shows the text'),
+        row('fresh-set:grep', 'Compact grep output', 'compact_grep', 'on: long grep/rg output is grouped by file and capped; ORCH_RAW=1 in front of a command shows it whole'),
       ]
     }
 

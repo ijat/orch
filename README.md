@@ -153,6 +153,8 @@ More tab's **Session** section (`orch setting set <name> <value>` is the same th
 | `fresh_threshold_k` | `250` (50 to 900; the pane cycles 150, 250, 400) | The context size, in thousands of tokens, that counts as big. |
 | `instructions` | `inject`, `file` | Where orch's rules come from (step 2 above). |
 | `session_tracking` | `on`, `off` | Whether orch records terminal sessions (see Use above). Off: nothing new is written and nothing is listed. |
+| `outline_reads` | `on`, `off` | A whole-file Read (no offset, no limit) of an orch task `.md` file with over 150 lines, except in a task's `briefs/` folder, shows a table of contents (the preamble and a `L<start>-<end>` line per heading) instead of the text; read a part with offset and limit. Off: the Read shows the whole text. |
+| `compact_grep` | `on`, `off` | Output of a command whose last stage is `grep`, `egrep`, `fgrep`, `rg` or `git grep`, over 6,000 characters, is grouped by file and capped (10 lines per file, 150 in all, lines cut at 200 characters), with a first line saying so. `ORCH_RAW=1` in front of the command shows it whole. Off: the output is as the command printed it. |
 
 A fresh start inside a task carries none of your messages: the new conversation holds one note from orch that says
 what happened and tells Claude to run `orch resume <task>`, whose packet also lists any agent an earlier session left

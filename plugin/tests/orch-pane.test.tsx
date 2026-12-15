@@ -161,7 +161,7 @@ function world(on: On, result: Ran = { exitCode: 0, stdout: OUTPUT, stderr: '' }
     doctorRuns: [], doctor: { exitCode: 0, stdout: '', stderr: '' }, doctorFixed: { exitCode: 0, stdout: '', stderr: '' },
     files: new Set(['/home/u/.claude/orch-data/bin/orch-index', 'C:/home/u/.claude/orch-data/bin/orch-index.exe']), uname: 'Darwin arm64\n',
     paRuns: [], paFull: [], gitRuns: [], gitOut: '/proj/.git\n',
-    fresh: { fresh_resume: 'auto', fresh_checkpoint: 'auto', fresh_adhoc: 'on', fresh_threshold_k: '250', fresh_boundary: 'auto', fresh_boundary_k: '100', instructions: 'inject', session_tracking: 'on' }, freshRuns: [],
+    fresh: { fresh_resume: 'auto', fresh_checkpoint: 'auto', fresh_adhoc: 'on', fresh_threshold_k: '250', fresh_boundary: 'auto', fresh_boundary_k: '100', instructions: 'inject', session_tracking: 'on', outline_reads: 'on', compact_grep: 'on' }, freshRuns: [],
     freshDue: null, freshCli: [], logs: [],
     sessionRuns: [], sessionHide: { exitCode: 0, stdout: 'x\n', stderr: '' },
   }
@@ -275,7 +275,7 @@ function world(on: On, result: Ran = { exitCode: 0, stdout: OUTPUT, stderr: '' }
       }
       return out({ exitCode: 0, stdout: JSON.stringify({ session: null, due: w.freshDue, tokens: null, bar: 100000 }), stderr: '' })
     }
-    if (e.argv.includes('setting') && /^(fresh_|instructions$|session_tracking$)/.test(e.argv[e.argv.indexOf('setting') + 2] ?? '')) {
+    if (e.argv.includes('setting') && /^(fresh_|instructions$|session_tracking$|outline_reads$|compact_grep$)/.test(e.argv[e.argv.indexOf('setting') + 2] ?? '')) {
       const [verb, name, value] = e.argv.slice(e.argv.indexOf('setting') + 1)
       w.freshRuns.push([...e.argv])
       if (verb === 'set') {
@@ -2334,7 +2334,7 @@ test('the Index section sits in the More tab, folded, and opens to the details',
   // The warning would not fit beside the headline here, so it sits on its own row under it.
   expect((await ui.find({ type: 'Button', key: 'index' }))?.text).toBe('▸ stale · 3 behind · 1.4 GB · revised 3m ago')
   expect((await ui.find({ type: 'Text', text: /stale answers/ }))?.text).toBe('⚠ stale answers')
-  expect(await ui.find({ type: 'Text', text: /contents/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /^contents/ })).toBeUndefined()
   await ui.press({ key: 'index' })
   expect((await ui.find({ type: 'Button', key: 'index' }))?.text).toMatch(/^▾ /)
   expect((await ui.find({ type: 'Text', text: /^commit/ }))?.text).toMatch(/2a465daf7c · 3 commits behind HEAD/)
@@ -2342,7 +2342,7 @@ test('the Index section sits in the More tab, folded, and opens to the details',
   expect(await ui.find({ type: 'Text', text: /485,942 files/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /p50 4 ms · p95 31 ms/ })).toBeDefined()
   await ui.press({ key: 'index' })
-  expect(await ui.find({ type: 'Text', text: /contents/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /^contents/ })).toBeUndefined()
   await ui.unmount()
 })
 
@@ -4823,7 +4823,7 @@ test('More: the three Project agents rows show the settings; each press runs `se
   await ui.unmount()
 })
 
-test('More: the eight Session rows show the settings; each press runs `setting set` with the next value', async ($, on) => {
+test('More: the ten Session rows show the settings; each press runs `setting set` with the next value', async ($, on) => {
   const { w, clock } = paWorld(on)
   await start($, clock)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
@@ -4834,6 +4834,8 @@ test('More: the eight Session rows show the settings; each press runs `setting s
   expect(await buttonText(ui, 'fresh-set:threshold')).toBe('Big session from: 250K tokens')
   expect(await buttonText(ui, 'fresh-set:instructions')).toBe('orch instructions: inject')
   expect(await buttonText(ui, 'fresh-set:tracking')).toBe('Track all sessions: on')
+  expect(await buttonText(ui, 'fresh-set:outline')).toBe('Outline big task files: on')
+  expect(await buttonText(ui, 'fresh-set:grep')).toBe('Compact grep output: on')
   const sets = () => w.freshRuns.filter(a => a[2] === 'set')
   await ui.press({ key: 'fresh-set:resume' })                  // auto -> off
   expect(sets().at(-1)![0]).toBe(ORCH)                         // an argv array through the one orch path
@@ -4856,6 +4858,12 @@ test('More: the eight Session rows show the settings; each press runs `setting s
   await ui.press({ key: 'fresh-set:tracking' })                // on -> off
   expect(sets().at(-1)!.slice(-3)).toEqual(['set', 'session_tracking', 'off'])
   expect(await buttonText(ui, 'fresh-set:tracking')).toBe('Track all sessions: off')
+  await ui.press({ key: 'fresh-set:outline' })                 // on -> off
+  expect(sets().at(-1)!.slice(-3)).toEqual(['set', 'outline_reads', 'off'])
+  expect(await buttonText(ui, 'fresh-set:outline')).toBe('Outline big task files: off')
+  await ui.press({ key: 'fresh-set:grep' })                    // on -> off
+  expect(sets().at(-1)!.slice(-3)).toEqual(['set', 'compact_grep', 'off'])
+  expect(await buttonText(ui, 'fresh-set:grep')).toBe('Compact grep output: off')
   expect(await buttonText(ui, 'fresh-set:boundary')).toBe('Fresh start at task boundaries: auto')
   expect(await buttonText(ui, 'fresh-set:boundary-k')).toBe('Big at a boundary from: 100K tokens')
   await ui.press({ key: 'fresh-set:boundary' })                // auto -> off
@@ -4864,7 +4872,7 @@ test('More: the eight Session rows show the settings; each press runs `setting s
   expect(sets().at(-1)!.slice(-3)).toEqual(['set', 'fresh_boundary_k', '150'])
   expect(await buttonText(ui, 'fresh-set:boundary-k')).toBe('Big at a boundary from: 150K tokens')
   expect(w.fresh).toEqual({
-    fresh_resume: 'suggest', fresh_checkpoint: 'off', fresh_adhoc: 'off', fresh_threshold_k: '150', fresh_boundary: 'off', fresh_boundary_k: '150', instructions: 'file', session_tracking: 'off',
+    fresh_resume: 'suggest', fresh_checkpoint: 'off', fresh_adhoc: 'off', fresh_threshold_k: '150', fresh_boundary: 'off', fresh_boundary_k: '150', instructions: 'file', session_tracking: 'off', outline_reads: 'off', compact_grep: 'off',
   })
   await ui.unmount()
 })

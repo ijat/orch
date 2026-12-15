@@ -1083,13 +1083,13 @@ export function askContext(tasks: readonly StatusTask[], limit = 60000): string 
 }
 
 // -- session settings (fresh start, instructions) -------------------------------------------------------
-// The eight settings of the More tab's Session section. Each is read with `orch setting get` and changed with `orch setting set`;
+// The ten settings of the More tab's Session section. Each is read with `orch setting get` and changed with `orch setting set`;
 // the CLI is the truth, the pane only shows the value and presses to the next one.
 
-export const FRESH_NAMES: FreshName[] = ['fresh_resume', 'fresh_checkpoint', 'fresh_adhoc', 'fresh_threshold_k', 'fresh_boundary', 'fresh_boundary_k', 'instructions', 'session_tracking']
+export const FRESH_NAMES: FreshName[] = ['fresh_resume', 'fresh_checkpoint', 'fresh_adhoc', 'fresh_threshold_k', 'fresh_boundary', 'fresh_boundary_k', 'instructions', 'session_tracking', 'outline_reads', 'compact_grep']
 // The value of each (null until a read gave one): a word, or a threshold in thousands of tokens.
 export const NO_FRESH: FreshSettings = {
-  fresh_resume: null, fresh_checkpoint: null, fresh_adhoc: null, fresh_threshold_k: null, fresh_boundary: null, fresh_boundary_k: null, instructions: null, session_tracking: null,
+  fresh_resume: null, fresh_checkpoint: null, fresh_adhoc: null, fresh_threshold_k: null, fresh_boundary: null, fresh_boundary_k: null, instructions: null, session_tracking: null, outline_reads: null, compact_grep: null,
 }
 
 type FreshK = 'fresh_threshold_k' | 'fresh_boundary_k'
@@ -1102,6 +1102,8 @@ const FRESH_WORDS: Record<Exclude<FreshName, FreshK>, string[]> = {
   fresh_boundary: ['off', 'suggest', 'auto'],
   instructions: ['inject', 'file'],
   session_tracking: ['on', 'off'],
+  outline_reads: ['on', 'off'],
+  compact_grep: ['on', 'off'],
 }
 const FRESH_THRESHOLDS: Record<FreshK, number[]> = { fresh_threshold_k: [150, 250, 400], fresh_boundary_k: [100, 150, 250] }
 
