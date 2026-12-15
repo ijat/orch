@@ -42,6 +42,13 @@ DENY_SHORT = {"grep": "clLqZz", "rg": "clLqh", "git": "clLqOz"}
 # (`-n0` is `-n -0`; `-nA0` is `-n -A 0`).
 RG_DENY_SWITCH = "0p"
 RG_VALUE_SHORT = "ABCEMTdefgjmrt"     # rg 14.1.1 --help: the short flags that take a value
+# flags that print context lines (`path-NUM-text`, `path-text`) beside the matches (a long one also by a prefix, as getopt
+# takes it); in a short cluster A, B or C for every tool, a digit for grep and git grep (`-2` is -C 2), grep's y (ugrep's
+# --any-line) and git grep's W (--function-context). A letter inside a value (`-eAB`) counts too: in doubt the output is
+# taken to hold context lines, and known_paths keeps its checks for them.
+CONTEXT_LONG = ("--context", "--after-context", "--before-context", "--passthru", "--passthrough", "--any-line",
+                "--function-context")
+CONTEXT_SHORT = {"grep": "ABCy0123456789", "rg": "ABC", "git": "ABCW0123456789"}
 
 _HEADING = re.compile(r"^(#{1,3}) +(\S.*?)\s*$")
 _FENCE = re.compile(r"^\s{0,3}(```|~~~)")
@@ -195,7 +202,8 @@ def _denied_short(word, family):
 
 def grep_command(cmd):
     """None unless the command's last pipeline stage is a plain grep-family search whose stdout is its matching lines;
-    then the list of revision words that git grep puts in front of each path (`HEAD:path:12:text`), empty for the rest."""
+    then (revs, context): the list of revision words that git grep puts in front of each path (`HEAD:path:12:text`),
+    empty for the rest, and whether a flag asks for context lines (CONTEXT_LONG, CONTEXT_SHORT)."""
     if "ORCH_RAW=1" in cmd or "$(" in cmd or "`" in cmd or "<<" in cmd or cmd.rstrip().endswith("&"):
         return None
     import shlex
@@ -232,21 +240,24 @@ def grep_command(cmd):
         args = args[i + 1:]
     elif tool not in GREP_TOOLS:
         return None
-    revs = []
+    revs, context = [], False
     for w in args:
         if w == "--":
             break
         if w.startswith("--"):
-            if w.split("=", 1)[0] in DENY_LONG:
+            name = w.split("=", 1)[0]
+            if name in DENY_LONG:
                 return None
+            context = context or (len(name) > 2 and any(c.startswith(name) for c in CONTEXT_LONG))
         elif w.startswith("-") and len(w) > 1:
             if _denied_short(w, family):
                 return None
+            context = context or any(ch in CONTEXT_SHORT[family] for ch in w[1:])
         elif tool == "git" and "$" in w:
             return None           # a revision held in a variable: its prefix is not known
         elif tool == "git" and not re.search(r"\s", w):
             revs.append(w)        # the pattern, a revision or a path: only a line that starts with `<word>:` makes it a prefix
-    return revs
+    return revs, context
 
 
 _MATCH = re.compile(r"^((?:[A-Za-z]:[\\/])?.+?):(\d+):(.*)$", re.S)
@@ -275,6 +286,8 @@ def _single_file(body):
 _DRIVE = re.compile(r"^[A-Za-z]:[\\/]")
 _PATH_END = re.compile(r":|-(?=\d+-)")      # where a known path may end: `path:`, `path:NUM:` or `path-NUM-`
 _DASH_NUM = re.compile(r"-(?=\d+-)")
+_DIGITS = re.compile(r"\d+")
+_LINE_NUM = re.compile(r"[1-9]\d*:")       # a line number after `path:` (grep counts from 1, with no leading zero)
 _NUM_COLON = re.compile(r"(\d+):")
 _NUM_DASH = re.compile(r"(\d+)-")
 
@@ -289,13 +302,57 @@ def _first_colon_path(line):
     return path if _plausible(path) else None
 
 
-def known_paths(body, prefixes=()):
-    """The paths that the match lines name: the first-colon path of every line (behind a git grep revision from
-    `prefixes`, kept in the path). grep and rg print every file that has context lines on at least one match line, so a
-    context line's path is among these. A context line whose text holds a colon (`a.md-7-x:5:y`) yields a false one,
-    `a.md-7-x`; it is dropped, since it is a known path (`a.md`) followed by `-NUM-`."""
-    known = set()
-    for line in body:
+def _line_of(line, stem, n):
+    """Whether `line` is line n of the file `stem`: `stem:n:` (a match) or `stem-n-` (a context line)."""
+    return n > 0 and (line.startswith("%s:%d:" % (stem, n)) or line.startswith("%s-%d-" % (stem, n)))
+
+
+def _numbered_line_of(line, path):
+    """Whether `line` is a numbered line of the file `path`: `path:NUM:` or `path-NUM-`."""
+    if not line.startswith(path) or len(line) <= len(path) or line[len(path)] not in ":-":
+        return False
+    m = _DIGITS.match(line, len(path) + 1)
+    return m is not None and line[m.end():m.end() + 1] == line[len(path)]
+
+
+def _in_group(body, i, path, stem, n, cut, memo):
+    """Whether body[i], a line that names `path` and also reads as line n of `stem` (path is `stem-n-…`), lies in a
+    context group of stem: the run of adjacent lines of stem around it whose numbers rise by one holds a match line
+    `stem:m:` (grep and rg print a context line in one run with its match line), or, when the output was cut (`cut`),
+    runs into the cut: its match line may be past it. The cut line is the last one and may end anywhere, so a run also
+    reaches the cut when that line could start as its next. A neighbour that is a numbered line of `path` itself says
+    no: the line is in path's own run. `memo` holds the answer for every line of a run already walked, so each line is
+    walked once per stem."""
+    if any(0 <= j < len(body) and _numbered_line_of(body[j], path) for j in (i - 1, i + 1)):
+        return False
+    if (stem, i) not in memo:
+        lo = hi = i
+        while lo > 0 and _line_of(body[lo - 1], stem, n - (i - lo) - 1):
+            lo -= 1
+        while hi + 1 < len(body) and _line_of(body[hi + 1], stem, n + (hi + 1 - i)):
+            hi += 1
+        found = any(body[j].startswith("%s:%d:" % (stem, n + j - i)) for j in range(lo, hi + 1))
+        if cut and not found:
+            after = n + hi + 1 - i
+            found = hi == len(body) - 1 or (hi == len(body) - 2 and any(
+                start.startswith(body[-1]) for start in ("%s:%d:" % (stem, after), "%s-%d-" % (stem, after))))
+        for j in range(lo, hi + 1):
+            memo[(stem, j)] = found
+    return memo[(stem, i)]
+
+
+def known_paths(body, prefixes=(), cut=False, context=True):
+    """The paths that the lines name: the first-colon path of every line (behind a git grep revision from `prefixes`,
+    kept in the path). grep and rg print every file that has context lines on at least one match line, so a context
+    line's path is among these. A context line whose text holds a colon (`a.md-7-x:5:y`) names a false one, `a.md-7-x`:
+    another named path, `-N-` and more. Without context lines (`context` False) every named path is a file. Otherwise,
+    when that other path's lines carry numbers (`a.md:5:`), it is dropped only when every line that names it lies in a
+    context group of that path as its line N (`_in_group`): a real file `a-1-b.py` beside a file `a` is kept, as its
+    lines all read as line 1 of `a`, so they sit beside each other, not in a run of rising numbers that holds a match
+    line of `a`; a number with a leading zero is no line number. When its lines carry no numbers (`rg` off a terminal),
+    `-N-` is text (`app.log-2026-12-01T10:00:02Z load`), the false path has no group to show, and it is dropped."""
+    names = {}
+    for i, line in enumerate(body):
         path = None
         for prefix in prefixes:
             if line.startswith(prefix + ":"):
@@ -305,8 +362,26 @@ def known_paths(body, prefixes=()):
                     break
         path = path or _first_colon_path(line)
         if path:
-            known.add(path)
-    return {k for k in known if not any(k[:m.start()] in known for m in _DASH_NUM.finditer(k))}
+            names.setdefault(path, []).append(i)
+    if not context:
+        return set(names)
+    memo, numbered = {}, {}
+
+    def false(path, rows):
+        for m in _DASH_NUM.finditer(path):
+            stem, num = path[:m.start()], _DIGITS.match(path, m.end()).group()
+            if stem not in names:
+                continue
+            if stem not in numbered:    # the cut line may end before its number
+                numbered[stem] = all(_LINE_NUM.match(body[i], len(stem) + 1) for i in names[stem]
+                                     if not (cut and i == len(body) - 1))
+            if not numbered[stem]:
+                return True
+            if num[0] != "0" and all(_in_group(body, i, path, stem, int(num), cut, memo) for i in rows):
+                return True
+        return False
+
+    return {path for path, rows in names.items() if not false(path, rows)}
 
 
 def _known_reading(line, known, longest):
@@ -384,8 +459,10 @@ def _cut_text(text, n=LINE_CUT):
     return text if len(text) <= n else "%s\u2026[+%d chars]" % (text[:n], len(text) - n)
 
 
-def compact_grep(stdout, prefixes=()):
-    """The shortened text for a grep's stdout, or None when it is not shorter."""
+def compact_grep(stdout, prefixes=(), cut=False, context=True):
+    """The shortened text for a grep's stdout, or None when it is not shorter. `cut`: Claude Code kept only the start of
+    a longer output (its last line may end early). `context`: the output may hold context lines (False: the command asks
+    for none)."""
     lines = stdout.split("\n")
     if lines and lines[-1] == "":
         lines.pop()
@@ -395,7 +472,7 @@ def compact_grep(stdout, prefixes=()):
         return None
     parsed, last = [], None
     single = _single_file(body)    # one file's output stays ungrouped whatever its text looks like
-    known = set() if single else known_paths(body, prefixes)
+    known = set() if single else known_paths(body, prefixes, cut, context)
     longest = max((len(k) for k in known), default=0)
     for line in body:
         p = None if single else parse_line(line, last, prefixes, known, longest)
@@ -456,10 +533,12 @@ def view_bash(payload):
         return None
     if "ORCH_RAW=1" in cmd or not _on("compact_grep"):
         return None
-    prefixes = grep_command(cmd)
-    if prefixes is None:
+    found = grep_command(cmd)
+    if found is None:
         return None
-    text = compact_grep(stdout, prefixes)
+    prefixes, context = found
+    size = resp.get("persistedOutputSize")    # a long output comes cut to its start (30,000 characters by default)
+    text = compact_grep(stdout, prefixes, type(size) is int and size > len(stdout), context)
     if text is None:
         return None
     return {"hookSpecificOutput": {"hookEventName": "PostToolUse",

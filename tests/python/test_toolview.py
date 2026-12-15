@@ -497,6 +497,110 @@ class GrepCompaction(Case):
         for cmd in ("rg -nA0 foo", "rg -m10 foo", "rg -C0 foo", "rg -tpy foo", "rg -e0 foo"):     # 0 and p as values
             self.compacted(cmd, out)
 
+    # fix round 2 (F8): a file `x-N-…` beside a file `x`
+
+    def test_a_file_named_as_another_plus_dash_number_keeps_its_name(self):
+        a = "".join("a:%d:%s\n" % (i, "x" * 72) for i in range(1, 40))
+        b = "".join("a-1-b.py:%d:%s\n" % (i, "y" * 72) for i in range(1, 40))
+        for out in (a + b, b + a):
+            for cmd in ("rg -n x", "grep -rn -C1 x ."):      # with context its lines could be context lines of `a`
+                rows = self.compacted(cmd, out).split("\n")
+                self.assertIn("78 lines in 2 files", rows[0], cmd)
+                i = rows.index("a-1-b.py (39 lines)")
+                self.assertEqual(rows[i + 1], "  1:" + "y" * 72)
+                self.assertIn("a (39 lines)", rows)
+
+    def test_a_file_named_as_another_plus_dash_number_with_context_lines(self):
+        def groups(name, starts, width=60):
+            return "".join("{0}-{1}-ctx {2}\n{0}:{3}:hit {2}\n".format(name, s, "c" * width, s + 1) for s in starts)
+        notes = groups("notes", (4, 8, 12))
+        draft = "notes-2-draft.md:1:hit %s\n" % ("d" * 60)       # a one-line file: no context lines of its own
+        filler = "".join(groups("src/f%02d.py" % f, range(1, 30, 4)) for f in range(8))
+        for out in (notes + draft + filler, draft + notes + filler):      # ugrep: no `--` between files
+            rows = self.compacted("grep -rn -C1 hit .", out).split("\n")
+            self.assertIn("135 lines in 10 files", rows[0])
+            self.assertIn("notes (6 lines)", rows)
+            self.assertIn("notes-2-draft.md (1 lines)", rows)
+
+    def test_one_line_files_named_as_a_file_plus_rising_dash_numbers(self):
+        out = "db/schema:3:CREATE %s\n" % ("s" * 60) + "".join(
+            "db/schema-%d-%s.sql:1:CREATE %s\n" % (k, t, "s" * 60) for k, t in ((1, "users"), (2, "orders"), (3, "x")))
+        out += "".join("src/f%02d.py:%d:CREATE %s\n" % (f, i, "s" * 60) for f in range(6) for i in range(1, 16))
+        rows = self.compacted("grep -rn -C1 CREATE .", out).split("\n")
+        self.assertIn("94 lines in 10 files", rows[0])
+        for name in ("db/schema", "db/schema-1-users.sql", "db/schema-2-orders.sql", "db/schema-3-x.sql"):
+            self.assertIn("%s (1 lines)" % name, rows)
+        # grep counts lines from 1 with no leading zero: `v-0-…` and `v-07-…` are never line 0 or 7 of `v`
+        for name, after in (("v-0-a.py", "v:1:"), ("v-07-a.py", "v:8:")):
+            out = "%s:5:CREATE %s\n%sCREATE %s\n" % (name, "s" * 60, after, "s" * 60) + "".join(
+                "src/f%02d.py:%d:CREATE %s\n" % (f, i, "s" * 60) for f in range(6) for i in range(1, 16))
+            self.assertIn("%s (1 lines)" % name, self.compacted("grep -rn -C1 CREATE .", out).split("\n"))
+
+    def test_one_false_path_from_context_text(self):
+        out = self.context_output(["src/f%02d.py" % f for f in range(30)])
+        out = out.replace("src/f05.py-7-before ", "src/f05.py-7-key:5:val ")
+        rows = self.compacted("grep -rn -C2 hit .", out).split("\n")
+        self.assertIn("120 lines in 30 files", rows[0])
+        i = rows.index("src/f05.py (4 lines)")
+        self.assertEqual(rows[i + 2], "  7-key:5:val " + "c" * 60)
+        self.assertNotIn("src/f05.py-7-key", "\n".join(rows))
+
+    def test_key_value_context_lines_with_no_separator_between_files(self):
+        out = "".join("cfg/s{0:02d}.yml-1-name: svc-{0} {1}\ncfg/s{0:02d}.yml-2-image: img {1}\ncfg/s{0:02d}.yml:3:port: 80 {1}\n"
+                      "cfg/s{0:02d}.yml-4-env: prod {1}\ncfg/s{0:02d}.yml-5-replicas: 2 {1}\n".format(f, "v" * 12)
+                      for f in range(40))
+        rows = self.compacted("grep -rn -C2 port .", out).split("\n")
+        self.assertIn("200 lines in 40 files", rows[0])
+        self.assertEqual(rows[1:7], ["cfg/s00.yml (5 lines)", "  1-name: svc-0 " + "v" * 12, "  2-image: img " + "v" * 12,
+                                     "  3:port: 80 " + "v" * 12, "  4-env: prod " + "v" * 12, "  5-replicas: 2 " + "v" * 12])
+
+    def test_unnumbered_context_lines_led_by_a_date(self):
+        # rg off a terminal prints no line numbers: `path-2026-12-01T10:...` is a context line of `path`, not a file
+        out = "".join("logs/a{0:02d}.log-2026-12-01T10:00:02Z load {1}\nlogs/a{0:02d}.log:2026-12-01T10:00:03Z ERROR boom {1}\n"
+                      "logs/a{0:02d}.log-2026-12-01T10:00:04Z retry {1}\n--\n".format(f, "e" * 30) for f in range(40))
+        for cmd in ("rg -C1 ERROR logs", "rg --context=1 ERROR logs", "rg --after 1 -B1 ERROR logs", "rg --passthru ERROR logs",
+                    "grep -r -1 ERROR logs", "grep -ry ERROR logs", "git grep -W ERROR"):
+            rows = self.compacted(cmd, out).split("\n")
+            self.assertIn("120 lines in 40 files", rows[0], cmd)
+            self.assertEqual(rows[1:3], ["logs/a00.log (3 lines)", "  2026-12-01T10:00:02Z load " + "e" * 30], cmd)
+
+    def test_unnumbered_files_named_as_another_plus_dash_number(self):
+        v2 = "".join("logs/v2:hit %s\n" % ("x" * 80) for _ in range(40))
+        sib = "".join("logs/v2-1-x.py:hit %s\n" % ("y" * 80) for _ in range(40))
+        for out in (v2 + sib, sib + v2):
+            rows = self.compacted("rg hit logs", out).split("\n")      # no context asked: no line is a context line
+            self.assertIn("80 lines in 2 files", rows[0])
+            self.assertIn("logs/v2-1-x.py (40 lines)", rows)
+
+    def test_a_cut_output_ending_inside_a_context_group(self):
+        head = self.context_output(["src/f%02d.py" % f for f in range(30)])
+        head += "cfg/z.yml-1-name: a %s\ncfg/z.yml:2:port: 1 %s\n--\n" % ("z" * 40, "z" * 40)
+        # Claude Code keeps the start of a long output; the cut line may end anywhere
+        for tail in ("cfg/z.yml-20-name: b %s\ncfg/z.yml-21-ima" % ("z" * 40),
+                     "cfg/z.yml-20-name: b %s\ncfg/z.y" % ("z" * 40),
+                     "cfg/z.yml-20-name: b"):
+            out = head + tail
+            text = self.compacted("grep -rn -C2 port .", out, persistedOutputSize=len(out) + 9000)
+            self.assertIn(" in 31 files", text.split("\n")[0], tail)
+            self.assertNotIn("cfg/z.yml-20-name", text, tail)
+
+    def test_a_cut_output_ending_at_the_first_match_of_a_file_named_as_another(self):
+        out = self.context_output(["notes"] + ["src/f%02d.py" % f for f in range(30)])
+        out += "notes-2-draft.md-4-key: v %s\nnotes-2-draft.md-5-x %s\nnotes-2-draft.md:6:hi" % ("k" * 40, "k" * 40)
+        rows = self.compacted("grep -rn -C2 hit .", out, persistedOutputSize=len(out) + 9000).split("\n")
+        self.assertIn("127 lines in 32 files", rows[0])
+        i = rows.index("notes-2-draft.md (3 lines)")
+        self.assertEqual(rows[i + 1:i + 4], ["  4-key: v " + "k" * 40, "  5-x " + "k" * 40, "  6:hi"])
+        self.assertIn("notes (4 lines)", rows)
+
+    def test_a_cut_line_that_ends_before_its_number(self):
+        # `c:` is the only line of `c`, cut before its line number: it does not make the output unnumbered
+        out = self.context_output(["src/f%02d.py" % f for f in range(30)] + ["c-1-x.py"]) + "c:"
+        rows = self.compacted("grep -rn -C2 hit .", out, persistedOutputSize=len(out) + 9000).split("\n")
+        self.assertIn("125 lines in 32 files", rows[0])
+        self.assertIn("c-1-x.py (4 lines)", rows)
+        self.assertIn("c (1 lines)", rows)
+
 
 class FailOpen(Case):
     def test_malformed_stdin(self):
