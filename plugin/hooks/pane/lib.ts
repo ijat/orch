@@ -1188,10 +1188,32 @@ export function freshThreshold(s: FreshSettings, reason: FreshReason = 'checkpoi
   return Math.max(FRESH_MIN_K, typeof value === 'number' ? value : fallback) * 1000
 }
 
-// The task boundaries orch marks (`orch fresh`): a plan approved, a milestone ended, a task ended, a task started.
-export type FreshBoundary = 'approved' | 'milestone-end' | 'ended' | 'started'
-// `orch fresh status --json`'s marker: what is due in this session, or null.
-export type FreshDue = { key: string; task: string; boundary: FreshBoundary; milestone: number | string | null; at: string; told: boolean }
+// The task boundaries orch marks (`orch fresh`): a plan approved, a milestone ended, a task ended, a task started; and a checkpoint.
+export type FreshBoundary = 'approved' | 'milestone-end' | 'ended' | 'started' | 'checkpoint'
+const FRESH_BOUNDARIES: readonly string[] = ['approved', 'milestone-end', 'ended', 'started', 'checkpoint']
+// The agent's recorded decision on a marker (`orch fresh decide`); `keep` never reaches the pane (orch closes the marker itself).
+export type FreshAction = 'clear' | 'clear-cold' | 'compact' | 'keep'
+export type FreshDecision = { action: FreshAction; reason: string; saved: string[]; keep: string | null; at: string }
+// `orch fresh status --json`'s marker: what is due in this session, or null. No `decision`: undecided (the pane leaves it). A
+// decision that does not parse reads as none, with `badDecision` set so the reader can say so once.
+export type FreshDue = {
+  key: string; task: string; boundary: FreshBoundary; milestone: number | string | null; at: string; told: boolean
+  decision?: FreshDecision; badDecision?: true
+}
+
+// A marker's `decision`: the parsed decision, or undefined when it is not one.
+function parseDecision(raw: unknown): FreshDecision | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const d = raw as Record<string, unknown>
+  if (!['clear', 'clear-cold', 'compact', 'keep'].includes(d.action as string)) return undefined
+  if (d.keep != null && typeof d.keep !== 'string') return undefined
+  if (d.saved != null && (!Array.isArray(d.saved) || d.saved.some(p => typeof p !== 'string'))) return undefined
+  return {
+    action: d.action as FreshAction, reason: typeof d.reason === 'string' ? d.reason : '',
+    saved: Array.isArray(d.saved) ? (d.saved as string[]) : [], keep: typeof d.keep === 'string' ? d.keep : null,
+    at: typeof d.at === 'string' ? d.at : '',
+  }
+}
 
 // `orch fresh status --json`'s stdout: the due marker, `null` when nothing is due, `undefined` when the output is not that shape.
 export function parseFreshDue(stdout: string): FreshDue | null | undefined {
@@ -1206,12 +1228,18 @@ export function parseFreshDue(stdout: string): FreshDue | null | undefined {
   if (due === null) return null
   if (!due || typeof due !== 'object') return undefined
   const d = due as Record<string, unknown>
-  if (typeof d.key !== 'string' || !d.key || typeof d.task !== 'string' || !['approved', 'milestone-end', 'ended', 'started'].includes(d.boundary as string)) return undefined
-  return {
+  if (typeof d.key !== 'string' || !d.key || typeof d.task !== 'string' || !FRESH_BOUNDARIES.includes(d.boundary as string)) return undefined
+  const out: FreshDue = {
     key: d.key, task: d.task, boundary: d.boundary as FreshBoundary,
     milestone: typeof d.milestone === 'number' || typeof d.milestone === 'string' ? d.milestone : null,
     at: typeof d.at === 'string' ? d.at : '', told: d.told === true,
   }
+  if (d.decision !== undefined && d.decision !== null) {
+    const decision = parseDecision(d.decision)
+    if (decision) out.decision = decision
+    else out.badDecision = true
+  }
+  return out
 }
 
 // The wake after a boundary's fresh start: the task's resume, except after a task ended (nothing is left to do: no wake, D7).

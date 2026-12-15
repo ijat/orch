@@ -837,7 +837,14 @@ async function requestFresh($: EngineInterface): Promise<{ result: string }> {
   const marked = await readDue($)
   if (marked?.due) {
     drove = true
-    return { result: `a fresh start is due (${marked.due.boundary}): end the turn now and spawn nothing; orch-pane acts on it when the turn ends.` }
+    const decision = marked.due.decision
+    if (!decision) {
+      return { result: `a decision is due (${marked.due.boundary}): record it with \`orch fresh decide clear|clear-cold|compact|keep --reason "<why>"\` (see the next: line of the last orch command); orch-pane starts nothing without one.` }
+    }
+    if (decision.action === 'clear-cold') {
+      return { result: 'clear-cold is decided: orch-pane starts fresh on the user\'s next prompt once the prompt cache has expired; carry on.' }
+    }
+    return { result: `a ${decision.action} is decided (${marked.due.boundary}): end the turn now and spawn nothing; orch-pane acts on it when the turn ends.` }
   }
   const plan = await freshPlan($, 'checkpoint', false)
   if (plan.act === 'none') {
@@ -922,6 +929,7 @@ async function readDue($: EngineInterface): Promise<{ where: Where; sid: string;
       $.ui.log('orch-pane: orch fresh status printed an unsupported answer', { to: 'debug' })
       return null
     }
+    if (due?.badDecision) $.ui.log(`orch-pane: ${due.key}: the decision did not parse; read as none`, { to: 'debug' })
     return { where, sid, due }
   } catch {
     return null
@@ -944,12 +952,35 @@ async function runDueFresh($: EngineInterface): Promise<void> {
   }
 }
 
+// The pane acts only on the agent's recorded decision (`orch fresh decide`), never on size alone: none leaves the marker (orch
+// expires it), `clear-cold` waits for the user's next typed prompt, `compact` compacts with the agent's own words, `clear` swaps.
 async function actOnDue($: EngineInterface, where: Where, sid: string, due: FreshDue, log: (text: string) => void) {
-  const done = (outcome: 'swapped' | 'skipped' | 'offered') => freshCli($, where, ['done', due.key, '--outcome', outcome, '--session', sid])
+  const done = (outcome: 'swapped' | 'skipped' | 'offered' | 'compacted') => freshCli($, where, ['done', due.key, '--outcome', outcome, '--session', sid])
   const wake = (text: string) => $.prompt.submit({ text }).catch(() => undefined)
+  const decision = due.decision
+  if (!decision) return log(`${due.key} kept: no decision recorded`)
+  if (decision.action === 'clear-cold') return log(`${due.key} kept: clear-cold waits for the user's next prompt`)
+  if (decision.action !== 'clear' && decision.action !== 'compact') return log(`${due.key} kept: nothing to do for ${decision.action}`)
   // Busy: the marker stays, tried again at the next main-loop turn end.
   if (!(await waitIdle($))) return log(`${due.key} kept: the session is not idle`)
-  const plan = await freshPlan($, 'boundary', false)
+  if (decision.action === 'compact') {
+    const busy = await whyNotNow($)
+    if (busy) return log(`${due.key} kept: ${busy}`)
+    const why = await compactNow($, decision.keep)
+    if (why) {
+      // Refused (a toast says why): not tried again, so a told agent is not left waiting and no turn end loops on it.
+      $.ui.toast(`Compaction skipped: ${why}`)
+      await done('skipped')
+      if (due.told) await wake(BOUNDARY_NOT_NOW(`the compaction was refused: ${why}`))
+      return
+    }
+    await done('compacted')
+    if (due.boundary !== 'ended') await wake(COMPACT_WAKE_TEXT)       // a task that ended has nothing to re-read
+    return
+  }
+  // A checkpoint's clear follows the checkpoint setting and seed; a task boundary's, the boundary's.
+  const reason: FreshReason = due.boundary === 'checkpoint' ? 'checkpoint' : 'boundary'
+  const plan = await freshPlan($, reason, false)
   if (plan.act === 'none') {
     if (plan.tokens === undefined && plan.why !== 'off') return log(`${due.key} kept: ${plan.why}`)
     // Small (or the setting turned off since orch marked it): nothing to start; an agent told to end its turn is woken.
@@ -959,12 +990,12 @@ async function actOnDue($: EngineInterface, where: Where, sid: string, due: Fres
   }
   if (plan.ctx.task?.state === 'awaiting_approval') return log(`${due.key} kept: the task waits at a gate`)
   if (plan.act === 'suggest') {
-    await offerFresh($, 'boundary', plan)
+    await offerFresh($, reason, plan)
     await done('offered')
     if (due.told) await wake(BOUNDARY_NOT_NOW(`${plan.why}; the user was offered one`))
     return
   }
-  const swapped = await freshStart($, 'boundary', plan.ctx, { task: due.task, ended: due.boundary === 'ended' })
+  const swapped = await freshStart($, reason, plan.ctx, { task: due.task, ended: due.boundary === 'ended' })
   if (!swapped) {
     // Refused (a toast says why): not tried again, so a told agent is not left waiting and no turn end loops on it.
     await done('offered')
