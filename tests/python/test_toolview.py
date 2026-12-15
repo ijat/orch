@@ -588,18 +588,101 @@ class GrepCompaction(Case):
         out = self.context_output(["notes"] + ["src/f%02d.py" % f for f in range(30)])
         out += "notes-2-draft.md-4-key: v %s\nnotes-2-draft.md-5-x %s\nnotes-2-draft.md:6:hi" % ("k" * 40, "k" * 40)
         rows = self.compacted("grep -rn -C2 hit .", out, persistedOutputSize=len(out) + 9000).split("\n")
-        self.assertIn("127 lines in 32 files", rows[0])
-        i = rows.index("notes-2-draft.md (3 lines)")
-        self.assertEqual(rows[i + 1:i + 4], ["  4-key: v " + "k" * 40, "  5-x " + "k" * 40, "  6:hi"])
+        self.assertIn("126 lines in 32 files", rows[0])        # the cut line `…:6:hi` is not a whole line: not counted
+        i = rows.index("notes-2-draft.md (2+ lines)")
+        self.assertEqual(rows[i + 1:], ["  4-key: v " + "k" * 40, "  5-x " + "k" * 40, ""])
         self.assertIn("notes (4 lines)", rows)
 
     def test_a_cut_line_that_ends_before_its_number(self):
-        # `c:` is the only line of `c`, cut before its line number: it does not make the output unnumbered
+        # `c:` is the only line of `c`, cut before its line number: it does not make the output unnumbered (and, cut,
+        # it is neither counted nor shown)
         out = self.context_output(["src/f%02d.py" % f for f in range(30)] + ["c-1-x.py"]) + "c:"
         rows = self.compacted("grep -rn -C2 hit .", out, persistedOutputSize=len(out) + 9000).split("\n")
-        self.assertIn("125 lines in 32 files", rows[0])
-        self.assertIn("c-1-x.py (4 lines)", rows)
-        self.assertIn("c (1 lines)", rows)
+        self.assertIn("124 lines in 31 files", rows[0])
+        self.assertIn("c-1-x.py (4+ lines)", rows)
+        self.assertFalse([r for r in rows if r.startswith("c (")], rows[-8:])
+
+    # fix round 2 (F9): Claude Code passes a hook only the first 30,000 bytes of a longer stdout
+
+    SAVED = "/home/u/.claude/projects/p/s/tool-results/b1.txt"
+
+    def cut_payload(self, full, keep=30000, **extra):
+        resp = {"stdout": full[:keep], "stderr": "", "interrupted": False, "isImage": False, "noOutputExpected": False,
+                "persistedOutputPath": self.SAVED, "persistedOutputSize": len(full.encode("utf-8"))}
+        resp.update(extra)
+        return resp
+
+    def view_of(self, cmd, resp):
+        res = self.run_hook(json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}, "tool_response": resp}))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(res.stdout, "expected a view for %r" % cmd)
+        return json.loads(res.stdout)["hookSpecificOutput"]["updatedToolOutput"]
+
+    def test_a_cut_output_says_its_counts_cover_the_start(self):
+        full = "".join("src/f%02d.py:%d:%s\n" % (f, i, "x" * 60) for f in range(70) for i in range(1, 13))
+        resp = self.cut_payload(full)
+        kept = resp["stdout"]
+        self.assertFalse(kept.endswith("\n"))
+        complete = kept.split("\n")[:-1]                 # the last line is cut short
+        new = self.view_of("rg -n x", resp)
+        self.assertEqual((new["persistedOutputPath"], new["persistedOutputSize"]), (self.SAVED, len(full)))
+        rows = new["stdout"].split("\n")
+        files = sorted(set(line.split(":")[0] for line in complete))
+        self.assertTrue(rows[0].startswith(
+            "[orch view: grep output compacted by the orch plugin; Claude Code passed it only the first 29.3KB of %.1fKB, so "
+            "these counts cover that part: %d lines in %d files → 150 shown, and a count marked + may go on past the cut;"
+            % (len(full) / 1024.0, len(complete), len(files))), rows[0])
+        self.assertIn("whole output: the file saved above (Read it with offset/limit), or narrow the command", rows[0])
+        self.assertNotIn("ORCH_RAW", rows[0])
+        self.assertNotIn(self.SAVED, new["stdout"])      # Claude Code's own notice names the file, once
+        open_file = complete[-1].split(":")[0]
+        n = sum(1 for line in complete if line.startswith(open_file + ":"))
+        omitted = [r for r in rows if r.startswith("… ") and "more files not shown" in r]
+        self.assertTrue(omitted[0].endswith(", %s (%d+)" % (open_file, n)), omitted)     # the cut line is not counted
+        self.assertNotIn("  " + kept.split("\n")[-1], rows)          # the cut line is not shown as a line
+        self.assertEqual(sum(r.count("+") for r in rows[1:]), 1)
+
+    def test_a_cut_line_is_not_read_as_a_whole_match(self):
+        full = "".join("src/f%02d.py:%d:%s\n" % (f, i, "y" * 60) for f in range(3) for i in range(1, 200))
+        for keep in range(29990, 30001):                 # the cut falls inside the path, the number or the text
+            resp = self.cut_payload(full, keep)
+            new = self.view_of("rg -n y", resp)["stdout"]
+            complete = resp["stdout"].split("\n")[:-1]
+            self.assertIn("%d lines in 2 files" % len(complete), new.split("\n")[0], keep)
+            self.assertIn("src/f01.py (%d+ lines)" % (len(complete) - 199), new.split("\n"), keep)
+
+    def test_a_cut_at_a_line_end_counts_the_last_line(self):
+        full = "".join("src/f%02d.py:%d:%s\n" % (f, i, "z" * 60) for f in range(70) for i in range(1, 13))
+        keep = full.rfind("\n", 0, 30000) + 1
+        resp = self.cut_payload(full, keep)
+        new = self.view_of("rg -n z", resp)["stdout"]
+        self.assertIn("so these counts cover that part: %d lines in " % full[:keep].count("\n"), new.split("\n")[0])
+
+    def test_a_cut_ungrouped_output(self):
+        full = "".join("%d:%s\n" % (i, "w" * 80) for i in range(1, 700))      # one file: NUM:text, ungrouped
+        resp = self.cut_payload(full)
+        new = self.view_of("grep -n w f", resp)["stdout"]
+        rows = new.split("\n")
+        complete = resp["stdout"].split("\n")[:-1]
+        self.assertTrue(rows[0].startswith("[orch view: grep output compacted by the orch plugin; Claude Code passed it only "
+                                           "the first 29.3KB of %.1fKB, so these counts cover that part: %d lines → 150 "
+                                           "shown;" % (len(full) / 1024.0, len(complete))), rows[0])
+        self.assertIn("the file saved above", rows[0])
+        self.assertEqual(rows[-2], "… %d more lines not shown" % (len(complete) - 150))
+        self.assertNotIn(self.SAVED, new)
+
+    def test_no_cut_wording_without_a_larger_whole_size(self):
+        full = "".join("src/f%02d.py:%d:%s\n" % (f, i, "x" * 60) for f in range(70) for i in range(1, 13))
+        for extra in ({"persistedOutputSize": "52680"}, {"persistedOutputSize": None}, {"persistedOutputSize": 30000},
+                      {"persistedOutputSize": True}):
+            resp = self.cut_payload(full, **extra)
+            head = self.view_of("rg -n x", resp)["stdout"].split("\n")[0]
+            self.assertIn("characters) → 150 shown;", head, extra)
+            self.assertIn("ORCH_RAW=1", head, extra)
+            self.assertNotIn("Claude Code passed", head, extra)
+        resp = self.cut_payload(full)
+        del resp["persistedOutputSize"], resp["persistedOutputPath"]
+        self.assertNotIn("Claude Code passed", self.view_of("rg -n x", resp)["stdout"])
 
 
 class FailOpen(Case):

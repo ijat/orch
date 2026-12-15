@@ -5,7 +5,9 @@ OUTLINE_MIN_LINES lines comes back as a table of contents: the preamble and one 
 `#`..`###` heading. A briefs/ file, a partial Read and anything that is not a plain text Read are left alone.
 Bash (setting `compact_grep`): a command whose last pipeline stage is grep, egrep, fgrep, rg or git grep, with over
 GREP_MIN_CHARS characters of stdout, comes back grouped by file (at most PER_FILE lines per file, GREP_SHOWN lines in
-all, lines cut at LINE_CUT characters). `ORCH_RAW=1` anywhere in the command leaves the output alone.
+all, lines cut at LINE_CUT characters). `ORCH_RAW=1` anywhere in the command leaves the output alone. Claude Code passes a
+hook only the start of a long stdout (persistedOutputSize > its length) and saves the whole: the header then says its
+counts cover that start.
 
 The hook fails open: any exception, or any doubt, prints nothing and exits 0, so the original output stands.
 Imports before the decision: json, os, sys and settings.
@@ -459,20 +461,28 @@ def _cut_text(text, n=LINE_CUT):
     return text if len(text) <= n else "%s\u2026[+%d chars]" % (text[:n], len(text) - n)
 
 
-def compact_grep(stdout, prefixes=(), cut=False, context=True):
-    """The shortened text for a grep's stdout, or None when it is not shorter. `cut`: Claude Code kept only the start of
-    a longer output (its last line may end early). `context`: the output may hold context lines (False: the command asks
-    for none)."""
+def _kb(size):
+    return "%.1fKB" % (size / 1024.0)       # as Claude Code writes sizes in its own notice
+
+
+def compact_grep(stdout, prefixes=(), cut=None, context=True):
+    """The shortened text for a grep's stdout, or None when it is not shorter. `cut`: the size in bytes of the whole
+    output when Claude Code passed only its start (persistedOutputSize). It then shows the view inside its own notice,
+    which names the file holding the whole output, so the header says that the counts cover the start only and points
+    there without repeating the path; the last line, which may end early, is neither counted nor shown (known_paths still
+    reads it), and the count of its file is marked `+`. `context`: the output may hold context lines (False: the command
+    asks for none)."""
     lines = stdout.split("\n")
     if lines and lines[-1] == "":
         lines.pop()
     lines = [line.rstrip("\r") for line in lines]
+    tail = lines.pop() if cut and lines and not stdout.endswith("\n") else None
     body = [line for line in lines if line.strip()]
     if not body:
         return None
     parsed, last = [], None
     single = _single_file(body)    # one file's output stays ungrouped whatever its text looks like
-    known = set() if single else known_paths(body, prefixes, cut, context)
+    known = set() if single else known_paths(body + [tail] if tail and tail.strip() else body, prefixes, bool(cut), context)
     longest = max((len(k) for k in known), default=0)
     for line in body:
         p = None if single else parse_line(line, last, prefixes, known, longest)
@@ -481,8 +491,14 @@ def compact_grep(stdout, prefixes=(), cut=False, context=True):
             last = p[0]
     with_path = sum(1 for p in parsed if p and (len(p) == 1 or p[0] is not None))
     chars = len(stdout)
+    if cut:
+        part = ("Claude Code passed it only the first %s%s, so these counts cover that part: "
+                % (_kb(len(stdout.encode("utf-8", "replace"))), " of %s" % _kb(cut) if type(cut) is int else ""))
+        original = "whole output: the file saved above (Read it with offset/limit), or narrow the command"
+    else:
+        original = "original: run the same command with ORCH_RAW=1 in front, or narrow it"
     if with_path / float(len(body)) >= PARSE_FLOOR:
-        groups, order = {}, []
+        groups, order, open_file = {}, [], None
         for line, p in zip(body, parsed):
             if p and p[0] == "--" and len(p) == 1:
                 continue
@@ -492,33 +508,43 @@ def compact_grep(stdout, prefixes=(), cut=False, context=True):
                 groups[p[0]] = []
                 order.append(p[0])
             groups[p[0]].append(p)
+            open_file = p[0]
+        more = lambda path: "+" if cut and path == open_file else ""    # its lines may go on past the cut
         total = sum(len(g) for g in groups.values())
         out, shown, k = [], 0, 0
         while k < len(order) and shown < GREP_SHOWN:
             path = order[k]
             rows = groups[path][:min(PER_FILE, GREP_SHOWN - shown)]
-            out.append("%s (%d lines)" % (path, len(groups[path])))
+            out.append("%s (%d%s lines)" % (path, len(groups[path]), more(path)))
             for _, num, sep, text in rows:
                 out.append("  %s%s" % ("" if num is None else "%d%s" % (num, sep), _cut_text(text)))
             shown += len(rows)
             k += 1
         rest = order[k:]
         if rest:
-            names = ", ".join("%s (%d)" % (r, len(groups[r])) for r in rest[:OMITTED_NAMES])
+            names = ", ".join("%s (%d%s)" % (r, len(groups[r]), more(r)) for r in rest[:OMITTED_NAMES])
             out.append("\u2026 %d more files not shown: %s" % (len(rest), names))
             if len(rest) > OMITTED_NAMES:
                 out.append("\u2026 and %d more files" % (len(rest) - OMITTED_NAMES))
-        head = ("[orch view: grep output compacted by the orch plugin; %d lines in %d files (%d characters) \u2192 %d shown; "
-                "lines cut at %d characters, at most %d per file; original: run the same command with ORCH_RAW=1 in front, "
-                "or narrow it (setting compact_grep)]" % (total, len(order), chars, shown, LINE_CUT, PER_FILE))
+        if cut:
+            head = ("[orch view: grep output compacted by the orch plugin; %s%d lines in %d files \u2192 %d shown, and a count "
+                    "marked + may go on past the cut; lines cut at %d characters, at most %d per file; %s (setting "
+                    "compact_grep)]" % (part, total, len(order), shown, LINE_CUT, PER_FILE, original))
+        else:
+            head = ("[orch view: grep output compacted by the orch plugin; %d lines in %d files (%d characters) \u2192 %d "
+                    "shown; lines cut at %d characters, at most %d per file; %s (setting compact_grep)]"
+                    % (total, len(order), chars, shown, LINE_CUT, PER_FILE, original))
     else:
         out = [_cut_text(line) for line in lines[:GREP_SHOWN]]
         shown = len(out)
         if len(lines) > shown:
             out.append("\u2026 %d more lines not shown" % (len(lines) - shown))
-        head = ("[orch view: grep output compacted by the orch plugin; %d lines (%d characters) \u2192 %d shown; "
-                "lines cut at %d characters; original: run the same command with ORCH_RAW=1 in front, "
-                "or narrow it (setting compact_grep)]" % (len(lines), chars, shown, LINE_CUT))
+        if cut:
+            head = ("[orch view: grep output compacted by the orch plugin; %s%d lines \u2192 %d shown; lines cut at %d "
+                    "characters; %s (setting compact_grep)]" % (part, len(lines), shown, LINE_CUT, original))
+        else:
+            head = ("[orch view: grep output compacted by the orch plugin; %d lines (%d characters) \u2192 %d shown; "
+                    "lines cut at %d characters; %s (setting compact_grep)]" % (len(lines), chars, shown, LINE_CUT, original))
     text = "\n".join([head] + out) + "\n"
     return text if len(text) < len(stdout) else None
 
@@ -537,8 +563,8 @@ def view_bash(payload):
     if found is None:
         return None
     prefixes, context = found
-    size = resp.get("persistedOutputSize")    # a long output comes cut to its start (30,000 characters by default)
-    text = compact_grep(stdout, prefixes, type(size) is int and size > len(stdout), context)
+    size = resp.get("persistedOutputSize")    # a long output comes cut to its start (30,000 bytes by default)
+    text = compact_grep(stdout, prefixes, size if type(size) is int and size > len(stdout) else None, context)
     if text is None:
         return None
     return {"hookSpecificOutput": {"hookEventName": "PostToolUse",
