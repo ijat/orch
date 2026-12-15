@@ -69,6 +69,7 @@ type World = {
   fire: ((e: object) => Promise<unknown>) | null // the test's own handle, raising the engine's UserPromptSubmit
   blocks: string[] // what blocked a prompt
   seen: unknown[] // what reached the engine's UserPromptSubmit, beneath the plugins
+  budgetMs: number // the hook budget the kit runs hooks under (next.budget.ms), read at the engine's UserPromptSubmit; 0 until one runs
   modes: string[] // the stdin of every `orch hook mode` run
   mode: (stdin: string) => Ran | Promise<Ran>
   preDeny: string | null // what the permission check (classic.PreToolUse, beneath the plugins) answers: a deny, or nothing
@@ -86,7 +87,7 @@ function world(on: On): World & { clock: MockClock } {
   const w: World & { clock: MockClock } = {
     clock, runs: [], tools: [], submits: [], notes: [], logs: [],
     gate: () => gateOn(), poll: () => pollOut(), ack: () => pollOut(), verb: () => ok('{}'),
-    submit: text => ({ text }), sid: SID, preDeny: null, engine: null, fire: null, blocks: [], seen: [], modes: [], mode: () => ok(''),
+    submit: text => ({ text }), sid: SID, preDeny: null, engine: null, fire: null, blocks: [], seen: [], budgetMs: 0, modes: [], mode: () => ok(''),
     setting: () => ok('30\n'), store: new Map(), files: new Map(), tokens: 50_000, compacts: 0, compact: () => ({ messages: [{ role: 'user' as const, text: 'summary', toolUses: [] }] }),
     answer: () => ({ result: 'done' }),
   }
@@ -159,8 +160,9 @@ function world(on: On): World & { clock: MockClock } {
     return STEP_RESULT as never
   })
   for (const name of ['PostToolUse', 'PostToolUseFailure', 'PermissionDenied'] as const) on(`classic.${name}`, () => ({}))
-  on('classic.UserPromptSubmit', (_, e) => {
+  on('classic.UserPromptSubmit', (_, e, next) => {
     w.seen.push(e)
+    w.budgetMs = next.budget.ms
     return {}
   })
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
@@ -2149,11 +2151,19 @@ test('S1: a delivery check past the hook budget (its mode run waits behind a slo
   await start($, w)
   await tick(w) // the gate is known; the message enters (the check passes) and is acked
   expect(acks(w)).toEqual(['--ack=3'])
+  // The kit's budget, not a fixed 10 s: 40 s in a build with no JIT (where `claude plugin test` runs hooks), 10 s otherwise.
+  expect(w.budgetMs).toBeGreaterThan(0)
+  const slowMs = w.budgetMs + 2_000
   const base = w.mode
-  w.mode = stdin => new Promise<Ran>(resolve => setTimeout(() => resolve(base(stdin) as Ran), 12_000))
-  await $.classic.UserPromptSubmit(prompted('default')) // a typed prompt: its mode run starts and takes 12 s
+  let slow = true // only the typed prompt's run is slow; the check's own run, queued behind it, is quick
+  w.mode = stdin => {
+    if (!slow) return base(stdin)
+    slow = false
+    return new Promise<Ran>(resolve => setTimeout(() => resolve(base(stdin) as Ran), slowMs))
+  }
+  await $.classic.UserPromptSubmit(prompted('default')) // a typed prompt: its mode run starts and outlasts the hook budget
   w.poll = () => pollOut({ inbox: [{ seq: 4, text: 'next' }], mode: k.mode })
-  const deadline = Date.now() + 25_000
+  const deadline = Date.now() + slowMs + 10_000
   void tick(w)
   while (w.blocks.length === 0 && Date.now() < deadline) await new Promise(r => setTimeout(r, 100))
   expect(w.blocks).toHaveLength(1)
