@@ -409,35 +409,44 @@ compaction or nothing says what to do with it.
 **Fresh start, compaction or nothing.** All of this applies only while the orch-pane tool `mcp__orch__fresh_when_idle` or
 `mcp__orch__compact_when_idle` is in your tool list (ToolSearch it if deferred); without them (no pane) ignore every `next:` line
 and do none of it.
-- **At a task boundary the fresh start is automatic.** The four boundaries are plan approved, milestone end, task end and task
-  start. orch marks the session at each (`orch set`/`journal`/`end`/`init`) and orch-pane starts it fresh when the turn ends and
-  nothing runs, if the session is big (`fresh_boundary_k`, default 100K tokens; `fresh_boundary` `auto`, `suggest` or `off`). A
-  `next:` line from `orch` (a boundary command, `orch checkpoint`, or `orch return`, which is the idle point after a busy wait)
-  is followed at once: call `fresh_when_idle` (no arguments; with a boundary due it answers `a fresh start is due (<boundary>): end
-  the turn now and spawn nothing`; it also makes sure the pane acts on it), then end the turn, after any reply you owe the user.
-  Spawn nothing and start no work first: the pane swaps only when nothing runs, and wakes you once (not after the task's end).
-  Then run `orch resume <repo>/<slug>` and continue from its packet. A `next:` line saying the user may start fresh (setting
-  `suggest`), and a pane message saying no fresh start was needed: carry on.
+- **You decide, orch-pane carries it out.** orch marks the session at the four boundaries (plan approved, milestone end, task
+  end, task start: `orch set`/`journal`/`end`/`init`) and at a checkpoint (below), and when the session is big (`fresh_boundary_k`,
+  default 100K tokens; `fresh_threshold_k` at a checkpoint; `fresh_boundary` `auto`, `suggest` or `off`) a command that prints a
+  `next:` line (a boundary command, `orch checkpoint`, or `orch return`, which is the idle point after a busy wait) asks you for
+  one recorded decision. Size alone never starts anything: with no decision orch-pane keeps the session as it is. Record it
+  once, after any reply you owe the user (at `ended` the summary comes first):
+  `orch fresh decide clear|clear-cold|compact|keep --reason "<why>" [--saved <files>] [--keep "<text>"]`
+  - `clear`: start fresh now. `--saved` lists every file a resume must re-read (the task files, and any code the next step needs);
+    orch refuses the decision unless re-reading them plus the seed costs at most half the session's tokens (it prints both
+    numbers), so a clear never just moves the tokens into a re-read. Then call `fresh_when_idle` (no arguments; it answers that a clear is
+    decided and to end the turn, and makes sure the pane acts), end the turn and spawn nothing: orch-pane swaps
+    when nothing runs, replaces the conversation by one note from orch (the old one stays resumable with `/resume`) and wakes you
+    once (not after the task's end). Then run `orch resume <repo>/<slug>` and continue from its packet.
+  - `clear-cold`: the same `--saved` rule, but not now. Carry on; when the user types their next prompt and the prompt cache has
+    expired, orch-pane starts fresh and puts that prompt into the new conversation, with the user's messages since your decision
+    quoted. A warm cache lets the prompt through and the decision stays. A cold cache never gets an agent turn or a compaction
+    from this; it does not expire.
+  - `compact`: for useful talk no file holds (a decision, a finding, the user's wording): write what can be written to `notes.md`
+    first, and put what cannot into `--keep` (the task directory, the current step, open decisions); only that text survives. End
+    the turn and spawn nothing: orch-pane compacts once, between turns, with your `--keep` text, and wakes you. Do not re-read what
+    the summary already holds.
+  - `keep`: carry on; the marker is closed.
+  - A decision made later replaces the earlier one; `--reason` is journaled (`fresh_decision`). Setting `suggest` turns a `clear`
+    into an offer to the user (a button and a toast) and nothing else changes; a `next:` line saying so, or a pane message that
+    no fresh start was needed: carry on. `fresh_when_idle` and `compact_when_idle` still answer when called, but at a `next:` line
+    `orch fresh decide` is the way; a pane refusal (it says why) is not retried before the next checkpoint.
 - **Never put a boundary command and `orch spawn` in one Bash call**, and never spawn later in a turn where a boundary command
-  printed a `next:` line (end the turn instead): a spawn is journaled before the Agent call, so ending the turn between them
-  would leave a recorded agent that never ran. With no `next:` line nothing is pending: carry on and spawn as usual.
-- **Inside a milestone you choose, at a checkpoint** and only when no subagent runs and no spawn is in flight. A big session's
-  `orch checkpoint` prints a `next:` line (size at or over `fresh_threshold_k`) asking for the choice:
-  - everything you need is in the task files (`plan.md`, `notes.md`, `status.md`, `log.md`): call `fresh_when_idle` (no
-    arguments); it answers at once. `will start fresh after this turn`: end the turn. The pane replaces the conversation by one
-    note from orch (the old one stays resumable with `/resume`) and wakes you; run `orch resume <repo>/<slug>` and continue from
-    its packet. `will offer the user a fresh start`: carry on, the user decides. `not needed: …` (a small session, or a fresh
-    start already made in this step) or `off`: nothing to do; compact only if the next bullet applies. `busy: …`: nothing
-    changes; carry on.
-  - useful talk is not yet on disk (a decision, a finding, the user's wording): write it to `notes.md` first when it can be, and
-    then it is the first case. Only talk that cannot be written down: call `compact_when_idle` with `instructions` naming what the
-    summary must keep (the task directory, the current step, open decisions), then end the turn: the pane compacts once, between
-    turns, and wakes you.
-  - a small session: do nothing.
+  printed a `next:` line that says to end the turn (end the turn instead): a spawn is journaled before the Agent call, so ending
+  the turn between them would leave a recorded agent that never ran. With no `next:` line nothing is pending: carry on and spawn
+  as usual. After `clear-cold` or `keep` carry on at once; only `clear` and `compact` end the turn.
+- **Inside a milestone, at a checkpoint**, and only when no subagent runs and no spawn is in flight: a big session's `orch checkpoint`
+  (size at or over `fresh_threshold_k`) marks a `checkpoint` and prints the same ask. Choose by what a resume would need: everything
+  is in the task files (`plan.md`, `notes.md`, `status.md`, `log.md`) → `clear` or `clear-cold`; useful talk is not yet on disk →
+  write it to `notes.md` where it can be, then the same; only talk that cannot be written down → `compact`; a small session:
+  nothing is printed, do nothing. With `fresh_checkpoint` `off` only `compact` and `keep` are offered.
 
 Afterwards (a fresh start or a compaction) re-read the state from `orch` (`orch resume`, `orch status --json`, `status.md`,
-`log.md`) and trust that, not memory. A refusal (it says why) is not retried before the next checkpoint. No tool, or a refusal,
-changes nothing: carry on as without it.
+`log.md`) and trust that, not memory. No tool, or a refusal, changes nothing: carry on as without it.
 
 **Message formatting (optional).** orch-ui can redraw your finished replies for the user in a structured layout. All of this
 applies only while `mcp__orch__set_message_format` is in your tool list, loaded or deferred; without it, do none of it. **Mark
@@ -600,7 +609,7 @@ written.** Show its Summary, every decision marked `needs user`, and the impleme
 Before asking: `orch set task_state=awaiting_approval --log "plan ready"`. Add one line to the question:
 if they answer more than about an hour later, a fresh session (`/clear`, then "resume <repo>/<slug>") is
 cheaper than replying here (the prompt cache has expired); orch-pane starts fresh by itself when a resumed big session
-has gone cold; once the plan is approved it also starts the implement loop fresh by itself when this session is big (§ Fresh start, compaction or nothing).
+has gone cold; once the plan is approved, a big session's `next:` line asks you whether to start the implement loop fresh (§ Fresh start, compaction or nothing).
 
 ### 5. Security check — by rule, no question
 
