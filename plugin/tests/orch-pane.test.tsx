@@ -11,7 +11,7 @@ import {
   pageCount, pickCurrent, pickedLabel, staleQuestion, togglePick, isChosen, isMulti, needsHoldRow, openListOf, skipFor,
   COMPACT_TOOL_FULL, COMPACT_WAKE_TEXT, busyReason,
   FRESH_TOOL_FULL, FRESH_WAKE_TEXT, freshMode, lastTalkAt, freshStepKey, lastUserTexts, seedText, NO_FRESH,
-  BOUNDARY_CARRY_ON, boundaryWake, freshThreshold, parseFreshDue,
+  BOUNDARY_CARRY_ON, boundaryWake, freshThreshold, parseFreshDue, freshDueFile, BOUNDARY_NOT_NOW,
   HOLD_TEXT, holdPassThrough, rowTimes, rowsAfter,
   PROMOTE_TEXT, SESSIONS_SHOWN, splitSessions,
   CHANGE_WAKE_TEXT, asksBecause, changeAnswerOf, changeArgv, changeEffects, differs, kindOf, listWindow, navList, paneVisibility, sendPairs,
@@ -5056,11 +5056,12 @@ type FreshEnv = {
 // The pane with a session the fresh-start engine reads: its id, size, surfaces, state, transcript age, messages and `load`.
 // Defaults: a 300K-token terminal session, idle, its transcript two hours old (cold), settings as the CLI's defaults.
 // `marker`: the boundary marker `orch fresh status` reports from the start on.
-async function freshPane($: Engine, on: On, tasks: object[], f: Partial<FreshEnv> & { settings?: Record<string, string>; marker?: Record<string, unknown> } = {}, seed: Record<string, unknown> = {}) {
+async function freshPane($: Engine, on: On, tasks: object[], f: Partial<FreshEnv> & { settings?: Record<string, string>; marker?: Record<string, unknown>; files?: string[] } = {}, seed: Record<string, unknown> = {}) {
   const clock = mock.clock(on, { now: NOW })
   const w = world(on, { exitCode: 0, stdout: output(...tasks), stderr: '' })
   Object.assign(w.fresh, f.settings ?? {})
   if (f.marker !== undefined) w.freshDue = f.marker
+  for (const file of f.files ?? []) w.files.add(file)
   const env: FreshEnv = {
     id: 'sess-A', tokens: 300000, surfaces: ['terminal'], state: 'idle', transcript: talk(2 * 60), rows: FRESH_ROWS, loads: [], loadFails: null, skip: null, ...f,
   }
@@ -5738,6 +5739,53 @@ test('boundary: a clear decided at a checkpoint follows the checkpoint setting a
   expect(env.loads[0]![0]!.text).toContain('First run `orch resume app/build`')
 })
 
+test('boundary: a clear at a checkpoint after a fresh start in the same step is skipped, and a told agent woken once', async ($, on) => {
+  const { env, clock, w, store } = await boundaryPane($, on, [FRESH_TASK], due('checkpoint', { told: true }))
+  store.set(freshStepKey(FRESH_TASK as unknown as StatusTask), 'sess-0')
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(0)
+  expect(doneOf(w)).toEqual([['app/build:checkpoint', '--outcome', 'skipped', '--session', 'sess-A']])
+  expect(w.wakes).toEqual([BOUNDARY_NOT_NOW('not needed: already started fresh in this step')])
+  await endTurn($, clock)
+  expect(w.wakes).toHaveLength(1)
+})
+
+test('boundary: a clear at a checkpoint in a busy session keeps the marker and wakes nobody', async ($, on) => {
+  const { clock, w } = await boundaryPane($, on, [{ ...PROGRAM, this_session: true }], due('checkpoint', { told: true }))
+  await endTurn($, clock)
+  expect(doneOf(w)).toEqual([])
+  expect(w.wakes).toEqual([])
+  expect(w.freshDue).not.toBeNull()
+})
+
+test('boundary, suggest: a clear-cold becomes the offer at the turn end, closed as offered, no wake; the next prompt is not held', async ($, on) => {
+  const { env, clock, ui, w } = await boundaryPane($, on, [FRESH_TASK], due('milestone-end', { milestone: 2, told: true, decision: decided('clear-cold') }), { settings: { fresh_boundary: 'suggest' } })
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(0)
+  expect(await buttonText(ui, 'fresh-start')).toBe('Start fresh with my last messages')
+  expect(doneOf(w)).toEqual([['app/build:milestone-end', '--outcome', 'offered', '--session', 'sess-A']])
+  expect(w.wakes).toEqual([])
+  const runs = w.freshCli.length
+  expect(await typed($, 'go on')).toMatchObject({ text: 'go on' })
+  await clock.settle()
+  expect(w.freshCli.length).toBe(runs)
+  expect(env.loads).toHaveLength(0)
+})
+
+test('boundary: a clear-cold whose fresh start the setting turned off is closed at the turn end, with no wake', async ($, on) => {
+  const { clock, w } = await boundaryPane($, on, [FRESH_TASK], due('approved', { decision: decided('clear-cold') }), { settings: { fresh_boundary: 'off' } })
+  await endTurn($, clock)
+  expect(doneOf(w)).toEqual([['app/build:approved', '--outcome', 'skipped', '--session', 'sess-A']])
+  expect(w.wakes).toEqual([])
+})
+
+test('boundary: a clear-cold that would be offered while the task waits at a gate is kept', async ($, on) => {
+  const { clock, w } = await boundaryPane($, on, [{ ...FRESH_TASK, state: 'awaiting_approval' }], due('approved', { decision: decided('clear-cold') }), { surfaces: ['desktop'] })
+  await endTurn($, clock)
+  expect(doneOf(w)).toEqual([])
+  expect(w.freshDue).not.toBeNull()
+})
+
 test('boundary: the fresh_when_idle tool says what to do with an undecided marker, and that clear-cold waits', async ($, on) => {
   const { env, clock, w } = await boundaryPane($, on, [OTHER], due('started', { decision: undefined }))
   w.paneOpen = false
@@ -5745,7 +5793,10 @@ test('boundary: the fresh_when_idle tool says what to do with an undecided marke
   expect(answer).toContain('a decision is due (started)')
   expect(answer).toContain('orch fresh decide')
   w.freshDue = due('started', { decision: decided('clear-cold') })
-  expect(await askFresh($)).toBe('clear-cold is decided: orch-pane starts fresh on the user\'s next prompt once the prompt cache has expired; carry on.')
+  const cold = await askFresh($)
+  expect(cold).toContain('clear-cold is decided (started): orch-pane starts fresh on the user\'s next prompt once the prompt cache has expired.')
+  expect(cold).toContain('record that with `orch fresh decide clear|compact|keep')         // a new decision replaces it (not silenced)
+  expect(cold).toContain('else carry on.')
   w.freshDue = due('started', { decision: decided('compact', { keep: 'k', saved: [] }) })
   expect(await askFresh($)).toBe('a compact is decided (started): end the turn now and spawn nothing; orch-pane acts on it when the turn ends.')
   expect(env.loads).toHaveLength(0)
@@ -5960,6 +6011,21 @@ test('clear-cold: a hook that fails before its answer lets the prompt through on
   await clock.settle()
   expect(sentOf(w, 'still goes')).toHaveLength(1)
   expect(env.loads).toHaveLength(0)
+})
+
+test('clear-cold after a restart: a task that ended is in no status read, yet the marker file makes the start read it and hold the prompt', async ($, on) => {
+  const file = freshDueFile({ home: '/home/u', sid: 'sess-A' })
+  expect(file).toBe('/home/u/.claude/orch-data/sessions/fresh-due/sess-A.json')
+  expect(freshDueFile({ home: '/h', dir: '/scratch/tasks', sid: 's' })).toBe('/scratch/tasks/.sessions/fresh-due/s.json')
+  expect(freshDueFile({ home: '/h', data: 'C:\\data', dir: '/x', sid: 's' })).toBe('C:/data/sessions/fresh-due/s.json')
+  const { clock, w, env } = await freshPane($, on, [OTHER], { marker: due('ended', { decision: decided('clear-cold') }), settings: { fresh_resume: 'off' }, files: [file] })
+  await clock.settle()
+  expect(freshCalls(w, 'status')).toHaveLength(1)
+  expect(await typed($, 'after the restart')).toEqual({ drop: HOLD_TEXT('app/build') })
+  await clock.settle()
+  expect(env.loads).toHaveLength(1)
+  expect(env.loads[0]![0]!.text).toContain('The task app/build ended')
+  expect(sentOf(w, 'after the restart')).toHaveLength(1)
 })
 
 test('clear-cold: a load that throws is a refused swap: the prompt goes back once', async ($, on) => {

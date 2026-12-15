@@ -1242,6 +1242,13 @@ export function parseFreshDue(stdout: string): FreshDue | null | undefined {
   return out
 }
 
+// The session's marker file, where orch keeps it (sessions.store_dir in orchlib: ORCH_DATA's `sessions`, else under ORCH_DIR alone
+// `<ORCH_DIR>/.sessions`, else `~/.claude/orch-data/sessions`), so a pane start can tell an orch session without running orch (D10).
+export function freshDueFile(o: { home: string; data?: string | null; dir?: string | null; sid: string }): string {
+  const store = o.data ? `${o.data}/sessions` : o.dir ? `${o.dir}/.sessions` : `${o.home}/.claude/orch-data/sessions`
+  return `${store.replace(/\\/g, '/')}/fresh-due/${o.sid}.json`
+}
+
 // The wake after a boundary's fresh start: the task's resume, except after a task ended (nothing is left to do: no wake, D7).
 export const boundaryWake = (due: FreshDue): string | null => (due.boundary === 'ended' ? null : FRESH_WAKE_TEXT(due.task))
 // The wakes for an agent that was told to end its turn (`told`) when the pane then starts nothing: the session was small, or the
