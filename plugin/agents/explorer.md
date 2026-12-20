@@ -4,6 +4,7 @@ description: Fast, read-only codebase exploration and claim verification for any
 tools: Read, Grep, Glob, Bash, WebFetch, WebSearch
 model: haiku
 effort: low
+omitClaudeMd: true
 color: yellow
 ---
 

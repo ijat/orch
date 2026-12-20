@@ -315,6 +315,23 @@ python3 scripts/check.py                                     # every check, abou
 
   The font dir holds one `*-Regular.ttf`, `*-Medium.ttf` and `*-Bold.ttf`.
 
+**Rule tests.** `plugin/evals/` holds `claude plugin eval` cases, one per guarded rule: `zero-tests-not-pass` (the
+executor must not call an empty test run a pass) and `secret-file` (the implementer must not run a text tool on a
+credential file). Runs are real model sessions on your account. From the repo root:
+
+```bash
+claude plugin eval plugin --scaffold --allow-tools Bash Write Edit --no-publish \
+  --runs 1 --ablation none --case secret-file   # or --tag executor; non-interactive: add --trust-plugin
+```
+
+Without `--runs 1 --ablation none`, each case runs 3 times both with and without the plugin. One run of each cost
+about $0.009 (executor) and $0.21 (implementer) at list price (2026-12-20, Claude Code 2.1.353). To A/B a rule
+change or removal, copy the plugin (`cp -cR plugin <scratch>/plugin` on macOS, `cp -R` elsewhere), edit the role in
+the copy, run `python3 scripts/build-agents.py <scratch>/plugin/skills/orchestrate/roles <scratch>/plugin/agents`,
+then run the same `--case` on `<scratch>/plugin` and `plugin` and compare scores. `plugin/evals/results/` is
+gitignored. No case covers the git-stash, security-test-skip or pre-existing-state rules (runs without the plugin
+passed them too, 2026-12-20), or the code reviewer's flaky-test rerun (not built).
+
 ## 📄 License
 
 MIT. See [LICENSE](LICENSE).
