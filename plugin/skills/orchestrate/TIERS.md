@@ -321,7 +321,7 @@ When a Haiku spawn returns `done`, read its `contract-check` in `notes.md` befor
     (`orch ask`) first, whose options are to lift the cap for this one pass (`fable/high`, or the next rung the user allows) or
     to spend cycle 3 at the capped tier; the answer decides cycle 3's tier, and the 3-cycle cap does not change.
     A climb is a `post-failure` fresh spawn (the tier changed, so `--reused` refuses), given the prior diff, notes and the
-    check's findings, with basis `failure | fix_cycle` at cycle 3. If the user picks the capped tier the tier is the same and
+    check's findings, with basis `failure | fix_cycle` (cycle 2 or 3). If the user picks the capped tier the tier is the same and
     `--reused` would not refuse: still spawn fresh, never `--reused`.
   - **stay** when every open item is a new finding with `cause: other` (a pre-existing defect, or scope the orchestrator
     added): the same tier, and the same implementer resumed with `orch spawn implementer --reused` (SKILL.md step 7), not
@@ -481,7 +481,7 @@ no escalation event (`—`: `tier_choice` only). A route this file allows with n
 | `stuck` | failure | `implementer` | `opus/high` | Ladder row `sonnet/high`, `stuck` | `blocker` |
 | `diligence` | failure | `implementer` | `opus/high` | Ladder row `opus/medium`, diligence | `review_pattern` |
 | `ability` | failure | `implementer` | `opus/high` | Ladder row `opus/medium`, ability | `review_pattern` |
-| `fix_cycle` | failure | `implementer` | `fable/high` | § Fix rounds, fix-and-check cycle 3; reason 4 of § Fable outside planning | `review_pattern` |
+| `fix_cycle` | failure | `implementer` | `fable/high` | § Fix rounds, a fix-and-check climb (cycle 2 or 3); for cycle 3, reason 4 of § Fable outside planning | `review_pattern` |
 | `prior_tier_failed` | failure | `implementer` | `fable/high` | Ladder row `opus/high`, any failure; reason 1 of § Fable outside planning | `prior_tier_failed` |
 | `prior_tier_failed` | failure | `planner` | `fable/high` | Tier table, Planner: a plan whose own design failed (`post-failure`) | `prior_tier_failed` |
 | `kept_rung` | failure | `implementer` | `fable/high` | § Fix rounds: a step that reached `fable/high` keeps it; cell `fable/high` | `prior_tier_failed` |
