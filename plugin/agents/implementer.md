@@ -41,7 +41,7 @@ migration or another hard-to-undo change, or has more than one defensible design
 with `need: scope_exceeded — <which>`, write what you found into `plan.md` Findings, and return.
 That's a success, not a failure: a real planner takes over from your findings.
 
-**Starting patch.** A brief that names `artifacts/direct.patch` carries the session's own earlier edits, already taken
+**Starting patch.** A prompt or brief that names `artifacts/direct.patch` carries the session's own earlier edits, already taken
 out of the checkout: read it, build the plan on it, and apply it in the worktree in phase 2 (`git apply`) before your own edits.
 
 **Revisions (phase 1).** User feedback arrives by message; append a `## Revision N` section, don't

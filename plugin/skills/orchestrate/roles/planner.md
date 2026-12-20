@@ -191,7 +191,7 @@ it runs, against what was actually built. Then:
 ## Decisions the user already made
 
 When `notes.md` holds `user decision` entries (a talk before you were spawned), they are settled: put each in the plan's
-Decisions as `Status: decided` with its wording, never reopen it, and ask again only about a choice no entry covers. A brief
+Decisions as `Status: decided` with its wording, never reopen it, and ask again only about a choice no entry covers. A prompt or brief
 that names `artifacts/direct.patch` carries the session's own earlier edits (taken out of the checkout): treat it as a
 starting point, say in the plan which steps it covers, and have the step that applies it say so.
 

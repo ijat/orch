@@ -76,7 +76,7 @@ Two optional steps make it work better:
 Without it, orch can't tell how close you are to the limit, so it runs slower the whole time and can't pause
 or resume on its own.
 
-**2. Let Claude offer it.** Nothing to install: orch's rules (offer orch for bigger tasks, pick up pending work when
+**2. Let Claude pick the route.** Nothing to install: orch's rules (pick the route for each piece of work, pick up pending work when
 you say "resume") are added to every session when it starts, so `~/.claude/CLAUDE.md` stays yours. To have them in
 your file instead, switch the setting and write the block:
 

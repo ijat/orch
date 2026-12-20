@@ -352,7 +352,7 @@ class TestRouteStats(Base):
     def test_large_routes_file_is_counted(self):
         self.init(slug="a")
         rec = json.dumps({"ts": DEFAULT_NOW, "session": None, "cwd": "/x" * 40, "route": "direct", "why": "w" * 100}) + "\n"
-        with open(os.path.join(self.root, "routes.jsonl"), "w") as fh:
+        with open(os.path.join(self.root, "routes.jsonl"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write(rec * 6000)
         self.assertGreater(os.path.getsize(os.path.join(self.root, "routes.jsonl")), 1048576)
         self.assertEqual(self.line(self.stats()), "routes: direct 6000  raised from direct 0  lite->standard switches 0")
@@ -362,7 +362,7 @@ class TestRouteStats(Base):
         self.init(slug="a")
         self.ok("route", "direct", "--why", "x")
         self.ok("route", "direct", "--why", "y")
-        with open(os.path.join(self.root, "routes.jsonl"), "a") as fh:
+        with open(os.path.join(self.root, "routes.jsonl"), "a", encoding="utf-8", newline="\n") as fh:
             fh.write("{broken\n\n42\n")
         self.assertEqual(self.line(self.stats()), "routes: direct 2  raised from direct 0  lite->standard switches 0")
         self.assertIn("2 malformed line(s)", self.err)

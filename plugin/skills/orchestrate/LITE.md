@@ -19,7 +19,7 @@ than a handful of files and still merged. The user may force lite anyway — jou
 - **Step 3:** `orch init … --mode lite --why "<why>"` (`mode: lite`, planner row `n/a (lite)`, `task_start` mode `"lite"`).
 - **Step 4:** after the pre-plan `orch:graph` call, spawn the lite agent (`orch spawn` does not look for a brief on a lite task's
   implementer: phase 1 has no plan to brief, phase 2 and its fix rounds are sent by message) (`description`: `orch-implementer-<model>[<effort>] lite: <task>`)
-  in **phase 1** (a task raised from direct: name `artifacts/direct.patch` in the brief's `--extra` as its starting point): read-only on the repo, writes a lite `plan.md` (see the role file) and returns; you
+  in **phase 1** (a task raised from direct: name `artifacts/direct.patch` in the spawn prompt as its starting point): read-only on the repo, writes a lite `plan.md` (see the role file) and returns; you
   `orch plan-check --lite` it and set `task_state: awaiting_approval`. Gate it exactly as a standard
   plan. Revisions go back to the same agent via `SendMessage`.
 - **Step 5:** if the lite plan names a sensitive area after all, switch to standard (below).
