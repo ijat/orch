@@ -29,6 +29,7 @@ LINE_CUT = 200                 # characters kept of a grep line (its text part, 
 GREP_SHOWN = 150               # lines shown in all
 PER_FILE = 10                  # lines shown per file
 OMITTED_NAMES = 40             # names listed after "more files not shown"
+FILE_LIST_CHARS = 1000         # the file list line of a cut grep view
 PARSE_FLOOR = 0.9              # share of lines that must carry a path to group
 GREP_TOOLS = ("grep", "egrep", "fgrep", "rg")
 # flags after which the output is not a list of matching lines (counts, file names, JSON, help, nothing), or is laid out
@@ -465,6 +466,22 @@ def _kb(size):
     return "%.1fKB" % (size / 1024.0)       # as Claude Code writes sizes in its own notice
 
 
+def _file_list(entries):
+    """One line naming the files of a cut grep output with their line counts (`+`: may go on past the cut), at most
+    FILE_LIST_CHARS characters; shortened, it ends `\u2026 and N more files`."""
+    parts = ["%s (%d%s)" % e for e in entries]
+    line = "files: " + ", ".join(parts)
+    if len(line) <= FILE_LIST_CHARS:
+        return line
+    kept = []
+    for part in parts:
+        rest = len(parts) - len(kept) - 1
+        if len("files: " + ", ".join(kept + [part]) + ", \u2026 and %d more files" % rest) > FILE_LIST_CHARS:
+            break
+        kept.append(part)
+    return "files: " + "".join(k + ", " for k in kept) + "\u2026 and %d more files" % (len(parts) - len(kept))
+
+
 def compact_grep(stdout, prefixes=(), cut=None, context=True):
     """The shortened text for a grep's stdout, or None when it is not shorter. `cut`: the size in bytes of the whole
     output when Claude Code passed only its start (persistedOutputSize). It then shows the view inside its own notice,
@@ -494,9 +511,11 @@ def compact_grep(stdout, prefixes=(), cut=None, context=True):
     if cut:
         part = ("Claude Code passed it only the first %s%s, so these counts cover that part: "
                 % (_kb(len(stdout.encode("utf-8", "replace"))), " of %s" % _kb(cut) if type(cut) is int else ""))
-        original = "whole output: the file saved above (Read it with offset/limit), or narrow the command"
+        original = ("whole output: the file saved above (Read it with offset/limit); better, narrow the command first "
+                    "(a path, a tighter pattern)")
     else:
-        original = "original: run the same command with ORCH_RAW=1 in front, or narrow it"
+        original = ("to see more: narrow the command first (a path, a tighter pattern); when every line is needed, run "
+                    "the same command with ORCH_RAW=1 in front")
     if with_path / float(len(body)) >= PARSE_FLOOR:
         groups, order, open_file = {}, [], None
         for line, p in zip(body, parsed):
@@ -527,9 +546,11 @@ def compact_grep(stdout, prefixes=(), cut=None, context=True):
             if len(rest) > OMITTED_NAMES:
                 out.append("\u2026 and %d more files" % (len(rest) - OMITTED_NAMES))
         if cut:
-            head = ("[orch view: grep output compacted by the orch plugin; %s%d lines in %d files \u2192 %d shown, and a count "
-                    "marked + may go on past the cut; lines cut at %d characters, at most %d per file; %s (setting "
-                    "compact_grep)]" % (part, total, len(order), shown, LINE_CUT, PER_FILE, original))
+            head = ("[orch view: grep output compacted by the orch plugin; %s%d lines in %d files; the preview below may "
+                    "hold only the first rows (at most %d per file, %d in all), and a count marked + may go on past the "
+                    "cut; lines cut at %d characters; %s (setting compact_grep)]"
+                    % (part, total, len(order), PER_FILE, GREP_SHOWN, LINE_CUT, original))
+            out.insert(0, _file_list([(path, len(groups[path]), more(path)) for path in order]))
         else:
             head = ("[orch view: grep output compacted by the orch plugin; %d lines in %d files (%d characters) \u2192 %d "
                     "shown; lines cut at %d characters, at most %d per file; %s (setting compact_grep)]"
@@ -540,8 +561,9 @@ def compact_grep(stdout, prefixes=(), cut=None, context=True):
         if len(lines) > shown:
             out.append("\u2026 %d more lines not shown" % (len(lines) - shown))
         if cut:
-            head = ("[orch view: grep output compacted by the orch plugin; %s%d lines \u2192 %d shown; lines cut at %d "
-                    "characters; %s (setting compact_grep)]" % (part, len(lines), shown, LINE_CUT, original))
+            head = ("[orch view: grep output compacted by the orch plugin; %s%d lines; the preview below may hold only the "
+                    "first %d rows; lines cut at %d characters; %s (setting compact_grep)]"
+                    % (part, len(lines), GREP_SHOWN, LINE_CUT, original))
         else:
             head = ("[orch view: grep output compacted by the orch plugin; %d lines (%d characters) \u2192 %d shown; "
                     "lines cut at %d characters; %s (setting compact_grep)]" % (len(lines), chars, shown, LINE_CUT, original))

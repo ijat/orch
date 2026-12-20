@@ -38,19 +38,37 @@ enough (`orch plan --section <name>` or `--step <id>`), and say what was missing
    `${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/templates/review-visual.md` to `visual-s<step>-<N>.md` in the task dir (in
    a program, the milestone's dir) and fill
    **Spec**: the items, the reference for each, the form decision, and acceptance in terms the
-   implementer can check without you where possible (a measurement, a reference match). Message the
-   implementer one line: `spec N: <path>`. Then set your row `waiting` (note: `waiting: batch N`) and
-   end your turn; you are woken by message. `waiting` is not a return.
+   implementer can check without you where possible (a measurement, a reference match). Write the signal
+   line (below), then message the implementer one line: `spec N: <path>`. Then wait (below).
 2. **Review.** On `batch N ready: <dir>`, read the batch's gate digest first; a batch whose numeric
    gates did not pass goes straight back unreviewed. Look at the crops of **changed items only**,
-   each beside its reference. Append a **Round R verdicts** section. Message: `verdicts N: <path>`.
+   each beside its reference. Append a **Round R verdicts** section, write the signal line `verdicts N`,
+   then message: `verdicts N: <path>`.
 3. **Redo rounds.** At most **2** redo rounds per item. Still wrong after round 2: record both
    variants in the batch file and either pick the better one yourself (inside recorded decisions)
    or escalate as above. Never a third round.
 4. **Stuck.** On `stuck: <pointer>` from the implementer (a numeric gate failed 3× on one item):
-   change the spec inside recorded decisions and message `spec N: <path>`, or set `blocked` with
+   change the spec inside recorded decisions, write the signal line `spec N` and message `spec N: <path>`, or set `blocked` with
    `need: stuck — <item>` and return. A stuck counts as one of that item's 2 redo rounds.
 5. **Done.** Set your row `done` only when every item of the step is accepted, picked or escalated.
+
+**Signal lines.** Every hand-over to the implementer gets one line at the end of the batch file, written
+before the `SendMessage`: `printf '\nsignal director: <what> <N>\n' >> <batch file>`, with `<what>` `spec` or
+`verdicts` (the template says how a signal line looks); `<N>` is the batch number, also on a redo round.
+
+**Waiting.** When nothing is due from you: set your row `waiting` (note: `waiting: batch N`), start this
+with Bash `run_in_background`, then end your turn (only a background job holds the turn; a message can
+wake you but does not hold it):
+
+`until [ "$(cat <dir>/visual-s<S>-*.md 2>/dev/null | grep -c '^signal implementer:')" -gt <K> ]; do sleep 15; done`
+
+`<dir>` is the folder of the batch files, `<S>` the plan step, `<K>` the number of implementer signals
+(`ready N`, `stuck N`) of this step you have already acted on: 0 at the start. A replacement director reads
+the batch files first and sets `<K>` to the implementer signals that already have a later signal of yours in
+the same file (`verdicts` after a `ready`, `spec` after a `stuck`); an unanswered `ready` or `stuck` is never
+counted, so the wait ends on it at once. The wait ends on any hand-over, `stuck` included, and cannot fire
+on an old one. A wake for a signal you already handled
+needs no action beyond waiting again when something is still due. `waiting` is not a return.
 
 Batches may overlap: the implementer can be on N+1 while you review N. If your redo on N touches a
 shared parameter that N+1 also uses, say so in the verdict — the implementer then re-checks N+1.
@@ -168,7 +186,7 @@ These apply to every `orch:*` role. Where your own sections are stricter, they w
   foreground with `until <check>; do sleep 5; done` (`timeout: 600000`). A longer one: run it with Bash
   `run_in_background`, or, if the harness did not start it (`nohup`, `&`, ssh, another tool's process), run
   `until <check>; do sleep 15; done` that way (a background `orch:executor` also holds). Then end your turn: the exit
-  notice wakes you (so does a message you wait for). Log one line when you start a long wait (`waiting on <job> until
+  notice wakes you (a message can also wake you, but only a background job holds the turn). Log one line when you start a long wait (`waiting on <job> until
   <check>`). Never deliver your report or set a final row while a job you need runs; if `[handback-send-enforce]`
   demands it then, start the background wait and end your turn instead. A `Monitor` only goes beside one of these, on a
   real process or log, filtered to what you would act on (success and failure lines) so it ends with the job. Never a

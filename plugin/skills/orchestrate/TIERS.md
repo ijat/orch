@@ -5,7 +5,7 @@ The ladders in `SKILL.md` are the normal path; this file is how to leave them, o
 them to start, with the trade-offs said out loud. Every implementer spawn (plan step, fix round,
 pilot, lite task) is routed with **§ Implementer routing** below.
 
-## The models (facts from the Claude API model pages, cached 2026-11-04; Fable row from the pricing and model docs, 2026-11-12)
+## The models (facts from the Claude API model pages, cached 2026-12-20; the refusal lists (Notes row, § Limitations) last checked 2026-11-04; Fable row from the pricing and model docs, 2026-11-12)
 
 Which model each alias resolves to is read from real transcripts (`role-cost.py`), not assumed.
 Keep the aliases in the agent files and spawn parameters (never pinned IDs) so each role
@@ -89,7 +89,7 @@ Weigh these for every non-default choice:
 - **Cost:** check `orch usage` first. At `WARN` stay on or below the default tier
   unless a higher one is already earned. A Fable spawn needs no user notice or approval; its `tier_choice`
   journal line, with the reason, is the record.
-- **Limitations:** safety classifiers can refuse security-adjacent work (Sonnet 5.5 has the widest
+- **Limitations** (refusal lists last checked 2026-11-04): safety classifiers can refuse security-adjacent work (Sonnet 5.5 has the widest
   set of categories), and Haiku has no fallback when it refuses. Opus 5.5 refuses in fewer
   categories than Sonnet 5.5, so it is the safer choice for security tooling. Context is 1M on every model, so it never
   decides the choice.

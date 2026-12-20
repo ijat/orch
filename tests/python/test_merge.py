@@ -24,7 +24,7 @@ from orchlib.paths import OrchError, is_link, link_dir  # noqa: E402
 T = "myapp/add-login"
 # the test's own list (merge.FORBIDDEN is checked against it, not the other way round)
 NEVER = ("push", "--force", "-D", "reset", "checkout", "clean", "--ff-only")
-READ_ONLY = ("rev-parse", "symbolic-ref", "status", "merge-base", "check-ref-format", "rev-list", "diff")
+READ_ONLY = ("rev-parse", "symbolic-ref", "status", "merge-base", "check-ref-format", "rev-list", "diff", "cat-file")
 
 
 def rd(path, mode="r"):
@@ -855,6 +855,182 @@ class TestReviewAndGate(GitBase):
         with open(os.path.join(self.d, "journal.jsonl"), "a", encoding="utf-8", newline="\n") as fh:
             fh.write("[1, 2]\n")
         self.refuse_merge("unreadable")
+
+
+class TestBaseRed(GitBase):
+    """Verdict base_red: the gate fails, but every failure is named, also red on the current base tip, and in a file the
+    branch did not touch."""
+    X = "test_x.py: TestA.test_one"
+    Y = "test_y.py: TestB.test_two"
+
+    def red_setup(self):
+        self.setup_task()
+        self.commit(self.repo, "test_x.py", "x\n")
+        self.commit(self.repo, "test_y.py", "y\n")
+        self.git(self.wt, "merge", "-q", "--no-edit", "main")           # the branch holds the base tip
+        self.commit(self.wt, "feature2.txt", "more\n")
+
+    def red_args(self, failures, base_failures=None, sha=None, base_sha=None, verdict="base_red"):
+        args = ["journal", "final_gate", "verdict=%s" % verdict, "sha=%s" % (sha or self.tip()), "command=make test",
+                "failures:=%s" % json.dumps(failures),
+                "base_failures:=%s" % json.dumps(failures if base_failures is None else base_failures)]
+        if base_sha != "":
+            args.append("base_sha=%s" % (base_sha or self.tip("main")))
+        return args
+
+    def red(self, failures, **kw):
+        self.cmd_ok(*self.red_args(failures, **kw))
+
+    def jlines(self):
+        return len(rd(os.path.join(self.d, "journal.jsonl")).splitlines())
+
+    def test_accepted_when_every_failure_is_red_on_the_current_base(self):
+        self.red_setup()
+        self.red([self.X, self.Y], base_failures=[self.Y, self.X, "test_x.py: TestA.other"])
+        self.review()
+        rec = self.kinds("final_gate")[-1]
+        self.assertEqual((rec["verdict"], rec["base_sha"]), ("base_red", self.tip("main")))
+        out, _ = self.merge_ok("--check", "--recheck-ok")
+        self.assertIn("red on main too at %s: 2 failure(s), none new" % self.tip("main")[:9], out)
+        self.merge_ok()
+
+    def test_the_base_sha_is_stored_in_full(self):
+        self.red_setup()
+        self.red([self.X], base_sha=self.tip("main")[:10])
+        self.assertEqual(self.kinds("final_gate")[-1]["base_sha"], self.tip("main"))
+
+    def test_a_new_failure_refuses(self):
+        self.red_setup()
+        self.red([self.X, self.Y], base_failures=[self.X])
+        self.review()
+        err = self.refuse_merge("final gate", "not red on main", self.Y)
+        self.assertNotIn(self.X + ";", err)
+
+    def test_a_same_file_other_test_is_new(self):
+        self.red_setup()
+        self.red([self.X, "test_x.py: TestA.brand_new"], base_failures=[self.X])
+        self.review()
+        self.refuse_merge("final gate", "TestA.brand_new")
+
+    def test_base_moved_refuses(self):
+        self.red_setup()
+        self.red([self.X])
+        self.review()
+        self.commit(self.repo, "b.txt", "base moved\n")
+        self.refuse_merge("final gate", "base_red proof ran on main %s" % self.git(self.repo, "rev-parse", "HEAD~1")[:9])
+
+    def test_a_failing_file_changed_on_the_branch_refuses(self):
+        self.red_setup()
+        self.commit(self.wt, "test_x.py", "changed\n")
+        self.red([self.X, self.Y])
+        self.review()
+        err = self.refuse_merge("final gate", "test_x.py changed on the branch")
+        self.assertNotIn("test_y.py changed", err)
+
+    def test_a_renamed_or_deleted_file_counts_as_changed(self):
+        self.red_setup()
+        self.git(self.wt, "mv", "test_x.py", "test_z.py")
+        self.git(self.wt, "rm", "-q", "test_y.py")
+        self.git(self.wt, "commit", "-q", "-m", "move and delete")
+        self.red([self.X, self.Y])
+        self.review()
+        self.refuse_merge("final gate", "test_x.py changed on the branch", "test_y.py changed on the branch")
+
+    def test_a_path_absent_on_base_refuses(self):
+        self.red_setup()
+        for path, why in (("nope.py", "does not exist on main"), ("feature2.txt", "does not exist on main"),
+                          ("../a.txt", "repo-relative"), ("/etc/hosts", "repo-relative"), ("tests", "does not exist on main")):
+            self.red(["%s: Case" % path])
+            self.review()
+            self.refuse_merge("final gate", why)
+
+    def test_empty_and_malformed_lists_are_refused_at_journal_time(self):
+        self.red_setup()
+        n = self.jlines()
+        bad = [([], None), ([self.X], []), (["nocolon"], None), ([": name"], None), (["a.py: "], None), (["a.py:name"], None),
+               ([self.X, 3], None), ([self.X], ["nocolon"])]
+        for failures, base_failures in bad:
+            rc, _, err = self.cmd(*self.red_args(failures, base_failures))
+            self.assertEqual(rc, 1, (failures, base_failures, err))
+        for missing in ("failures", "base_failures"):
+            args = [a for a in self.red_args([self.X]) if not a.startswith(missing + ":=")]
+            self.assertEqual(self.cmd(*args)[0], 1, missing)
+        args = [a.replace("failures:=", "failures=") if a.startswith("failures:=") else a for a in self.red_args([self.X])]
+        self.assertEqual(self.cmd(*args)[0], 1)
+        self.assertEqual(self.cmd(*self.red_args([self.X], base_sha=""))[0], 1)
+        self.assertEqual(self.cmd(*self.red_args([self.X], base_sha="0" * 40))[0], 1)
+        self.assertEqual(self.cmd(*self.red_args([self.X], base_sha="zz"))[0], 1)
+        self.assertEqual(self.jlines(), n)
+
+    def test_other_verdicts_do_not_look_at_the_extra_keys(self):
+        self.red_setup()
+        self.cmd_ok(*self.red_args([], verdict="fail", base_sha=""))
+        self.assertEqual(self.kinds("final_gate")[-1]["verdict"], "fail")
+
+    def hand(self, **kw):
+        rec = {"ts": "2026-12-20T10:00Z", "repo": "myapp", "task": "add-login", "kind": "final_gate",
+               "verdict": "base_red", "sha": self.tip(), "command": "make", "base_sha": self.tip("main"),
+               "failures": [self.X], "base_failures": [self.X]}
+        rec.update(kw)
+        self.raw_journal({k: v for k, v in rec.items() if v is not None})
+
+    def test_hand_written_lines_fail_closed(self):
+        self.red_setup()
+        self.review()
+        for kw in (dict(base_sha=None), dict(base_sha="abc"), dict(base_sha=12), dict(failures=None), dict(failures=[]),
+                   dict(failures="x"), dict(base_failures=None), dict(base_failures=[self.Y]),
+                   dict(failures=[self.X, 5]), dict(failures=["bad"], base_failures=["bad"])):
+            self.hand(**kw)
+            self.refuse_merge("final gate")
+        self.hand()
+        self.merge_ok("--check", "--recheck-ok")
+
+    def test_a_hand_line_without_base_sha_names_the_reason(self):
+        self.red_setup()
+        self.review()
+        self.hand(base_sha=None)
+        self.refuse_merge("final gate", "no full base_sha")
+
+    def test_a_git_error_refuses(self):
+        self.red_setup()
+        self.red([self.X])
+        self.review()
+        self.before_call(lambda a: a[3:5] == ["cat-file", "-t"], lambda a: merge.Res(128, "", "fatal: boom"))
+        self.refuse_merge("final gate", "does not exist on main")
+        self.hooks = []
+        self.before_call(lambda a: "--no-renames" in a and a[3] == "diff", lambda a: merge.Res(128, "", "fatal: boom"))
+        self.refuse_merge("final gate", "git diff", "failed")
+
+    def test_the_latest_gate_line_decides(self):
+        self.red_setup()
+        self.red([self.X])
+        self.review()
+        self.cmd_ok("journal", "final_gate", "verdict=fail", "sha=%s" % self.tip(), "command=make")
+        self.refuse_merge("final gate", "verdict is 'fail'")
+        self.red([self.X])
+        self.merge_ok("--check", "--recheck-ok")
+
+    def test_a_docs_only_commit_after_the_line_keeps_it(self):
+        self.red_setup()
+        self.red([self.X])
+        self.review(rnd=1)
+        os.makedirs(os.path.join(self.wt, "docs"))
+        self.commit(self.wt, "docs/guide.md", "text\n")
+        self.commit(self.wt, "STATE.md", "state\n")
+        self.refuse_merge("code review")
+        self.review(rnd=1, check=True)
+        out, _ = self.merge_ok("--check", "--recheck-ok")
+        self.assertIn("none new", out)
+        self.assertIn("docs-only since", out)
+        self.assertIn("gate at ", out)                    # a red gate is not called a pass
+        self.assertNotIn("pass at", out)
+
+    def test_a_code_commit_after_the_line_stales_it(self):
+        self.red_setup()
+        self.red([self.X])
+        self.commit(self.wt, "more.txt", "x\n")
+        self.review()
+        self.refuse_merge("final gate", "gate ran on")
 
 
 class TestSecurityCondition(GitBase):

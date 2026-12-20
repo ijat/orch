@@ -193,7 +193,7 @@ These apply to every `orch:*` role. Where your own sections are stricter, they w
   foreground with `until <check>; do sleep 5; done` (`timeout: 600000`). A longer one: run it with Bash
   `run_in_background`, or, if the harness did not start it (`nohup`, `&`, ssh, another tool's process), run
   `until <check>; do sleep 15; done` that way (a background `orch:executor` also holds). Then end your turn: the exit
-  notice wakes you (so does a message you wait for). Log one line when you start a long wait (`waiting on <job> until
+  notice wakes you (a message can also wake you, but only a background job holds the turn). Log one line when you start a long wait (`waiting on <job> until
   <check>`). Never deliver your report or set a final row while a job you need runs; if `[handback-send-enforce]`
   demands it then, start the background wait and end your turn instead. A `Monitor` only goes beside one of these, on a
   real process or log, filtered to what you would act on (success and failure lines) so it ends with the job. Never a

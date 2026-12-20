@@ -8,7 +8,7 @@ has no name parameter; in the `--extra` file of its `orch brief`, or by `SendMes
 role files); you relay only if one returns `blocked` with `need: … unreachable`. Either ends its turn
 while it waits for the other, so completion notices arrive mid-loop. **A return whose `status.md` row
 reads `waiting` is not a finish:** no `orch return` (it refuses a non-final row), don't advance, keep the
-wait armed. The pair is done when the implementer's row is `done` for the step; then read the batch
+wait armed (a `waiting` row, even with a message sent, is still not a finish). The pair is done when the implementer's row is `done` for the step; then read the batch
 files' verdict lines, not the crops. **Whenever you replace the implementer** (after the pilot, three
 strikes, a check-in stop, an escalation, a usage re-spawn; `orch brief implement` again first when the old one returned `done`), first `SendMessage` the director
 `implementer is now <new id>` and give the new implementer the director's ID. A step not marked

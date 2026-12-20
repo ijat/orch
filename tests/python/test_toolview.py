@@ -1,5 +1,6 @@
 """orch hook view: the PostToolUse hook that shortens a whole-file Read of a big task .md file and long grep output. Runs the real launcher with ORCH_DIR and ORCH_DATA on a temp dir."""
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -573,7 +574,7 @@ class GrepCompaction(Case):
             self.assertIn("logs/v2-1-x.py (40 lines)", rows)
 
     def test_a_cut_output_ending_inside_a_context_group(self):
-        head = self.context_output(["src/f%02d.py" % f for f in range(30)])
+        head = self.context_output(["src/f%02d.py" % f for f in range(30)], 300)
         head += "cfg/z.yml-1-name: a %s\ncfg/z.yml:2:port: 1 %s\n--\n" % ("z" * 40, "z" * 40)
         # Claude Code keeps the start of a long output; the cut line may end anywhere
         for tail in ("cfg/z.yml-20-name: b %s\ncfg/z.yml-21-ima" % ("z" * 40),
@@ -585,7 +586,7 @@ class GrepCompaction(Case):
             self.assertNotIn("cfg/z.yml-20-name", text, tail)
 
     def test_a_cut_output_ending_at_the_first_match_of_a_file_named_as_another(self):
-        out = self.context_output(["notes"] + ["src/f%02d.py" % f for f in range(30)])
+        out = self.context_output(["notes"] + ["src/f%02d.py" % f for f in range(30)], 300)
         out += "notes-2-draft.md-4-key: v %s\nnotes-2-draft.md-5-x %s\nnotes-2-draft.md:6:hi" % ("k" * 40, "k" * 40)
         rows = self.compacted("grep -rn -C2 hit .", out, persistedOutputSize=len(out) + 9000).split("\n")
         self.assertIn("126 lines in 32 files", rows[0])        # the cut line `…:6:hi` is not a whole line: not counted
@@ -596,7 +597,7 @@ class GrepCompaction(Case):
     def test_a_cut_line_that_ends_before_its_number(self):
         # `c:` is the only line of `c`, cut before its line number: it does not make the output unnumbered (and, cut,
         # it is neither counted nor shown)
-        out = self.context_output(["src/f%02d.py" % f for f in range(30)] + ["c-1-x.py"]) + "c:"
+        out = self.context_output(["src/f%02d.py" % f for f in range(30)] + ["c-1-x.py"], 300) + "c:"
         rows = self.compacted("grep -rn -C2 hit .", out, persistedOutputSize=len(out) + 9000).split("\n")
         self.assertIn("124 lines in 31 files", rows[0])
         self.assertIn("c-1-x.py (4+ lines)", rows)
@@ -630,17 +631,23 @@ class GrepCompaction(Case):
         files = sorted(set(line.split(":")[0] for line in complete))
         self.assertTrue(rows[0].startswith(
             "[orch view: grep output compacted by the orch plugin; Claude Code passed it only the first 29.3KB of %.1fKB, so "
-            "these counts cover that part: %d lines in %d files → 150 shown, and a count marked + may go on past the cut;"
+            "these counts cover that part: %d lines in %d files; the preview below may hold only the first rows "
+            "(at most 10 per file, 150 in all), and a count marked + may go on past the cut;"
             % (len(full) / 1024.0, len(complete), len(files))), rows[0])
-        self.assertIn("whole output: the file saved above (Read it with offset/limit), or narrow the command", rows[0])
+        self.assertIn("whole output: the file saved above (Read it with offset/limit); better, narrow the command first", rows[0])
         self.assertNotIn("ORCH_RAW", rows[0])
+        self.assertNotIn("shown", rows[0])
         self.assertNotIn(self.SAVED, new["stdout"])      # Claude Code's own notice names the file, once
         open_file = complete[-1].split(":")[0]
         n = sum(1 for line in complete if line.startswith(open_file + ":"))
         omitted = [r for r in rows if r.startswith("… ") and "more files not shown" in r]
         self.assertTrue(omitted[0].endswith(", %s (%d+)" % (open_file, n)), omitted)     # the cut line is not counted
         self.assertNotIn("  " + kept.split("\n")[-1], rows)          # the cut line is not shown as a line
-        self.assertEqual(sum(r.count("+") for r in rows[1:]), 1)
+        self.assertEqual(sum(r.count("+") for r in rows[2:]), 1)
+        # one file list right after the header: every file with its count, `+` on the open one
+        counts = dict((f, sum(1 for line in complete if line.startswith(f + ":"))) for f in files)
+        counts[open_file] = "%d+" % counts[open_file]
+        self.assertEqual(rows[1], "files: " + ", ".join("%s (%s)" % (f, counts[f]) for f in files))
 
     def test_a_cut_line_is_not_read_as_a_whole_match(self):
         full = "".join("src/f%02d.py:%d:%s\n" % (f, i, "y" * 60) for f in range(3) for i in range(1, 200))
@@ -665,11 +672,42 @@ class GrepCompaction(Case):
         rows = new.split("\n")
         complete = resp["stdout"].split("\n")[:-1]
         self.assertTrue(rows[0].startswith("[orch view: grep output compacted by the orch plugin; Claude Code passed it only "
-                                           "the first 29.3KB of %.1fKB, so these counts cover that part: %d lines → 150 "
-                                           "shown;" % (len(full) / 1024.0, len(complete))), rows[0])
+                                           "the first 29.3KB of %.1fKB, so these counts cover that part: %d lines; the "
+                                           "preview below may hold only the first 150 rows;"
+                                           % (len(full) / 1024.0, len(complete))), rows[0])
         self.assertIn("the file saved above", rows[0])
+        self.assertNotIn("shown", rows[0])
+        self.assertFalse(rows[1].startswith("files:"), rows[1])         # nothing is grouped: no file list
         self.assertEqual(rows[-2], "… %d more lines not shown" % (len(complete) - 150))
         self.assertNotIn(self.SAVED, new)
+
+    def test_a_long_file_list_is_cut_at_1000_characters(self):
+        full = "".join("src/pkg%03d/module_%03d.py:%d:%s\n" % (f, f, i, "q" * 40) for f in range(400) for i in range(1, 4))
+        resp = self.cut_payload(full)
+        rows = self.view_of("rg -n q", resp)["stdout"].split("\n")
+        complete = resp["stdout"].split("\n")[:-1]
+        nfiles = len(set(line.split(":")[0] for line in complete))
+        line = rows[1]
+        self.assertLessEqual(len(line), 1000)
+        self.assertGreater(len(line), 900)
+        self.assertTrue(line.startswith("files: src/pkg000/module_000.py (3), src/pkg001/module_001.py (3), "), line)
+        m = re.search(r", \u2026 and (\d+) more files$", line)
+        self.assertTrue(m, line[-60:])
+        listed = line.count(".py (")
+        self.assertEqual(listed + int(m.group(1)), nfiles)
+
+    def test_uncut_headers_name_narrowing_before_orch_raw(self):
+        full = self.files()
+        for cmd, out in (("rg -n foo", full), ("grep -n w f", "".join("%d:%s\n" % (i, "w" * 80) for i in range(1, 700)))):
+            head = self.compacted(cmd, out).split("\n")[0]
+            self.assertIn("narrow the command first (a path, a tighter pattern)", head)
+            self.assertTrue(head.index("narrow the command first") < head.index("ORCH_RAW=1"), head)
+            self.assertIn("when every line is needed", head)
+            self.assertTrue(head.endswith("with ORCH_RAW=1 in front (setting compact_grep)]"), head)
+            self.assertIn("shown", head)
+
+    def test_orch_raw_still_leaves_the_output_alone(self):
+        self.assertEqual(self.bash("ORCH_RAW=1 rg -n foo", self.files()), "")
 
     def test_no_cut_wording_without_a_larger_whole_size(self):
         full = "".join("src/f%02d.py:%d:%s\n" % (f, i, "x" * 60) for f in range(70) for i in range(1, 13))

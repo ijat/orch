@@ -1,7 +1,11 @@
 # Visual batch <N> — step <plan step>
 
 <!-- One file per batch: the director writes Spec, the implementer fills Delivered, the director
-     appends one Round section per review. Max 2 redo rounds per item. -->
+     appends one Round section per review. Max 2 redo rounds per item.
+     Hand-overs: each hand-over also appends one signal line at the end of this file, before the
+     SendMessage, with printf (the line starts with the word signal, a role, a colon, then the word
+     and the batch number; a redo round keeps its batch's number). The director's words are spec and verdicts; the implementer's are
+     ready and stuck. The other role's wait command counts these lines (roles/director.md, roles/implementer.md). -->
 
 ## Spec (director)
 

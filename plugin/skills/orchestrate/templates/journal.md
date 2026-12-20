@@ -55,6 +55,8 @@ else was considered; may be `[]`). Unknown values are `null` — never omitted, 
 
 `review_round` counts are the findings still open **after** the round; a fix-batch check is a `review_round` line with `check:=true` (an extra key, not a table field, so ordinary lines stay free of it) and `cycle` (1 to 3, the fix-and-check cycle; a line without it reads as 1): it keeps its round's number and binds to `briefs/review-code-r<N>-check.md` (`-check-<K>.md` for cycle K >= 2), never starts a round, and counts as the latest code review line for `orch merge` (which refuses a blocker chain ending on a check: the fresh round must follow) and for the next `orch brief review` range. `verdict` is `pass` only at 0 blockers and 0 should-fix (security: and 0 nits).
 
+A `final_gate` line with `verdict=base_red` (the gate fails, and every failure is also red on the current base tip) carries extra keys, not table fields: `base_sha` (the base commit the failing checks were re-run on; stored in full), `failures` and `base_failures` (written with `:=`: non-empty JSON arrays of `"<repo path>: <test or check name>"` strings). `orch journal` refuses the line otherwise. `orch merge` accepts it only when `base_sha` is the current base tip, every `failures` entry is also in `base_failures`, and each path exists on the base tip and is unchanged on the task branch; any other case refuses as for `fail`.
+
 Types — `orch journal` coerces and checks these (`k=v` is coerced; `k:=json` must match or be `null`).
 A field not listed is a string, or free JSON when written with `:=`:
 
