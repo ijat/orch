@@ -645,7 +645,8 @@ def digest(task_dir, outcome, rounds, final):
             out.append("  %s %s: %s" % (r.get("finding"), r.get("severity"), cli.clip(str(r.get("text")), 70)))
     returns = [r for r in journal if kind_of(r) == "return"]
     toks = [r["tokens"] for r in returns if isinstance(r.get("tokens"), int) and not isinstance(r.get("tokens"), bool)]
-    out.append("agent tokens reported: %d over %d returns (reported context sizes, not spend)" % (sum(toks), len(returns)))
+    if toks:
+        out.append("agent tokens reported: %d over %d returns (reported context sizes, not spend)" % (sum(toks), len(returns)))
     spawns = [r for r in journal if kind_of(r) == "spawn"]
     if spawns:
         def pair(key):

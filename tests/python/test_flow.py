@@ -376,6 +376,15 @@ class TestEnd(FlowBase):
         self.assertIn("agent tokens reported: 3500 over 2 returns (reported context sizes, not spend)", out)
         self.assertIn("5h 20%→92%, 7d 50%→61%", out)
 
+    def test_digest_has_no_token_line_when_no_return_reports_tokens(self):
+        self.write_retro()
+        self.ok("return", "implementer", "--outcome", "done", "-t", T)
+        self.ok("journal", "return", "role=code-reviewer", "outcome=done", "tokens:=null", "-t", T)
+        out, _ = self.ok("end", "merged", "-t", T)
+        self.assertNotIn("agent tokens", out)
+        self.assertNotIn("0 over", out)
+        self.assertIn("usage: no spawn lines", out)
+
     def gate_line(self, verdict, **kw):
         """A final_gate line written straight into the journal (these tests have no git repo for `orch journal` to check)."""
         rec = {"ts": "2026-12-20T10:00Z", "repo": "myapp", "task": "add-login", "kind": "final_gate", "verdict": verdict,
@@ -421,6 +430,7 @@ class TestEnd(FlowBase):
             self.ok("ask", "open %d" % i, "-t", T)
             self.ok("journal", "auto_merge", "sha=s%d" % i, "base=main", "branch=b", "revert=r", "-t", T)
             self.ok("journal", "auto_security", "areas=x", "ran:=true", "rule=step5", "-t", T)
+        self.ok("return", "implementer", "--outcome", "done", "--tokens", "10", "-t", T)
         out, _ = self.ok("end", "merged", "-t", T)
         self.assertLessEqual(len(out.splitlines()), 25)
         self.assertIn("agent tokens reported", out)  # the closing lines survive a busy task
