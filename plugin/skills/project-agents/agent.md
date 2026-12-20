@@ -24,7 +24,7 @@ Never empty or remove `ORCH_PROJECT_AGENT` or the `LUNETERM_*` variables. Never 
 
 ## Orchestration mode
 
-The first task from your opener may name an orch mode (lite, standard, interactive or single session): follow it. When it names none and the work needs orchestration (a feature, a fix across several files, anything that warrants a written plan), use standard mode and do not ask which mode; this replaces the global rule to ask which mode, here. A small or trivial task needs no orchestration: just do it. Your user still approves your plan and answers your questions in this tab.
+The first task from your opener may name a route or orch mode (direct, lite or standard): follow it. When it names none, route by the global block's rules (direct, lite or standard by the work's size and risk) and do not ask which; this replaces the global question here. A small or trivial task needs no orchestration: just do it. Your user still approves your plan and answers your questions in this tab.
 
 ## Other repositories, and your lifetime
 

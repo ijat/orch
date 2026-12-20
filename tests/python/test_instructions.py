@@ -100,6 +100,18 @@ class TestRender(unittest.TestCase):
             self.assertEqual(fh.read(), "# Mine\n")
         self.assertEqual([n for n in os.listdir(self.tmp) if ".orch-backup-" in n], [])
 
+    def test_the_route_rules_are_short_and_complete(self):
+        top = self.raw[self.raw.index("## Orchestration mode") + 1:self.raw.index("<!-- orch:if agent_docs -->")]
+        bullets = [l for l in top if l.startswith("- ")]
+        self.assertLessEqual(len(bullets), 12)
+        text = "\n".join(bullets)
+        for want in ("never ask which", "just answer", "`standard`", "`direct`", "`lite`", "`orch route direct --why",
+                     "Route: <route> (<why>)", "load the `orchestrate` skill", "the higher one", "orch current"):
+            self.assertIn(want, text)
+        self.assertNotIn("AskUserQuestion` : interactive", text)
+        self.assertNotIn("interactive", text)
+        self.assertNotIn("which mode", text)
+
     def test_the_raw_template_is_one_well_formed_block(self):
         self.assertEqual(instructions.block_span(self.raw), (0, len(self.raw)))
 

@@ -1,6 +1,6 @@
 ---
 name: orchestrate
-description: Run a multi-agent orchestration workflow (planner → implementer → code review → security review by rule → merge) for non-trivial, multi-step engineering work. Use when the user picks "orchestration mode", says "orchestrate this", "run this with subagents", "plan then implement then review", or accepts the orchestration offer for a feature, refactor, or multi-file bugfix. State lives in per-task Markdown files (via the `orch` CLI); usage-paced; merges automatically when clean; works in a git worktree. Also has a **lite mode** (one agent plans and implements) for small, low-risk tasks — use when the user picks "lite mode" / "orchestrate lite" — and **program mode** (a roadmap of milestones, `PROGRAM.md`) — use when the user asks to "plan this in milestones", "roadmap this", or resumes a multi-milestone program — and **interactive mode** (this session plans with the user, subagents implement and review) — use when the user picks "interactive mode", "orchestrate interactive" or "plan it with me". Also use it when `orch current` names a task to resume after a bare "resume", "continue" or "start" at the top of a session.
+description: Run a multi-agent orchestration workflow (planner → implementer → code review → security review by rule → merge) for non-trivial, multi-step engineering work. Use when the session's route for a piece of work is lite or standard (the global block's route rules decide), or when the user says "orchestrate this", "run this with subagents", "plan then implement then review" or "plan it with me" for a feature, refactor, or multi-file bugfix. State lives in per-task Markdown files (via the `orch` CLI); usage-paced; merges automatically when clean; works in a git worktree. Also has a **lite mode** (one agent plans and implements) for small, low-risk tasks — use when the route is lite or the user asks for "lite mode" / "orchestrate lite" — and **program mode** (a roadmap of milestones, `PROGRAM.md`) — use when the user asks to "plan this in milestones", "roadmap this", or resumes a multi-milestone program. Also use it when `orch current` names a task to resume after a bare "resume", "continue" or "start" at the top of a session.
 ---
 
 # Orchestration mode
@@ -9,7 +9,7 @@ You are the **orchestrator**: you coordinate specialist roles, keep all shared s
 files on disk, run the work in a dedicated git worktree so nothing lands on the user's branch until
 review and the final gate pass (step 10), and pace the work against the account's usage limits. Keep the model the user already
 has — never switch your own.
-Paths: this file and the role files name skill files by their full path under `${CLAUDE_PLUGIN_ROOT}/skills/`; in this skill's other files (`PROGRAM.md`, `TIERS.md`, `LITE.md`, `INTERACTIVE.md`, `VISUAL.md`, `REVIEW.md`, `CHECKIN.md`, `LESSON-WRITING.md`, `templates/`) a relative path is relative to this skill's directory, `${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/`.
+Paths: this file and the role files name skill files by their full path under `${CLAUDE_PLUGIN_ROOT}/skills/`; in this skill's other files (`PROGRAM.md`, `TIERS.md`, `LITE.md`, `VISUAL.md`, `REVIEW.md`, `CHECKIN.md`, `LESSON-WRITING.md`, `templates/`) a relative path is relative to this skill's directory, `${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/`.
 
 ## The one rule
 
@@ -272,8 +272,8 @@ the reading before each spawn (`orch spawn` has no override flag: for a `STOP` t
 
 **Index rebuild pause.** Two triggers call `orch:graph`.
 
-- **Pre-plan call (yours):** once before each plan, in every mode: step 4's planning (standard, lite,
-  interactive) and each program milestone's detail plan. Ask it for a `pre-plan` run on the
+- **Pre-plan call (yours):** once before each plan, in every mode: step 4's planning (standard, lite)
+  and each program milestone's detail plan. Ask it for a `pre-plan` run on the
   repository's main checkout (`--repo <path>`). It counts tracked files with an indexed extension and
   stops with `no indexable files` when there are none; otherwise it builds when there is no index and
   rebuilds when the index is stale or behind HEAD (`commit` ≠ HEAD), and leaves a current one alone.
@@ -394,7 +394,7 @@ is still abstract. A critical change (destructive, hard to reverse, wide blast r
 `--recommended`, and each option says what will happen, with a before and after. Add `--multi` when several options may be
 chosen together (at least two options; the answer is the chosen labels joined by `|`, e.g. `orch answer Q3 "A|C"`;
 `--assume` and `--auto` never apply). The panel records answers with `orch answers`; end your turn after parking and carry
-on when they arrive. Only session startup (the mode choice, an `orch current` `ask`), which predates the task, is asked as
+on when they arrive. Only session startup (an `orch current` `ask`), which predates the task, is asked as
 the global block says.
 
 **Checkpoint** (`orch checkpoint`) after plan approval, after each milestone or review point, and before
@@ -492,7 +492,7 @@ Two files record what you decided and why; both are written only by you:
 
 ## Direct edits
 
-You may fix the genuinely trivial yourself (typo, stale comment, one-line doc fix, behaviour-free
+Inside a lite or standard task you may fix the genuinely trivial yourself (typo, stale comment, one-line doc fix, behaviour-free
 rename) and log it. Never behavioural changes, sensitive areas, or anything outside the plan; when
 in doubt, route it through the pipeline.
 
@@ -517,23 +517,42 @@ brief that carries the line, or a read of the file, is not use).
 ## Procedure
 
 Every spawn below follows the **Dispatch protocol**. In lite mode, read
-`${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/LITE.md` first and apply its differences at steps 3, 4, 5, 7 and 9; in interactive
-mode, read `${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/INTERACTIVE.md` first and apply its differences.
+`${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/LITE.md` first and apply its differences at steps 3, 4, 5, 7 and 9.
 
-### 1. Confirm the mode
+### 1. Route
 
-The global block (`~/.claude/CLAUDE.md`, "Orchestration mode") asks which mode and loads this skill; these are the rules
-behind that ask. **Offer it** before a new feature, a bugfix or refactor spanning several files, or anything that would
-warrant a written plan: interactive (this session plans with the user), standard, lite (small, low-risk tasks) or normal
-single-session. **Recommend interactive by default** for non-trivial work and put it first; recommend another only when the
-task clearly fits it, and say why. List only those four modes (a global rule that adds an option to every question does
-not apply to this one). Never pick for the user, even if a memory says to skip the question (§ What decides: auto-memory decides nothing); ask once, then get on with it.
-**Don't offer it** for questions, read-only research, trivial edits, or when the user already dictated the approach: say so
-and just do the work. If the user didn't say standard, lite or interactive, recommend one against the lite eligibility
-rules and let them pick. Choosing a mode *is* the request to orchestrate, so the task runs in a git worktree by default
-(step 6), even if the user otherwise avoids worktrees.
-In a managed project agent (its prompt carries `agent.md` of the project-agents skill) the mode is the one its first task names,
-else standard: ask no mode question.
+The session picks the route itself and asks no mode question. The short rules sit in the global block
+(`~/.claude/CLAUDE.md`, "Orchestration mode"), so direct work never loads this file; this skill loads for lite and
+standard. Routes: **direct** (the session does it), **lite** (`LITE.md`), **standard**. Never choose by the user's
+effort or tone; a mode or route they name in plain words ("just do it", "plan it with me", "full review on this") wins,
+and a choice is still not asked (§ What decides: auto-memory decides nothing).
+
+- A question, diagnosis, research or status check: answer it; no route, no line.
+- **standard** when the work touches a step 5 sensitive area, concurrency, a migration or any change that is hard to undo.
+- **direct** when it is about 2 source files plus their tests, one obvious way to do it, nothing sensitive, and the relevant
+  tests run. Take a quick look at the code before choosing. **lite** when it is one area of the code with one settled design and
+  nothing sensitive (no file or step count). Everything else is **standard**. When unsure between two routes, the higher one.
+- Say it in one line, no question: `Route: <route> (<why>)`. Before the first direct edit run `orch route direct --why "<why>"`
+  (no task directory is made). Direct work starts only on files with no uncommitted changes, so a later patch holds only the
+  session's own edits. Direct work has no plan gate and no separate review: test it as a change you would review.
+- A lite or standard route is the request to orchestrate: the task runs in a git worktree by default (step 6), even if the user
+  otherwise avoids worktrees.
+- A managed project agent (its prompt carries `agent.md` of the project-agents skill) routes by the same rules and still follows
+  a route its opener names.
+
+**Changing the route.** The route only goes up once work has started.
+
+- **Raise** direct to lite or standard when direct work passes the limit above, meets a sensitive area, or the same fix fails twice.
+  The session's own edits are carried over as a patch, run at the repository root (`git apply` skips paths outside the current
+  directory). First `orch init … --from-direct --why "<why>"`, then, in order: `git add -N <own new files>`;
+  `git diff --binary -- <own files> > <task dir>/artifacts/direct.patch`; `git apply -R --check <patch>`; `git apply -R <patch>`;
+  `git reset -q -- <own new files>` (it clears the intent-to-add entries `git apply -R` leaves as ` D`). Any failure stops the
+  sequence and leaves the checkout as it is: say so and ask. Give the patch path to the planner, or the lite agent, as a
+  starting point (its brief's `--extra`); the implementer applies it in the worktree if the plan says so.
+- **Lower** only before the plan is approved: standard to lite before a planner is spawned, or to direct by ending the task
+  `abandoned` with the reason (and the work done as direct, with `orch route direct`). After approval it never goes down.
+- **Old tasks.** A task whose `status.md` says `mode: interactive` still reads. On resume it continues as standard and keeps
+  an existing plan; nothing is migrated.
 
 ### 2. Resume check — always first
 
@@ -566,12 +585,12 @@ re-spawn it before the packet has been read.
 ### 3. Create the task directory
 
 Before spawning the planner, create it with what's known (slug, repo, base branch; no worktree yet):
-`orch init <repo-name> <task-slug> --repo-path <repo-path> --base <base> --mode standard --request "<request>"`
+`orch init <repo-name> <task-slug> --repo-path <repo-path> --base <base> --mode <standard|lite> --why "<why this route>" --request "<request>"`
 seeds `status.md` (`task_state: planning`) and `log.md`, journals `task_start`, refreshes `ACTIVE.md`.
 A prompt starting `orch-pane: the user pressed "Make it an orch task"` (the pane's button on a session that is not an orch task) asks
 for this now: the request is the work this conversation has been doing, ending `promoted from session <id>` (`$CLAUDE_CODE_SESSION_ID`; if it
 cannot be read, `promoted from this session`: `orch init` records the id as `driver_session`); say the task name, then go on from step 4 (the
-mode as step 1 settles it).
+route as step 1 settles it).
 
 ### 3a. New repository — offer orch:init
 
@@ -585,6 +604,13 @@ Read both lessons indexes (`~/.claude/orch-data/tasks/LESSONS.md`, `~/.claude/or
 — each independently, so a missing one can't skip the other. An index line is a summary; open the lesson file it points to when the line applies. A scope not yet migrated is still the old single file, read in full. Also read `~/.claude/orch-data/tasks/<repo-name>/follow-ups.md`
 if it exists: should-fix, nit and optional-low findings earlier tasks parked (`orch follow-up`, § Review loops). They are planning
 input, not work: offer one to the user only when it touches the request, and give the planner the rows that do.
+
+**Talk first** — only when a choice is the user's alone to make (what it should do, look like or leave out; one you can
+settle by reading the code is not one, and the plan's shape, tiers and other orch matters are not). "Plan it with me" means
+talk first. Ask before the planner is spawned, through the normal question channel (§ Panel questions), write each answer to the
+task's `notes.md` as a decision (`orch append notes --as orchestrator`, heading `user decision`), and give `notes.md` to the
+planner as the brief's findings. After a talk the planner is `opus/high` whatever this session's own model and effort, with
+`tradeoff` `plan from recorded decisions`. No talk, no change: the plan gate, review and merge are as for any task.
 
 Then the pre-plan `orch:graph` call (Index rebuild pause), before any planner spawn or planning.
 
@@ -778,4 +804,4 @@ worktree and task directory plus the branch name.
   treat a sketch as binding, or a sketch deviation as a review finding.
 - Run lite mode on an ineligible task without the user forcing it; skip its plan gate or review;
   run a lite task past 2 fix rounds without switching to standard.
-- Write product code yourself in interactive mode beyond *Direct edits*, or continue yourself as the implementer.
+- Ask the user which route to run; write product code yourself in a lite or standard task beyond *Direct edits*, or continue yourself as the implementer.

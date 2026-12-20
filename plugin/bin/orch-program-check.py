@@ -169,7 +169,7 @@ def main():
         if r["mode"] != "lite" and pt and pt.group(0) != "opus/high":
             warns.append(f"M{n}: milestone planner tier {pt.group(0)}: milestone plans run at opus/high (SKILL.md § Tier selection)")
         if r["mode"] == "lite" and r["size"] != "S":
-            warns.append(f"M{n}: lite on a size-{r['size']} milestone (lite rules: ≤ ~5 files, ≤ 3 steps)")
+            warns.append(f"M{n}: lite on a size-{r['size']} milestone (lite rules: one area, one settled design, nothing sensitive)")
 
     if ms:
         last = ms[-1]

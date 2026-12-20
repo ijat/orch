@@ -91,16 +91,21 @@ file, nothing is added at session start, so the rules are never there twice.
 
 ## 🚀 Use
 
-Say **"orchestrate this"** and describe the work. Claude asks which mode to run:
+Describe the work. Claude picks the route itself and tells you in one line (`Route: <route> (<why>)`); it does not ask
+which mode to run. Say it in plain words to override ("just do it", "plan it with me", "full review on this").
 
-| Mode | Best for | Who plans | Who builds |
+| Route | Best for | Who plans | Who builds |
 |---|---|---|---|
-| **Interactive** (recommended) | most work: you shape the plan together | your session, with you | implementer agents |
-| **Standard** | larger or riskier changes | a planner agent | implementer agents |
-| **Lite** | small, low-risk tasks | one agent | the same agent |
+| **Direct** | small and clear: about two source files plus their tests, one obvious way, nothing sensitive | no plan | your session |
+| **Lite** | one area, one settled design, nothing sensitive | one agent | the same agent |
+| **Standard** | larger or riskier changes, anything sensitive | a planner agent | implementer agents |
 | **Program** | work you ask to plan in milestones, or whose later steps wait on earlier results | a roadmap, then a plan per milestone | implementer agents |
 
-In every mode you approve the plan, and review runs before the merge. In a new or empty repo, orch first offers
+When a choice is yours alone (what it should do or look like), Claude talks it through with you first, records your
+answers, and a planner writes the plan from them. Work that starts direct and grows is raised to lite or standard with
+its edits carried over as a patch.
+
+On lite, standard and program you approve the plan, and review runs before the merge. In a new or empty repo, orch first offers
 to set up its agent files (`/orch:init`: a short `CLAUDE.md`, `docs/STATE.md`, `docs/DECISIONS.md` and the project's
 checks); `/orch:init` also audits an existing setup.
 
