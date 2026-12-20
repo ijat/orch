@@ -259,6 +259,26 @@ class TestInit(Base):
         self.refuse(1, "init", "myapp", "d", "--repo-path", "/home/u/p", "--base", "main", "--request", "x", "--why", " ")
         self.assertFalse(os.path.exists(self.tdir("myapp", "d")))
 
+    def test_repo_with_space_and_task_arg_forms(self):
+        d = self.init(repo="My App", slug="fix-menu")
+        self.assertEqual(d, os.path.join(self.root, "My App", "fix-menu"))
+        self.ok("log", "hello", "-t", "My App/fix-menu")
+        self.assertIn(": hello\n", self.read(d, "log.md").decode())
+        self.assertEqual(self.journal_lines(d)[0]["repo"], "My App")
+
+    def test_bad_names_and_mode(self):
+        for repo, slug in (("my/app", "x"), (".hidden", "x"), ("myapp", "bad slug"), ("myapp", "-x"), ("myapp", "a/b")):
+            self.refuse(1, "init", repo, slug, "--repo-path", "/home/u/p", "--base", "main", "--request", "x")
+        self.refuse(1, "init", "myapp", "x", "--repo-path", "/home/u/p", "--base", "main", "--request", "x",
+                  "--mode", "huge")
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_multiline_request_is_one_line(self):
+        d = self.init()
+        self.ok("init", "myapp", "two", "--repo-path", "/home/u/p", "--base", "main", "--request", "line one\nline two")
+        self.assertEqual(self.journal_lines(self.tdir("myapp", "two"))[0]["request"], "line one line two")
+        self.assertTrue(d)
+
 
 class TestRoute(Base):
     def routes(self):
@@ -294,6 +314,15 @@ class TestRouteStats(Base):
         r = subprocess.run(shexec.argv([os.path.join(BIN, "orch-stats.sh")]), env=e, capture_output=True,
                            encoding="utf-8", errors="replace")
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.err = r.stderr
+        return r.stdout
+
+    def stats_args(self, *args):
+        e = dict(os.environ, ORCH_DIR=self.root)
+        r = subprocess.run(shexec.argv([os.path.join(BIN, "orch-stats.sh"), *args]), env=e, capture_output=True,
+                           encoding="utf-8", errors="replace")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.err = r.stderr
         return r.stdout
 
     def line(self, out):
@@ -320,26 +349,37 @@ class TestRouteStats(Base):
             fh.write(data)
         self.assertIn("  interactive: 1", self.stats())
 
+    def test_large_routes_file_is_counted(self):
+        self.init(slug="a")
+        rec = json.dumps({"ts": DEFAULT_NOW, "session": None, "cwd": "/x" * 40, "route": "direct", "why": "w" * 100}) + "\n"
+        with open(os.path.join(self.root, "routes.jsonl"), "w") as fh:
+            fh.write(rec * 6000)
+        self.assertGreater(os.path.getsize(os.path.join(self.root, "routes.jsonl")), 1048576)
+        self.assertEqual(self.line(self.stats()), "routes: direct 6000  raised from direct 0  lite->standard switches 0")
+        self.assertEqual(self.err, "")
 
-    def test_repo_with_space_and_task_arg_forms(self):
-        d = self.init(repo="My App", slug="fix-menu")
-        self.assertEqual(d, os.path.join(self.root, "My App", "fix-menu"))
-        self.ok("log", "hello", "-t", "My App/fix-menu")
-        self.assertIn(": hello\n", self.read(d, "log.md").decode())
-        self.assertEqual(self.journal_lines(d)[0]["repo"], "My App")
+    def test_malformed_route_line_is_warned_and_skipped(self):
+        self.init(slug="a")
+        self.ok("route", "direct", "--why", "x")
+        self.ok("route", "direct", "--why", "y")
+        with open(os.path.join(self.root, "routes.jsonl"), "a") as fh:
+            fh.write("{broken\n\n42\n")
+        self.assertEqual(self.line(self.stats()), "routes: direct 2  raised from direct 0  lite->standard switches 0")
+        self.assertIn("2 malformed line(s)", self.err)
 
-    def test_bad_names_and_mode(self):
-        for repo, slug in (("my/app", "x"), (".hidden", "x"), ("myapp", "bad slug"), ("myapp", "-x"), ("myapp", "a/b")):
-            self.refuse(1, "init", repo, slug, "--repo-path", "/home/u/p", "--base", "main", "--request", "x")
-        self.refuse(1, "init", "myapp", "x", "--repo-path", "/home/u/p", "--base", "main", "--request", "x",
-                  "--mode", "huge")
-        self.assertEqual(os.listdir(self.root), [])
+    def test_routes_line_is_printed_with_no_journals(self):
+        self.ok("route", "direct", "--why", "x")
+        out = self.stats()
+        self.assertIn("no valid journal.jsonl files", out)
+        self.assertEqual(self.line(out), "routes: direct 1  raised from direct 0  lite->standard switches 0")
 
-    def test_multiline_request_is_one_line(self):
-        d = self.init()
-        self.ok("init", "myapp", "two", "--repo-path", "/home/u/p", "--base", "main", "--request", "line one\nline two")
-        self.assertEqual(self.journal_lines(self.tdir("myapp", "two"))[0]["request"], "line one line two")
-        self.assertTrue(d)
+    def test_repo_filter_labels_the_direct_count_as_all_repos(self):
+        self.init(slug="a")
+        self.ok("route", "direct", "--why", "x")
+        self.assertEqual(self.line(self.stats_args("--repo", "myapp")),
+                         "routes: direct 1 (all repos)  raised from direct 0  lite->standard switches 0")
+        self.assertEqual(self.line(self.stats_args("--since", "2999-01-01")),
+                         "routes: direct 0  raised from direct 0  lite->standard switches 0")
 
 
 class TestGolden(Base):

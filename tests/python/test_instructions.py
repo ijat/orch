@@ -108,7 +108,6 @@ class TestRender(unittest.TestCase):
         for want in ("never ask which", "just answer", "`standard`", "`direct`", "`lite`", "`orch route direct --why",
                      "Route: <route> (<why>)", "load the `orchestrate` skill", "the higher one", "orch current"):
             self.assertIn(want, text)
-        self.assertNotIn("AskUserQuestion` : interactive", text)
         self.assertNotIn("interactive", text)
         self.assertNotIn("which mode", text)
 
