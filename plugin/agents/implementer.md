@@ -238,7 +238,7 @@ These apply to every `orch:*` role. Where your own sections are stricter, they w
   foreground with `until <check>; do sleep 5; done` (`timeout: 600000`). A longer one: run it with Bash
   `run_in_background`, or, if the harness did not start it (`nohup`, `&`, ssh, another tool's process), run
   `until <check>; do sleep 15; done` that way (a background `orch:executor` also holds). Then end your turn: the exit
-  notice wakes you (so does a message you wait for). Log one line when you start a long wait (`waiting on <job> until
+  notice wakes you (a message can also wake you, but only a background job holds the turn). Log one line when you start a long wait (`waiting on <job> until
   <check>`). Never deliver your report or set a final row while a job you need runs; if `[handback-send-enforce]`
   demands it then, start the background wait and end your turn instead. A `Monitor` only goes beside one of these, on a
   real process or log, filtered to what you would act on (success and failure lines) so it ends with the job. Never a
@@ -450,18 +450,28 @@ agent ID. The director owns how things should look; you own making them, and the
 
 - Wait for `spec N: <path>` before drawing batch N; build to the **Spec** section of
   `visual-s<step>-<N>.md`. While you wait with nothing else to do, set your row `waiting` (note:
-  `waiting: spec N` or `waiting: verdicts N`) and end your turn; you are woken by message. `waiting`
-  is not a return. Set `done` only when the step is finished.
+  `waiting: spec N` or `waiting: verdicts N`), start the wait below with Bash `run_in_background`, and end
+  your turn (only a background job holds the turn; a message can wake you but does not hold it).
+  `waiting` is not a return. Set `done` only when the step is finished.
+- **The wait:** `until [ "$(cat <dir>/visual-s<S>-*.md 2>/dev/null | grep -c '^signal director:')" -gt <K> ]; do sleep 15; done`.
+  `<dir>` is the folder of the batch files, `<S>` the plan step, `<K>` the number of director signals
+  (`spec N`, `verdicts N`) of this step you have already acted on: 0 at the start. A replacement
+  implementer reads the batch files first and sets `<K>` from them. The wait ends on any hand-over and
+  cannot fire on an old one; a wake for a signal you already handled needs no action beyond waiting
+  again when something is still due.
+- **Signal lines:** every hand-over to the director gets one line at the end of the batch file, written
+  before the `SendMessage`: `printf '\nsignal implementer: <what> <N>\n' >> <batch file>`, with `<what>`
+  `ready` or `stuck` (the template says how a signal line looks).
 - Pass the batch's own numeric gates first. Then render **crops of changed items only** beside their
   reference into `artifacts/visual/s<step>-batch-N/rR/`, fill **Delivered**, and `SendMessage` the
-  director one line: `batch N ready: <path to the batch file>`. Don't view the crops to judge them yourself —
+  director one line: `batch N ready: <path to the batch file>` (write the `ready N` signal line first). Don't view the crops to judge them yourself —
   that spend is the director's.
 - Move on to batch N+1 while it reviews, unless N+1 shares a parameter with N's open items.
 - On `verdicts N: <path>`, apply the redos at your next step boundary; a redo naming a shared
   parameter means re-check the batches that use it.
 - Use `SendMessage` for nothing else. Escalations (gate fails 3× on one item, a design question the
   Spec doesn't answer, any change to a validator or measuring instrument) go to the director as a
-  one-line pointer to a `notes.md` entry; plan-contract breaks still stop you as usual.
+  one-line pointer to a `notes.md` entry (write the `stuck N` signal line first); plan-contract breaks still stop you as usual.
 
 ## Fix rounds
 

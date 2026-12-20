@@ -186,6 +186,14 @@ When review passes (no routed finding still open):
    task-branch tip. Step 8's run counts when no commit followed it; any later commit means running it again, unless every
    commit since is docs-only (`orch merge` accepts the gate at that ancestor):
    `orch journal final_gate verdict=pass sha=<tip> command="<gate command>"`.
+   **A red main** (the gate fails on the task branch): run every gate command to its end, also after a failure (split an `&&`
+   chain, so a first failure hides no later one), and write down each failure as `<repo path>: <test or check name>` with its error
+   text. Run the failing checks at the current main commit in a throwaway `git worktree add` (remove it afterwards), and compare the
+   error text: a different error is a new failure. When every failure is also red there, in a file
+   the branch did not touch, journal `final_gate verdict=base_red` (keys in `templates/journal.md`), park each failure with
+   `orch follow-up --finding "<test name>" --severity should-fix --file <path> "<text>"` unless it is already there, and go on to the merge.
+   Never journal `pass` with a failure named in a note. Anything the verdict does not cover (a new failure, a failure that is
+   green on main, a changed or absent file, a moved main) is not `base_red`: it goes to the user as today.
 2. `orch merge --recheck-ok` checks its conditions in code and fails closed (`--check` lists them: the
    repo's `merge` policy, the gate and reviews pinned to the tip's sha (the gate and the security pass may sit at an ancestor across docs-only commits), the security rule, a roadmap `you`
    cell, a clean main checkout on the base branch, base contained in the tip), then runs `git merge
