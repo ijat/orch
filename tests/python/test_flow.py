@@ -409,6 +409,34 @@ class TestEnd(FlowBase):
         self.assertNotIn("t3.py", line[0])
         self.assertIn("bbbbbbbbb", line[0])
 
+    def test_digest_names_every_base_red_merge_of_a_program_once(self):
+        self.write_retro()
+        for i, sha in ((1, "b" * 40), (2, "c" * 40)):
+            names = ["m%d_%d.py: Case" % (i, k) for k in range(2)] + ["shared.py: Same"]
+            self.gate_line("base_red", base_sha=sha, failures=names, base_failures=names)
+            self.merge_line()                                                  # one merge writes both lines
+            self.ok("journal", "merge_point", "milestone:=%d" % i, "sha=def4567890123", "backmerge:=null", "tree_equal:=null", "-t", T)
+        out, _ = self.ok("end", "merged", "-t", T)
+        line = [l for l in out.splitlines() if l.startswith("merged on a red base")]
+        self.assertEqual(len(line), 1)
+        self.assertIn("(bbbbbbbbb, ccccccccc)", line[0])
+        self.assertIn("5 failure(s)", line[0])                                 # shared.py counted once, each gate line once
+        self.assertIn("m1_0.py: Case; m1_1.py: Case; shared.py: Same (+2 more)", line[0])
+        self.assertLessEqual(len(out.splitlines()), 25)
+
+    def test_digest_ignores_a_base_red_line_whose_failures_are_not_a_list(self):
+        self.write_retro()
+        for bad in (5, "abc", None, {"a": 1}, [7, None]):
+            self.gate_line("base_red", base_sha="b" * 40, failures=bad)
+            self.merge_line()
+            out = flow.digest(self.d, "merged", 1, "done")
+            line = [l for l in out if l.startswith("merged on a red base")]
+            self.assertEqual(len(line), 1, bad)
+            self.assertIn("0 failure(s)", line[0], bad)
+        self.gate_line("base_red", base_sha="b" * 40, failures=["x.py: Ok", 3])
+        self.merge_line()
+        self.assertIn("1 failure(s) also red there: x.py: Ok", [l for l in flow.digest(self.d, "merged", 1, "done") if "red base" in l][0])
+
     def test_digest_has_no_base_red_line_without_such_a_merge(self):
         self.write_retro()
         self.gate_line("base_red", base_sha="b" * 40, failures=["t.py: C"], base_failures=["t.py: C"])

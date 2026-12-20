@@ -1022,6 +1022,8 @@ class TestBaseRed(GitBase):
         out, _ = self.merge_ok("--check", "--recheck-ok")
         self.assertIn("none new", out)
         self.assertIn("docs-only since", out)
+        self.assertIn("gate at ", out)                    # a red gate is not called a pass
+        self.assertNotIn("pass at", out)
 
     def test_a_code_commit_after_the_line_stales_it(self):
         self.red_setup()

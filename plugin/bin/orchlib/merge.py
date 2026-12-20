@@ -531,7 +531,7 @@ def cond_gate(ctx):
     if not isinstance(sha, str) or sha.lower() != ctx.tip:
         ok, res = docs_since(ctx, sha.lower()) if isinstance(sha, str) and HEX_RE.match(sha.lower()) else (False, "")
         if ok:
-            note = "pass at %s; %s" % (sha[:9], res)
+            note = "%s at %s; %s" % ("gate" if g.get("verdict") == "base_red" else "pass", sha[:9], res)
         else:
             bad.append("gate ran on %s, the tip is %s%s" % (str(sha)[:9], ctx.tip[:9],
                                                              " (docs-only route: %s)" % res if res else ""))

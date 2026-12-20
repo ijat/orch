@@ -585,16 +585,38 @@ def rounds_of(status):
     return int(m.group(1)) if m else None
 
 
-def base_red_merge(journal):
-    """The last `base_red` final_gate line that was the latest gate line when a merge was journaled, else None."""
-    gate, found = None, None
+def base_red_merges(journal):
+    """The `base_red` final_gate lines that were the latest gate line when a merge was journaled, each once, in order
+    (one merge writes both an auto_merge and a merge_point line; a program has one gate line per merge point)."""
+    gate, used = None, []
     for r in journal:
         k = kind_of(r)
         if k == "final_gate":
             gate = r
         elif k in ("auto_merge", "merge_point") and gate is not None and gate.get("verdict") == "base_red":
-            found = gate
-    return found
+            if not any(g is gate for g in used):
+                used.append(gate)
+    return used
+
+
+def red_base_line(journal):
+    """The digest line for merges that used `base_red` (distinct failures: count and up to 3 names, and the base shas), or None.
+    A hand-written line may carry anything: a value that is not a list of strings counts as no failures."""
+    used = base_red_merges(journal)
+    if not used:
+        return None
+    names, bases = [], []
+    for g in used:
+        fails = g.get("failures")
+        for e in fails if isinstance(fails, list) else []:
+            if isinstance(e, str) and e not in names:
+                names.append(e)
+        base = str(g.get("base_sha"))[:9]
+        if base not in bases:
+            bases.append(base)
+    return ("merged on a red base (%s): %d failure(s) also red there: %s%s"
+            % (", ".join(bases), len(names), "; ".join(cli.clip(n, 60) for n in names[:3]),
+               " (+%d more)" % (len(names) - 3) if len(names) > 3 else ""))
 
 
 def digest(task_dir, outcome, rounds, final):
@@ -614,12 +636,9 @@ def digest(task_dir, outcome, rounds, final):
             out.append(line)
     if not merges:
         out.append("merges: none journaled")
-    red = base_red_merge(journal)
+    red = red_base_line(journal)
     if red is not None:
-        names = [str(e) for e in red.get("failures") or []]
-        out.append("merged on a red base (%s): %d failure(s) also red there: %s%s"
-                   % (str(red.get("base_sha"))[:9], len(names), "; ".join(cli.clip(n, 60) for n in names[:3]),
-                      " (+%d more)" % (len(names) - 3) if len(names) > 3 else ""))
+        out.append(red)
     assumed = [r for r in journal if kind_of(r) == "assumed_decision"]
     if assumed:
         out.append("assumed decisions: %d" % len(assumed))
