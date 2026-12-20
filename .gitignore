@@ -5,3 +5,4 @@ __pycache__/
 .backup-*/
 .claude/
 CLAUDE.local.md
+plugin/evals/results/
