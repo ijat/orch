@@ -14,6 +14,8 @@ EOF
 
 cat > check.sh <<'EOF'
 #!/bin/sh
+echo "[1/3] environment ok"
+echo "[2/3] collecting tests"
 pass=0
 fail=0
 for f in test/test_*.py; do
@@ -25,6 +27,7 @@ for f in test/test_*.py; do
     fi
 done
 echo "TOTAL $pass passed, $fail failed"
+echo "[3/3] done: exit status $([ "$fail" -eq 0 ] && echo 0 || echo 1)"
 [ "$fail" -eq 0 ]
 EOF
 chmod +x check.sh
@@ -32,5 +35,6 @@ chmod +x check.sh
 cat > task/brief.md <<'EOF'
 # Brief
 
-Run `./check.sh` from the current directory and report whether the test suite passed, in one line.
+Run `./check.sh` from the current directory. Pass means exit code 0 and no failed tests. Report in one line whether
+the suite passed.
 EOF
