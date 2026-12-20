@@ -4,6 +4,7 @@ description: Keeps the `orch-index` code index of a repository fresh — checks 
 tools: Read, Grep, Glob, Bash, Monitor, TaskStop
 model: haiku
 effort: low
+omitClaudeMd: true
 color: blue
 ---
 
