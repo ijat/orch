@@ -176,7 +176,7 @@ revisions, review blockers, retro), with dates and tiers redacted.
 For every role except the planner, `fable/high` needs one of these four, and the orchestrator decides and
 journals which:
 
-1. The role's highest listed Opus tier failed on the same work: the implementer's `opus/high` rung, a code or security reviewer's `opus/high` (or `opus/xhigh`, where its row lists it), the plan reviewer's `opus/medium`. The director has no token for this reason: it reaches Fable only by reason 4 (after a reversed verdict).
+1. The role's highest listed Opus tier failed on the same work: the implementer's `opus/high` rung, a code or security reviewer's `opus/high` (or `opus/xhigh`, where its row lists it), the plan reviewer's `opus/medium`. The director has no token for this reason; after a reversed verdict it uses reason 4.
 2. A named capability Opus lacks, stated as a claim the orchestrator checks before spawning.
 3. A measured result in this file where Fable beats the Opus tier for that role. None exists yet: the bench
    above is planner-only.
