@@ -203,8 +203,14 @@ def cmd_init(ns, extra):
         raise OrchError("bad repo name %r (no '/', no leading '.', no '|')" % repo, 1)
     if not SLUG_RE.match(slug):
         raise OrchError("bad slug %r (letters, digits, . _ -; must start with a letter or digit)" % slug, 1)
-    if ns.mode not in ("standard", "lite", "interactive"):
-        raise OrchError("--mode must be standard, lite or interactive", 1)
+    if ns.mode == "interactive":
+        raise OrchError("--mode interactive is gone: talk first (record the user's decisions in notes.md), then "
+                        "start a standard task", 1)
+    if ns.mode not in ("standard", "lite"):
+        raise OrchError("--mode must be standard or lite", 1)
+    why = one_line(ns.why) if ns.why is not None else None
+    if why is not None and not why:
+        raise OrchError("--why is empty", 1)
     for name, val in (("--repo-path", ns.repo_path), ("--base", ns.base)):
         st.single_line(val, name)
         if not val.strip():
@@ -240,8 +246,12 @@ def cmd_init(ns, extra):
     status.set_role("orchestrator", ts=ts, validate=False)
     if ns.mode == "lite":
         status.set_role("planner", state="n/a (lite)", validate=False)
-    rec, _ = jr.build_record(schema, "task_start", jr.parse_pairs(["mode=%s" % ns.mode, "request=%s" % request]),
-                             ts, repo, slug, False, None)
+    pairs = ["mode=%s" % ns.mode, "request=%s" % request]
+    if why is not None:
+        pairs.append("route_reason=%s" % why)
+    if ns.from_direct:
+        pairs.append("from=direct")
+    rec, _ = jr.build_record(schema, "task_start", jr.parse_pairs(pairs), ts, repo, slug, False, None)
     jdata = jr.encode(rec)
     first = log_line(ts, "orchestrator", "task dir created (%s mode; repo %s; base %s)" % (ns.mode, ns.repo_path.strip(), ns.base.strip()))
     os.makedirs(os.path.dirname(task_dir), exist_ok=True)
@@ -259,6 +269,20 @@ def cmd_init(ns, extra):
     print("journal task_start; status planning")
     if marked:
         fresh_tell()
+    return 0
+
+
+def cmd_route(ns, extra):
+    """Record that a session handled a piece of work itself (no task dir): one line in <orch root>/routes.jsonl."""
+    require_write_allowed()
+    why = one_line(ns.why)
+    if not why:
+        raise OrchError("--why is empty (say why this work is direct)", 1)
+    rec = {"ts": now(), "session": st.driver_session_id(), "cwd": os.getcwd(), "route": ns.route, "why": why}
+    root = orch_root()
+    os.makedirs(root, exist_ok=True)
+    jr.append(os.path.join(root, "routes.jsonl"), jr.encode(rec))
+    print("route %s recorded" % ns.route)
     return 0
 
 
@@ -553,6 +577,12 @@ def build_parser():
     sp.add_argument("--base", required=True)
     sp.add_argument("--mode", default="standard")
     sp.add_argument("--request", required=True)
+    sp.add_argument("--why", default=None, help="why this route (journal task_start route_reason)")
+    sp.add_argument("--from-direct", action="store_true", help="the work started as direct (journal task_start from=direct)")
+
+    sp = add("route", cmd_route, "record a direct route (no task): `route direct --why TEXT`")
+    sp.add_argument("route", choices=["direct"])
+    sp.add_argument("--why", required=True)
 
     sp = add("set", cmd_set, "set status.md fixed fields")
     sp.add_argument("items", nargs="*", metavar="FIELD=VALUE")

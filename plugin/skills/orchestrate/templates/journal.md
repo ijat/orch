@@ -13,7 +13,7 @@ else was considered; may be `[]`). Unknown values are `null` — never omitted, 
 
 | kind | when | extra fields |
 |---|---|---|
-| `task_start` | task dir created | `mode` (standard/lite/interactive), `request` (≤ 1 line) |
+| `task_start` | task dir created (`orch init --why` adds `route_reason`; `--from-direct` adds `from: direct`; both only when given) | `mode` (standard/lite; old tasks may read interactive), `request` (≤ 1 line) |
 | `tier_choice` **choice** | before each planner/implementer/director spawn, and any non-default reviewer | `role`, `tier` (`<model>/<effort>`), `tradeoff` (≤ 1 line, see `TIERS.md`) |
 | `spawn` | each subagent spawn, or next work sent to a reused implementer (those lines add reused: true; `agent_id` when `--agent-id` was given: the subagent id a `--reused` send goes to; `orch spawn` adds head=<sha> when status.md `worktree` is a git worktree; it adds session=<id> (`CLAUDE_CODE_SESSION_ID`) when the variable is set, so `orch resume` can tell a role another session spawned; it adds basis=<text> when `--basis` was given: the reason a tier above the role's default (or effort `max`) was allowed, as in the prompt's `basis:` line, clipped to 300 characters; it adds brief_mtime=<epoch seconds of the newest brief of the role's kinds> when the fresh-brief check ran, and no_brief=<why> when `--no-brief` skipped the fresh-brief check of an implementer, code-reviewer, security-reviewer or director spawn; it adds live_writer=<array of evidence strings> when its live-writer check found an earlier implementer pass still active) | `role`, `agent`, `tier`, `steps` (array or null), `usage_5h`, `usage_7d` |
 | `return` | each subagent returns | `role`, `agent`, `outcome` (done/blocked/failed/stopped), `tokens`, `tool_uses`, `duration_ms` (from the completion notice if it reports them, else null) |
@@ -34,7 +34,7 @@ else was considered; may be `[]`). Unknown values are `null` — never omitted, 
 | `direct_edit` | direct-edit allowance used | `what` |
 | `lesson` | lesson file written (`orch lessons add`) or promoted (`orch lessons promote`) | `file` (the lesson file's path), `title`, `promoted_to` (or null) |
 | `cite` | a lesson line in a brief changed what a role did, recorded by `orch cite <id> --for "<what it changed>"` (any role; the guard's allowed `basis: lesson` spawns count as citations too but are not journaled) | `ref` (the lesson id), `for` (what it changed), `role` |
-| `mode_switch` | lite or interactive task moved to standard | `from`, `to`, `reason` (scope_exceeded/ineligible/review_rounds/user), `phase` (plan/implement/review) |
+| `mode_switch` | lite task (or an old interactive one) moved to standard | `from`, `to`, `reason` (scope_exceeded/ineligible/review_rounds/user), `phase` (plan/implement/review) |
 | `judgement` **choice** | any other non-obvious decision you made | `decision`, `confidence` (low/medium/high) |
 | `task_end` | task ends, any outcome | `outcome` (merged/declined/failed_merge/abandoned/handed_to_user), `rounds` |
 | `plan_shape` **choice** | every planner return | `shape` (single/roadmap), `criteria` (array of the planner's test numbers hit: 1 the user asked for a roadmap, 2 a premise only earlier work settles; empty for a single plan), `tier`, `overridden` (bool) |
