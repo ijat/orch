@@ -76,12 +76,14 @@ class Order(unittest.TestCase):
         a = tiers.above_default
         self.assertFalse(a("orch-planner", None, None))
         self.assertFalse(a("orch-planner", "opus", "high"))
-        self.assertFalse(a("orch-planner", "sonnet", "max"))      # below by model
+        self.assertTrue(a("orch-planner", "sonnet", "max"))       # below by model, but effort max needs the user
         self.assertFalse(a("orch-planner", None, "medium"))
         self.assertTrue(a("orch-planner", None, "xhigh"))
         self.assertTrue(a("orch-planner", "fable", None))
         self.assertTrue(a("orch-implementer", None, "xhigh"))
-        self.assertFalse(a("orch-implementer", "haiku", "max"))
+        self.assertTrue(a("orch-implementer", "haiku", "max"))
+        self.assertTrue(a("orch-implementer", None, " MAX "))     # case and surrounding spaces
+        self.assertFalse(a("orch-implementer", "haiku", "high"))
         self.assertTrue(a("orch-planner", "gpt-9", "low"))        # unknown model string
         self.assertTrue(a("orch-planner", "opus", "ultra"))       # unknown effort string
         self.assertTrue(a("orch-security-reviewer-mythos", None, None))

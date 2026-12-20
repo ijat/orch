@@ -17,7 +17,7 @@
 - task_branch: orch/<task-slug>
 - worktree: /abs/path/to/repo/.claude/worktrees/orch-<task-slug> | not yet created | none (user: no worktree)
 - planner_tier: <model>/<effort> — default opus/high; escalated fable/high (SKILL.md § Tier selection)
-- implementer_tier: <model>/<effort> — default sonnet/high (haiku/medium for gated steps); ladder opus/medium → opus/high → opus/max → fable/high (the ladder reaches Fable only after a failed opus/max pass; TIERS.md § Fable outside planning)
+- implementer_tier: <model>/<effort> — default sonnet/high (haiku/medium for gated steps); ladder haiku/medium | haiku/high (guided) → sonnet/high → opus/high → fable/high, then a planner revision or the user (opus/medium is the first route for Opus signals; the ladder reaches Fable after a failed opus/high pass or at fix-and-check cycle 3; TIERS.md § Fable outside planning)
 - review_round: 0/3
 - usage_override: none | <what the user allowed, and when>
 

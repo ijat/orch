@@ -47,11 +47,12 @@ DIR = "orch-director"
 INIT = "orch-init"
 _FABLE_ROLES = (IMPL, CODE, SEC, PREV, DIR)
 
-_O_MED, _O_HIGH, _O_XHIGH, _O_MAX = ("opus", "medium"), ("opus", "high"), ("opus", "xhigh"), ("opus", "max")
+_O_MED, _O_HIGH, _O_XHIGH = ("opus", "medium"), ("opus", "high"), ("opus", "xhigh")
 _F_HIGH = ("fable", "high")
 
 # (kind, token) -> {role: highest tier the token allows}. One row per route TIERS.md allows. `user` takes any role and
 # any tier and is not here; `lesson` and `claude-md` are checked against the cited text and share FILE_CEILING.
+# No token reaches effort `max`: that takes a `user` basis (see MAX_EFFORT and check_spawn).
 TOKENS = {
     ("signal", "flag"): {IMPL: _O_MED},
     ("signal", "unknown_cause"): {IMPL: _O_MED},
@@ -59,14 +60,14 @@ TOKENS = {
     ("signal", "lite"): {IMPL: _O_MED},
     ("signal", "boundary_declined"): {IMPL: _O_HIGH},
     ("signal", "lite_edge"): {IMPL: _O_HIGH},
-    ("failure", "class_repeat"): {IMPL: _O_MED},
-    ("failure", "stuck"): {IMPL: _O_MED},
+    ("failure", "class_repeat"): {IMPL: _O_HIGH},
+    ("failure", "stuck"): {IMPL: _O_HIGH},
     ("failure", "diligence"): {IMPL: _O_HIGH},
     ("failure", "ability"): {IMPL: _O_HIGH},
-    ("failure", "fix_cycle"): {IMPL: _O_MAX},
-    ("failure", "prior_tier_failed"): {IMPL: _O_MAX, PLAN: _F_HIGH},
+    ("failure", "fix_cycle"): {IMPL: _F_HIGH},
+    ("failure", "prior_tier_failed"): {IMPL: _F_HIGH, PLAN: _F_HIGH},
     ("failure", "kept_rung"): {IMPL: _F_HIGH},
-    ("failure", "opus_max_failed"): {r: _F_HIGH for r in _FABLE_ROLES},
+    ("failure", "opus_failed"): {r: _F_HIGH for r in (CODE, SEC, PREV)},
     ("failure", "need_escalate"): {PLAN: _F_HIGH},
     ("failure", "premise_broke"): {PLAN: _F_HIGH},
     ("rule", "shape_roadmap"): {PLAN: _F_HIGH},
@@ -74,14 +75,14 @@ TOKENS = {
     ("rule", "sensitive_diff"): {CODE: _O_XHIGH, SEC: _O_XHIGH},
     ("rule", "sensitive_milestone"): {PREV: _O_MED},
     ("rule", "no_reference"): {INIT: _O_MED},
-    ("rule", "verdict_reversed"): {DIR: _O_MAX},
+    ("rule", "verdict_reversed"): {DIR: _F_HIGH},
     ("rule", "capability"): {r: _F_HIGH for r in _FABLE_ROLES},
     ("rule", "measured"): {r: _F_HIGH for r in _FABLE_ROLES},
-    ("rule", "urgency"): {r: _F_HIGH for r in _FABLE_ROLES},
 }
 KINDS = ("user", "signal", "rule", "failure", "lesson", "claude-md")
 FILE_KINDS = ("lesson", "claude-md")             # backed by a file: the file is read, and FILE_CEILING caps the tier
 FILE_CEILING = _F_HIGH                           # the highest tier any token reaches; above it only `user`
+MAX_EFFORT = "max"                               # no role runs at it unless the user asks: only a `user` basis allows it
 
 QUOTE_MIN = 12
 ASK_MIN = 12
@@ -190,14 +191,15 @@ def spawn_tier(key, model, effort):
 
 
 def above_default(key, model, effort):
-    """True when the spawn runs above the role's default (the mythos variant always does); an unknown model or
-    effort string counts as above."""
+    """True when the spawn needs a `basis:` line: it runs above the role's default (the mythos variant always does),
+    or at effort `max` on any model, even below the default's rank; an unknown model or effort string counts as
+    above."""
     if key == MYTHOS:
         return True
     m, e = spawn_tier(key, model, effort)
     if m is None or e is None:
         return True
-    return rank((m, e)) > rank(default_of(key))
+    return e == MAX_EFFORT or rank((m, e)) > rank(default_of(key))
 
 
 def fits(kind, token, key, tier):
@@ -574,6 +576,11 @@ FORMS = (
 
 def _refuse(code, why, role, tier, default):
     shown = "%s/%s" % tuple(x or "?" for x in tier)
+    if tier[1] == MAX_EFFORT:
+        reason = ("orch tier guard: %s at %s runs at effort `max`, which orch never picks itself: it needs the user's "
+                  "own words, and %s. The first line of the prompt must be:\n  %s\nOr spawn at a lower effort."
+                  % (role, shown, why, FORMS[0]))
+        return Verdict(False, code, reason, None)
     reason = ("orch tier guard: %s at %s is above its default tier (%s/%s), and %s. "
               "The first line of the prompt must be one of:\n  %s\n"
               "Or spawn at the default tier (%s/%s)."
@@ -600,7 +607,8 @@ def check_form(agent, tier, text):
 
 
 def check_spawn(tool_input, transcript_path=None, root=None, verify=True):
-    """Verdict for a spawn of a checked role. Allowed silently (code 'default') at or below the role's default.
+    """Verdict for a spawn of a checked role. Allowed silently (code 'default') at or below the role's default,
+    unless the effort is `max`, which takes a `user` basis on every model.
     `verify=False` checks the form and the token table only (user quote, CLAUDE.md and lesson are not looked up)."""
     sub = tool_input.get("subagent_type")
     key = resolve_role(sub) or agent_key(sub)
@@ -617,10 +625,14 @@ def check_spawn(tool_input, transcript_path=None, root=None, verify=True):
     except BasisError as exc:
         return _refuse("bad-basis", "the basis line is malformed: %s" % exc, role, tier, default)
     if basis is None:
+        if tier[1] == MAX_EFFORT:
+            return _refuse("max-user", "the prompt has no `basis: user | \"...\"` line", role, tier, default)
         return _refuse("no-basis", "the prompt has no `basis:` line", role, tier, default)
     if key == MYTHOS and basis.kind != "user":
         return _refuse("mythos-basis", "%s takes a `user` basis only (the user accepted the Mythos offer or asked)"
                        % role, role, tier, default)
+    if tier[1] == MAX_EFFORT and basis.kind != "user":
+        return _refuse("max-user", "effort `max` takes a `user` basis only (not `%s`)" % basis.kind, role, tier, default)
     if basis.kind in ("signal", "rule", "failure"):
         res = fits(basis.kind, basis.token, key, tier)
         if res == "unknown-token":

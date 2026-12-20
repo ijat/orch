@@ -51,18 +51,18 @@ without a sha can't satisfy `orch merge`: it refuses and the merge goes to the u
 
 One agent file per role; the **tier** is chosen per spawn by passing `model` and `effort` to the
 `Agent` tool (both override the file's defaults). Write a tier
-as `<model>/<effort>`, e.g. `opus/max`. Models: `haiku | sonnet | opus | fable` (aliases, never pinned IDs, so roles track the newest model — see `TIERS.md`); the one pinned ID is Mythos, in the rendered agent `orch:security-reviewer-mythos` (step 5). Efforts:
+as `<model>/<effort>`, e.g. `opus/high`. Models: `haiku | sonnet | opus | fable` (aliases, never pinned IDs, so roles track the newest model — see `TIERS.md`); the one pinned ID is Mythos, in the rendered agent `orch:security-reviewer-mythos` (step 5). Efforts:
 `low | medium | high | xhigh | max` (a level a model doesn't support falls back to the highest one
-below it).
+below it). No role runs at `max` unless the user asks for it: the tier guard refuses it without a `user` basis (`TIERS.md` § Tier table).
 
 | Role | `subagent_type` | Default tier | Escalation ladder |
 |---|---|---|---|
 | Planner | `orch:planner` | `opus/high` | → `fable/high` only by § Tier selection (user, roadmap, planner flag, design failure); above it, the user |
-| Implementer | `orch:implementer` | `sonnet/high` | → `opus/medium` → `opus/high` → `opus/max` → `fable/high` (the ladder reaches Fable only after a failed `opus/max` pass; otherwise `TIERS.md` § Fable outside planning); `haiku/medium` for gated steps (`TIERS.md`) |
+| Implementer | `orch:implementer` | `sonnet/high` | → `opus/high` → `fable/high`, then a planner revision or the user (`opus/medium` is the first route for Opus signals; the ladder reaches Fable after a failed `opus/high` pass or at fix-and-check cycle 3; otherwise `TIERS.md` § Fable outside planning); `haiku/medium` for gated steps (`TIERS.md`) |
 | Code reviewer | `orch:code-reviewer` | `opus/high` | — |
 | Security reviewer | `orch:security-reviewer` | `opus/high` | — **by rule** (step 5) or on request; every run or skip journaled. `orch:security-reviewer-mythos` (`mythos/high`) only after the user accepts a Mythos offer or asks (step 5) |
 | Plan reviewer | `orch:plan-reviewer` | `sonnet/high` | — roadmaps, plans written at `fable/high` and plans whose Summary names an `undo:` artifact only (`PROGRAM.md` §1) |
-| Director | `orch:director` | `opus/high` | → `opus/max` after the user reverses an accepted verdict — plan steps marked `visual:` only (step 7) |
+| Director | `orch:director` | `opus/high` | → `fable/high` after the user reverses an accepted verdict — plan steps marked `visual:` only (step 7) |
 | Explorer | `orch:explorer` | `haiku/low` | read-only lookups and claim checks |
 | Graph | `orch:graph` | `haiku/low` | keeps the code index (orch-index) fresh (check; rebuild when stale or missing; install a missing binary once, only under its install conditions); you, the planner or the user call it, never the explorer. The explorer is the only role that queries the index |
 | Executor | `orch:executor` | `haiku/low` | runs builds/tests/lint, returns a digest |

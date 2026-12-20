@@ -76,7 +76,7 @@ read the source yourself.
    decision it depends on hasn't been made yet. Also read every `split` cell against the work: each
    reason must be true of that milestone (a feature list cut into one milestone per feature with
    filler reasons is a `blocker`).
-3. **Tier and mode choices.** A tier or mode that doesn't fit the milestone or step (`opus/max` on
+3. **Tier and mode choices.** A tier or mode that doesn't fit the milestone or step (`fable/high` on
    wiring, `sonnet` or lite on a concurrency core, lite on anything that breaks the lite rules). Use
    `${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/TIERS.md`; don't re-argue a choice whose `tradeoff` already answers it.
 4. **Contracts.** Interfaces or invariants a later milestone or step relies on that the plan doesn't
