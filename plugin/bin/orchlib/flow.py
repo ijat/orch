@@ -731,9 +731,9 @@ def register(add):
     sp.add_argument("--trigger", default=None)
     sp.add_argument("--note", default=None)
     sp.add_argument("--basis", default=None,
-                    help='why the tier is above the role\'s default, the text of the prompt\'s `basis:` line: user | "<quote>", '
+                    help='why the tier is above the role\'s default or at effort max, the text of the prompt\'s `basis:` line: user | "<quote>", '
                          'signal | <token>, rule | <token>, failure | <token>, lesson | <scope>/<name>, claude-md | <path> | "<quote>"; '
-                         'required above the default (form and token table are checked here, a user quote by the hook)')
+                         'required above the default or at effort max (form and token table are checked here, a user quote by the hook)')
     sp.add_argument("--no-brief", dest="no_brief", default=None, metavar="WHY",
                     help="implementer, code-reviewer, security-reviewer and director are refused without a brief of their kind "
                          "(a newer one after a run that returned done; a lite task's implementer is not checked); this skips that "

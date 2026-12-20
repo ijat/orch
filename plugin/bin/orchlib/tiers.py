@@ -170,7 +170,7 @@ def is_orch_name(sub):
 
 
 def needs_basis(key):
-    """True for a role whose spawn above its default tier carries a `basis:` line (not the three cheap roles)."""
+    """True for a role whose spawn above its default tier, or at effort `max`, carries a `basis:` line (not the three cheap roles)."""
     return checked(key) and key not in CHEAP
 
 

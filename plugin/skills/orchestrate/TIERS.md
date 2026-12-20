@@ -48,7 +48,7 @@ more consolidated tool calls, less preamble, terser output. The reference's guid
 - `high`: the floor for anything intelligence-sensitive.
 - `xhigh`: the usual best for coding and agentic work on recent models. (For implementer spawns on
   the 5.5 models, § Implementer routing decides when it is used.)
-- `max`: only when correctness matters more than cost.
+- `max`: only when correctness matters more than cost, and only on the user's request (§ Tier table).
 
 The current generation is recalibrated: Opus 5.5 at `medium` matches or beats Opus 5 at `high` on
 multistep coding; Sonnet 5.5's starting point for agentic coding is `medium`, Haiku 5.5's is
@@ -176,7 +176,7 @@ revisions, review blockers, retro), with dates and tiers redacted.
 For every role except the planner, `fable/high` needs one of these four, and the orchestrator decides and
 journals which:
 
-1. The role's highest listed Opus tier failed on the same work: the implementer's `opus/high` rung, a reviewer's `opus/high` (or `opus/xhigh`, where its row lists it).
+1. The role's highest listed Opus tier failed on the same work: the implementer's `opus/high` rung, a code or security reviewer's `opus/high` (or `opus/xhigh`, where its row lists it), the plan reviewer's `opus/medium`. The director has no token for this reason: it reaches Fable only by reason 4 (after a reversed verdict).
 2. A named capability Opus lacks, stated as a claim the orchestrator checks before spawning.
 3. A measured result in this file where Fable beats the Opus tier for that role. None exists yet: the bench
    above is planner-only.
@@ -316,9 +316,13 @@ When a Haiku spawn returns `done`, read its `contract-check` in `notes.md` befor
     `cause: from-fix` (a missing or unreadable `cause:` reads as from-fix; an `S<n>` id always climbs). Cycle 2 goes one
     rung up the ladder from cycle 1's tier (`sonnet/high` or `opus/medium` → `opus/high`); cycle 3 goes to `fable/high`, or stays
     there if the ladder already reached it. Cycle 3 skips a rung only when cycle 1 ran below `sonnet/high` (an exact-edit list at
-    `haiku/medium`). Under No Fable cycle 3 goes to `opus/high`; under No Opus to `sonnet/xhigh`.
+    `haiku/medium`). Under a cap cycle 3 goes to the cap's highest rung (No Fable: `opus/high`; No Opus: `sonnet/xhigh`) when
+    cycle 2 ran below it. When cycle 2 already ran at that rung, cycle 3 is not started automatically: park a question
+    (`orch ask`) first, whose options are to lift the cap for this one pass (`fable/high`, or the next rung the user allows) or
+    to spend cycle 3 at the capped tier; the answer decides cycle 3's tier, and the 3-cycle cap does not change.
     A climb is a `post-failure` fresh spawn (the tier changed, so `--reused` refuses), given the prior diff, notes and the
-    check's findings.
+    check's findings, with basis `failure | fix_cycle` at cycle 3. If the user picks the capped tier the tier is the same and
+    `--reused` would not refuse: still spawn fresh, never `--reused`.
   - **stay** when every open item is a new finding with `cause: other` (a pre-existing defect, or scope the orchestrator
     added): the same tier, and the same implementer resumed with `orch spawn implementer --reused` (SKILL.md step 7), not
     a `post-failure` spawn and no `fix_cycle` token.
@@ -360,6 +364,9 @@ never sideways or down for the same work (one exception: an exact-edit fix list,
 - **Skip a rung** only when the failure reveals a signal the first routing missed: run the
   procedure again with it (a Haiku step that turned out to touch concurrency → `opus/medium`). [judgment]
 - **Fable** (implementer and every other non-planner role) needs one of the four reasons in § Fable outside planning. The failure ladder alone reaches it only after a failed `opus/high` pass on this work (fix-and-check cycle 3 is the other route), never from Haiku, Sonnet or `opus/medium`, and no planner flag starts it. [current rule]
+- **Under a cap** the ladder ends at the cap's highest rung (No Fable: `opus/high`; No Opus: `sonnet/xhigh`), then the user. Fix-and-check
+  cycle 3 follows the same rule: when cycle 2 already ran at that rung, it starts only after the user's answer to a parked
+  question (§ Fix rounds). [judgment]
 - Every `post-failure` pass gets the prior diff, notes and findings (SKILL.md).
 
 ### Cells
@@ -391,9 +398,9 @@ never sideways or down for the same work (one exception: an exact-edit fix list,
 | Situation | Routing | Basis |
 |---|---|---|
 | No Haiku, or a repo lesson such as "no cheaper tiers" | gate-passing steps, pilots and exact-edit fixes → `sonnet/high` (`sonnet/medium` is allowed at 5h WARN, not required) | [observed] |
-| No Opus (and so no Fable unless the user says otherwise) | Opus-signal steps → `sonnet/xhigh`; ladder `haiku/medium → sonnet/high → sonnet/xhigh` → the user | [judgment] |
+| No Opus (and so no Fable unless the user says otherwise) | Opus-signal steps → `sonnet/xhigh`; ladder `haiku/medium → sonnet/high → sonnet/xhigh` → the user. Fix-and-check cycle 3 after cycle 2 ran at `sonnet/xhigh`: a parked question first (§ Fix rounds) | [judgment] |
 | Sonnet only | as no Opus; gate-passing steps → `sonnet/high` (`sonnet/medium` at 5h WARN) | [measured] |
-| No Fable | the ladder ends at `opus/high` → the user | [judgment] |
+| No Fable | the ladder ends at `opus/high` → the user. Fix-and-check cycle 3 after cycle 2 ran at `opus/high`: a parked question first (§ Fix rounds) | [judgment] |
 | Effort ceiling, e.g. ≤ medium | `haiku/medium` gated, `sonnet/medium` otherwise, `opus/medium` for signals; escalate by model only | [observed] |
 | 5h WARN, STALE or UNKNOWN | no proactive `opus/high`, except a `boundary` step whose due security review the user declined (it keeps `opus/high`; if that can't run, pause); signal steps keep `opus/medium` (the plan earned it); no proactive Fable (an earned post-failure Fable pass still runs); finish-point Mythos offers recommend `opus/high` (§ Mythos security review); batch fix findings; never send a step that fails the gate to Haiku for budget — pause instead | [judgment] |
 | 5h STOP | pause (SKILL.md) | [current rule] |
@@ -438,7 +445,7 @@ A default-tier choice can use `"default: no factor pushes up or down"`.
 
 ### Basis
 
-A spawn above the Default column of § Tier table carries one line, first in its prompt (`orch brief --basis`
+A spawn above the Default column of § Tier table, or at effort `max` on any role (a `user` basis only), carries one line, first in its prompt (`orch brief --basis`
 prints it; `orch spawn --basis` checks it and journals it):
 
 ```
