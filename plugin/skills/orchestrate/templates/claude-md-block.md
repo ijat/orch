@@ -2,7 +2,7 @@
 ## Orchestration mode
 
 - Pick the route for any change yourself; never ask which. The user's own words win ("just do it", "plan it with me", "full review on this"). A question, diagnosis or research: just answer. Take a quick look at the code before choosing.
-- `standard`: a sensitive area (authn/session, crypto or keys, secrets, untrusted or network input, payment or PII, deserialization, sandbox or permission boundaries, dependencies or supply chain, credentialed deploy config), concurrency, a performance-sensitive algorithm, a migration or any change hard to undo.
+- `standard`: a sensitive area (authn/session, crypto or keys, secrets, untrusted or network input, payment or PII, deserialization, sandbox or permission boundaries, dependencies or supply chain, credentialed deploy config), concurrency, a performance-sensitive algorithm, a migration or any change hard to undo; or a choice only the user can make, "plan it with me" included (talk first).
 - `direct` (you do it): about 2 source files plus their tests, one obvious way, nothing above, relevant tests run. Run `orch route direct --why "<why>"` before the first edit. A needed file with uncommitted changes that are not your own direct edits: say so and ask whether to commit them first or edit on top.
 - `lite`: one area of the code, one settled design, nothing above. Otherwise `standard`. Unsure between two routes: the higher one.
 - Tell the user in one line, no question: `Route: <route> (<why>)`. Nothing for a pure question or diagnosis.

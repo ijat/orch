@@ -101,8 +101,8 @@ which mode to run. Say it in plain words to override ("just do it", "plan it wit
 | **Standard** | larger or riskier changes, anything sensitive | a planner agent | implementer agents |
 | **Program** | work you ask to plan in milestones, or whose later steps wait on earlier results | a roadmap, then a plan per milestone | implementer agents |
 
-When a choice is yours alone (what it should do or look like), Claude talks it through with you first, records your
-answers, and a planner writes the plan from them. Work that starts direct and grows is raised to lite or standard with
+When a choice is yours alone (what it should do or look like), Claude takes the standard route, talks it through with you first,
+records your answers, and a planner writes the plan from them. Work that starts direct and grows is raised to lite or standard with
 its edits carried over as a patch.
 
 On lite, standard and program you approve the plan, and review runs before the merge. In a new or empty repo, orch first offers

@@ -42,7 +42,7 @@ with `need: scope_exceeded — <which>`, write what you found into `plan.md` Fin
 That's a success, not a failure: a real planner takes over from your findings.
 
 **Starting patch.** A prompt or brief that names `artifacts/direct.patch` carries the session's own earlier edits, already taken
-out of the checkout: read it, build the plan on it, and apply it in the worktree in phase 2 (`git apply`) before your own edits.
+out of the checkout: read it, name its path in the plan's **Findings** and in the step that applies it, build the plan on it, and apply it in the worktree in phase 2 (`git apply`) before your own edits.
 
 **Revisions (phase 1).** User feedback arrives by message; append a `## Revision N` section, don't
 rewrite.

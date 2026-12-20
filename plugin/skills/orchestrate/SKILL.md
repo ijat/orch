@@ -529,14 +529,16 @@ and a choice is still not asked (§ What decides: auto-memory decides nothing).
 
 - A question, diagnosis, research or status check: answer it; no route, no line.
 - **standard** when the work touches a step 5 sensitive area, concurrency, a performance-sensitive algorithm, a migration or any change
-  that is hard to undo.
+  that is hard to undo, or needs a talk first (step 4: a choice only the user can make; "plan it with me" always does).
 - **direct** when it is about 2 source files plus their tests, one obvious way to do it, nothing sensitive, and the relevant
   tests run. Take a quick look at the code before choosing. **lite** when it is one area of the code with one settled design and
   nothing sensitive (no file or step count). Everything else is **standard**. When unsure between two routes, the higher one.
 - Say it in one line, no question: `Route: <route> (<why>)`. Before the first direct edit run `orch route direct --why "<why>"`
   (no task directory is made). Direct work has no plan gate and no separate review: test it as a change you would review.
-- **Uncommitted changes.** A file whose whole uncommitted diff is this session's own direct edits counts as clean: the work stays
-  direct, the limit counts all of that uncommitted work together, and a later patch carries both. If any uncommitted change in a
+- **Uncommitted changes.** A file whose whole uncommitted diff is this session's own direct edits counts as clean for work that is direct by the
+  limits: it stays direct, the limit counts all of that uncommitted work together, and a later patch carries both. New work that is lite or
+  standard from the start and changes or builds on files with this session's finished direct edits: the worktree would start without them, so ask
+  whether to commit them first (recommended: only those files, before `orch init`) or carry them over as a raise does (below). If any uncommitted change in a
   needed file is not the session's, or you cannot tell: say so and ask whether to commit it first or edit on top. If the user chose
   "on top" and the work must later be raised, the patch cannot separate the edits: stop and ask, take nothing out.
 - A lite or standard route is the request to orchestrate: the task runs in a git worktree by default (step 6), even if the user
@@ -546,18 +548,34 @@ and a choice is still not asked (§ What decides: auto-memory decides nothing).
 
 **Changing the route.** The route only goes up once work has started.
 
-- **Raise** direct to lite or standard when direct work passes the limit above, meets a sensitive area, or the same fix fails twice.
-  The session's own edits are carried over as a patch, run at the repository root (`git apply` skips paths outside the current
-  directory). First `orch init … --from-direct --why "<why>"`, then, in order: `mkdir -p <task dir>/artifacts`; `git add -N <own new files>`
-  and, at the end, `git reset -q -- <own new files>`, both only when the session created new files (with an empty list they would
-  touch the user's staged work); `git diff --binary -- <own files> > <task dir>/artifacts/direct.patch`; `git apply -R --check <patch>`;
-  `git apply -R <patch>`; then the reset (it clears the intent-to-add entries `git apply -R` leaves as ` D`). Only the session's own
-  files appear in any command, so nothing that is not the session's changes, in the files or in the index. Any failure stops the
-  sequence there: say so and ask. Tell the user at the raise that the edits moved to `<patch>`. Name the patch path in the planner's
-  or lite agent's spawn prompt as a starting point; the implementer applies it in the worktree if the plan says so. If the raised
-  task ends without a merge (plan declined, abandoned), give the user the patch path and offer to apply it; never apply it by yourself,
-  since the checkout may have changed and the edits may be why the task was raised.
-- **Lower** only before the plan is approved: standard to lite before a planner is spawned, or to direct by ending the task
+- **Raise** direct to lite or standard when direct work passes the limit above, meets a sensitive area, turns out to need a talk
+  (step 4; then standard), or the same fix fails twice. The session's own edits move out of the checkout into a patch.
+  - `<own files>`: every path with this session's uncommitted edits that the work changes or builds on, whether unstaged, staged, new,
+    deleted or renamed (both names). Edits of an earlier request in the same file go along. `<own new files>`: those of them not in `HEAD`.
+    `<patch>`: `<task dir>/artifacts/<name>`, `<name>` being `direct.patch`. Only own files appear in any command, so the user's files and index stay as they are.
+  - Run these in order at the repository root (`git apply` skips paths outside the current directory), and act on no `next:` line
+    before the last one. Skip 5 and 10 when there are no new files: with an empty list they would touch the user's staged work.
+    No own files left uncommitted: run only 2, there is no patch.
+    1. `git status --porcelain --untracked-files=all`: make the two lists from it. An own file that also holds a change that is not the session's, or you cannot tell: stop and ask.
+    2. `orch init <repo> <slug> … --from-direct --why "<why>"` (step 3 has the other options)
+    3. `mkdir -p <task dir>/artifacts`
+    4. `git reset -q -- <own files>`: unstages the session's own edits; the diff below sees only unstaged ones.
+    5. `git add -N -- <own new files>`
+    6. `git diff --binary -- <own files> > <patch>`: never over an existing patch, which may be the only copy; a retry skips 2 and takes `direct-2.patch` as `<name>`.
+    7. `git apply -R --check <patch>`
+    8. `orch log -t <repo>/<slug> "raised from direct: own edits in artifacts/<name>; files: <own files>; finished work to keep: <files or none>"`: before the edits leave, so a
+       later session finds them. Keep the path relative: `orch resume` cuts the line at 140 characters.
+    9. `git apply -R <patch>`
+    10. `git reset -q -- <own new files>`: clears the intent-to-add entries 9 leaves as ` D`.
+    11. `git status --porcelain -- <own files>`: must print nothing.
+  - Any failure stops the sequence there: say so and ask. Up to 8 the edits are still complete in the checkout; from 9 on
+    the patch is complete: keep it. Once the task exists, `orch log` which of the two it is.
+  - Tell the user at the raise that the edits moved to `<patch>`. Name the patch path in the planner's or lite agent's spawn prompt as a
+    starting point, and which of its edits are finished work the plan must keep; the plan names the path, and the implementer applies it
+    in the worktree if the plan says so. A session that resumes the task from that log line does the same.
+  - If the raised task ends without a merge (plan declined, abandoned), give the user the patch path and offer to apply it; never apply it
+    by yourself, since the checkout may have changed and the edits may be why the task was raised.
+- **Lower** only before the plan is approved: standard to lite before a planner is spawned (never after a talk), or to direct by ending the task
   `abandoned` with the reason (and the work done as direct, with `orch route direct`). After approval it never goes down.
 - **Old tasks.** A task whose `status.md` says `mode: interactive` still reads. On resume it continues as standard and keeps
   an existing plan; nothing is migrated.
@@ -614,7 +632,8 @@ input, not work: offer one to the user only when it touches the request, and giv
 
 **Talk first** — only when a choice is the user's alone to make (what it should do, look like or leave out; one you can
 settle by reading the code is not one, and the plan's shape, tiers and other orch matters are not). "Plan it with me" means
-talk first. Ask before the planner is spawned, through the normal question channel (§ Panel questions), write each answer to the
+talk first. Work that needs a talk is standard, however small: direct work is raised first (step 1), a lite task not yet approved switches
+to standard (`LITE.md`). Ask before the planner is spawned, through the normal question channel (§ Panel questions), write each answer to the
 task's `notes.md` as a decision (`orch append notes --as orchestrator`, heading `user decision`), and name `notes.md` in the planner's
 spawn prompt as its findings. After a talk the planner is `opus/high` whatever this session's own model and effort (unless § Tier selection raises it), with
 `tradeoff` `plan from recorded decisions`. No talk, no change: the plan gate, review and merge are as for any task.
