@@ -32,7 +32,7 @@ here (step 5, step 7, § Tier selection, § Checkpoints and questions, ...) are 
     and never skipped. In lite the round cap is `LITE.md`'s switch to standard.
   - **At the cap** (check 3 still open): this cap is never raised.
     - A **blocker** open is step 9's stop: park a question (`orch ask`) whose options name the disputed or stuck
-      finding; a fresh `fable/high` pass happens only if the user picks it there. After the user's answer
+      finding; any further `fable/high` pass happens only if the user picks it there. After the user's answer
       (`orch answer`), whatever it chose (a further fix, or a ruling that the finding is not a defect), `orch brief review`
       briefs round N+1 over the open blocker, range from round N's reviewed sha. A ruling is written into the finding's
       `resolution` in `review.md` and passed in the round's `--extra`, so the round N+1 reviewer sees the finding as
@@ -154,7 +154,7 @@ yourself. `pre-existing:` findings are not routed (step 9), are not in the journ
 5. Increment `review_round` in `status.md` for each real round, never for a check; log it
    (`orch set review_round=<n>/3 --log "<round n>"`); the brief numbers its round from the journal, so `review_round` is a display field set after the brief.
 
-After cycle 3 of a round with a blocker still open, **stop**: the cycle cap is never raised and you spend no pass of your own on it. Park a question (`orch ask`) whose options name the disputed or stuck finding; Fable happens only if the user picks it there. Once the user has answered (`orch answer`), `orch brief review` briefs round N+1 over the open blocker (§ Review loops, at the cap).
+After cycle 3 of a round with a blocker still open, **stop**: the cycle cap is never raised and you spend no pass of your own on it. Park a question (`orch ask`) whose options name the disputed or stuck finding; any further Fable pass happens only if the user picks it there. Once the user has answered (`orch answer`), `orch brief review` briefs round N+1 over the open blocker (§ Review loops, at the cap).
 
 After round 3 with a blocker (or a routed security finding) still open, **stop** — no fourth round at the same tier. The same
 stop applies when a commit awaits review after round 3 (§ Review loops, the tip-moved case) and when a fresh round is due after round 3 (a blocker chain that passed in round 3; in lite the round cap is `LITE.md`'s switch to standard): no round 4 without the

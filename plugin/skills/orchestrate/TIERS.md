@@ -48,7 +48,7 @@ more consolidated tool calls, less preamble, terser output. The reference's guid
 - `high`: the floor for anything intelligence-sensitive.
 - `xhigh`: the usual best for coding and agentic work on recent models. (For implementer spawns on
   the 5.5 models, § Implementer routing decides when it is used.)
-- `max`: only when correctness matters more than cost.
+- `max`: only when correctness matters more than cost, and only on the user's request (§ Tier table).
 
 The current generation is recalibrated: Opus 5.5 at `medium` matches or beats Opus 5 at `high` on
 multistep coding; Sonnet 5.5's starting point for agentic coding is `medium`, Haiku 5.5's is
@@ -69,7 +69,7 @@ Weigh these for every non-default choice:
 - **User caps come first.** If the user limits tiers ("no Opus", "Sonnet only", "no Fable this
   week"), that is a hard ceiling above every factor below. Log it once as an `override` journal
   event. Then escalate *within* the cap by raising effort: e.g. with Opus banned, planners and
-  reviewers run at `sonnet/xhigh` or above, and the implementer follows § Implementer routing →
+  reviewers run at `sonnet/xhigh`, and the implementer follows § Implementer routing →
   Caps and pressure. The tier table's Never and default-only cells yield to a cap (§ Tier table). If the cap stops a needed escalation (the work keeps failing at the capped
   ceiling), tell the user what the cap is costing; don't quietly break it.
 
@@ -81,11 +81,9 @@ Weigh these for every non-default choice:
   Sonnet there; in real repos it skips the items no test checks); not design. Sonnet handles most
   implementation. Opus handles ambiguous design and hard debugging. Fable is the planner's one escalated tier
   (§ Tier table); for every other role it needs one of the four reasons in § Fable outside planning.
-- **Performance / urgency:** is the user waiting? Fable turns can run for minutes, and `max` effort
-  is slower than `high`. If the user said it's urgent, prefer a faster tier and say what that risks.
-  Fable counts as the faster tier only where the Opus tier it replaces is `opus/max` (planner bench: `fable/high`
-  ~10 min faster per plan than `opus/max`, which a planner runs at only on the user's request); against `opus/medium` or `opus/high` it is slower and costlier, so urgency never raises
-  to it from those.
+- **Performance / urgency:** is the user waiting? Fable turns can run for minutes, and higher effort
+  is slower than lower. If the user said it's urgent, prefer a faster tier and say what that risks. Against
+  `opus/medium` or `opus/high` Fable is slower and costlier, so urgency never raises a tier and is no reason for Fable.
 - **Cost:** check `orch usage` first. At `WARN` stay on or below the default tier
   unless a higher one is already earned. A Fable spawn needs no user notice or approval; its `tier_choice`
   journal line, with the reason, is the record.
@@ -105,11 +103,15 @@ user notice or approval; the `tier_choice` or `escalation` journal line with its
 
 A user cap (§ The factors) overrides a Never or default-only cell, so a capped role always has a tier: run it at the
 nearest tier the cap allows, raising effort inside the cap. With Opus banned, planners, reviewers and the director
-run at `sonnet/xhigh` or above; with Haiku banned, the explorer, executor and graph run at `sonnet/low`. The
+run at `sonnet/xhigh`; with Haiku banned, the explorer, executor and graph run at `sonnet/low`. The
 implementer follows § Caps and pressure. A cap that leaves a role no tier at all is for the user (a parked
 question), not for a quiet substitute.
 
-The `orch hook tier` PreToolUse hook guards every row. The three cheap rows (Explorer, Executor, Graph) are enforced twice: the hook denies a spawn at any tier but `haiku/low` or `sonnet/low` (or under `CLAUDE_CODE_SUBAGENT_MODEL*` forcing), and each role refuses to work when its system prompt names a model other than Haiku or Sonnet. For every other role the hook denies a spawn above the Default column unless the prompt's first `basis:` line gives an allowed reason (§ Record it, Basis); a spawn at or below the default is never touched. The Mythos variant counts as above the Security reviewer's default and takes a `user` basis only. `ORCH_TIER_GUARD=0` in the env turns both checks off. A `fork` is not covered: it runs on the parent's model and neither check can tell it from any other fork.
+**No role runs at `max` effort, on any model, unless the user asks for it** (journal an `override`). The hook refuses
+effort `max` on every role that takes a basis, `haiku/max` and `sonnet/max` included, unless the prompt's `basis:` line is a
+`user` basis whose quote is in this session; no signal, rule, failure, lesson or CLAUDE.md basis allows it.
+
+The `orch hook tier` PreToolUse hook guards every row. The three cheap rows (Explorer, Executor, Graph) are enforced twice: the hook denies a spawn at any tier but `haiku/low` or `sonnet/low` (or under `CLAUDE_CODE_SUBAGENT_MODEL*` forcing), and each role refuses to work when its system prompt names a model other than Haiku or Sonnet. For every other role the hook denies a spawn above the Default column unless the prompt's first `basis:` line gives an allowed reason (§ Record it, Basis); a spawn at or below the default is never touched, unless its effort is `max` (above). The Mythos variant counts as above the Security reviewer's default and takes a `user` basis only. `ORCH_TIER_GUARD=0` in the env turns both checks off. A `fork` is not covered: it runs on the parent's model and neither check can tell it from any other fork.
 
 | Role | Default | Allowed, and when | Never | Basis |
 |---|---|---|---|---|
@@ -118,7 +120,7 @@ The `orch hook tier` PreToolUse hook guards every row. The three cheap rows (Exp
 | Code reviewer | `opus/high` | `opus/xhigh` for a large or sensitive diff. `fable/high` only by § Fable outside planning | `sonnet/*` and `haiku/*` as the reviewer; `fable/medium`, `fable/low`, `fable/max` | [judgment, observed] |
 | Security reviewer | `opus/high` | `opus/xhigh` for a large or sensitive diff. `mythos/high` (`orch:security-reviewer-mythos`) only after the user accepts a Mythos offer or asks (§ Mythos security review). `fable/high` only by § Fable outside planning | `sonnet/*` and `haiku/*` (widest refusal sets, no fallback on Haiku; § The factors, Limitations); `fable/medium`, `fable/low`, `fable/max` | [judgment; model facts above] |
 | Plan reviewer | `sonnet/high` | `opus/medium` if any milestone is sensitive. Runs only on a roadmap, a plan written at `fable/high` (or at a user-requested tier above `opus/high`), or a plan whose Summary names an `undo:` artifact. `fable/high` only by § Fable outside planning | `haiku/*`; `fable/medium`, `fable/low`, `fable/max` (it checks four questions, it does not re-plan) | [judgment] |
-| Director | `opus/high` | `opus/max` after the user reverses an accepted verdict; `visual:` plan steps only. `fable/high` only by § Fable outside planning | `fable/medium`, `fable/low`, `fable/max` | [judgment] |
+| Director | `opus/high` | `fable/high` after the user reverses an accepted verdict (rule `verdict_reversed`); `visual:` plan steps only. Otherwise `fable/high` only by § Fable outside planning | `fable/medium`, `fable/low`, `fable/max` | [judgment] |
 | Explorer | `haiku/low` | the default only (read-only lookups and claim checks) | anything else, `fable/*` included | [judgment] |
 | Executor | `haiku/low` | the default only (it runs commands and returns a digest) | anything else, `fable/*` included | [judgment] |
 | Graph | `haiku/low` | the default only (it keeps the code index fresh) | anything else, `fable/*` included | [judgment] |
@@ -174,13 +176,12 @@ revisions, review blockers, retro), with dates and tiers redacted.
 For every role except the planner, `fable/high` needs one of these four, and the orchestrator decides and
 journals which:
 
-1. An `opus/max` pass on the same work failed (the ladder's last rung).
+1. The role's highest listed Opus tier failed on the same work: the implementer's `opus/high` rung, a code or security reviewer's `opus/high` (or `opus/xhigh`, where its row lists it), the plan reviewer's `opus/medium`. The director has no token for this reason; after a reversed verdict it uses reason 4.
 2. A named capability Opus lacks, stated as a claim the orchestrator checks before spawning.
 3. A measured result in this file where Fable beats the Opus tier for that role. None exists yet: the bench
    above is planner-only.
-4. Urgency: the user is waiting and the Opus tier it would replace is `opus/max`. The bench measured Fable
-   ~10 min faster than `opus/max` per plan; that speed gain is unmeasured for other roles. Urgency never raises
-   to Fable from `opus/medium` or `opus/high`.
+4. A route this file prescribes: the implementer's fix-and-check cycle 3 (§ Fix rounds), or the director after
+   the user reverses an accepted verdict (§ Tier table). Urgency is not a reason: it never raises a tier.
 
 "Complex", "important" and "to be safe" are not reasons. A role that wants Fable returns `blocked` with
 `need: tier — <reason>`; the orchestrator grants it, picks an Opus rung instead, or re-briefs, and journals the
@@ -301,7 +302,7 @@ When a Haiku spawn returns `done`, read its `contract-check` in `notes.md` befor
 - **Fix rounds** (one batch per review, SKILL.md § Review loops) start at `sonnet/high` whatever tier wrote the code — no writer floor. They go to
   `opus/medium` only when the fix itself carries a `flag` (it changes the concurrency protocol, the
   algorithm or the state change the step was flagged for, not a rename or a log line beside it),
-  `unknown_cause` (the finding's cause must be found), or `refusal`, or by the ladder: a class already
+  `unknown_cause` (the finding's cause must be found), or `refusal`, or to `opus/high` by the ladder: a class already
   raised in an earlier round of this task — `orch brief fix` prints a `class repeat:` line for it (`post-failure`, `review_pattern`). A step that already climbed
   the ladder after a failure in this task (a `post-failure` escalation, not a proactive signal) keeps the rung it
   reached for its later fix rounds and climbs from there (Sonnet already had trouble with it). Security-reviewer findings
@@ -313,15 +314,21 @@ When a Haiku spawn returns `done`, read its `contract-check` in `notes.md` befor
   `orch brief fix` prints the **cycle route** from the check's findings:
   - **climb** when any open item is a routed finding the check reports not fixed, or a new finding with
     `cause: from-fix` (a missing or unreadable `cause:` reads as from-fix; an `S<n>` id always climbs). Cycle 2 goes one
-    rung up the ladder from cycle 1's tier; cycle 3 goes to `opus/max`, or stays there if the ladder already reached it.
+    rung up the ladder from cycle 1's tier (`sonnet/high` or `opus/medium` → `opus/high`); cycle 3 goes to `fable/high`, or stays
+    there if the ladder already reached it. Cycle 3 skips a rung only when cycle 1 ran below `sonnet/high` (an exact-edit list at
+    `haiku/medium`). Under a cap cycle 3 goes to the cap's highest rung (No Fable: `opus/high`; No Opus: `sonnet/xhigh`) when
+    cycle 2 ran below it. When cycle 2 already ran at that rung, cycle 3 is not started automatically: park a question
+    (`orch ask`) first, whose options are to lift the cap for this one pass (`fable/high`, or the next rung the user allows) or
+    to spend cycle 3 at the capped tier; the answer decides cycle 3's tier, and the 3-cycle cap does not change.
     A climb is a `post-failure` fresh spawn (the tier changed, so `--reused` refuses), given the prior diff, notes and the
-    check's findings.
+    check's findings, with basis `failure | fix_cycle` (cycle 2 or 3). If the user picks the capped tier the tier is the same and
+    `--reused` would not refuse: still spawn fresh, never `--reused`.
   - **stay** when every open item is a new finding with `cause: other` (a pre-existing defect, or scope the orchestrator
     added): the same tier, and the same implementer resumed with `orch spawn implementer --reused` (SKILL.md step 7), not
     a `post-failure` spawn and no `fix_cycle` token.
   - An open item no implementer can act on (a live check, a user decision) is parked with `orch ask`, not re-routed.
-  This rule never reaches `fable/high` by itself; the ladder reaches Fable only after a failed `opus/max` pass. The cycle cap is never raised
-  (SKILL.md § Review loops): a blocker open after cycle 3 is a parked question, and Fable follows only if the user
+  Cycle 3 is the last automatic pass before the user (`failure | fix_cycle`). The cycle cap is never raised
+  (SKILL.md § Review loops): a blocker open after cycle 3 is a parked question, and any further Fable pass follows only if the user
   picks it there. [judgment]
 - Code Haiku wrote that gets any routed finding → `sonnet/high` (`post-failure`).
 - A round-2 finding in a class already raised in round 1 → the next rung (`post-failure`,
@@ -337,7 +344,7 @@ When a Haiku spawn returns `done`, read its `contract-check` in `notes.md` befor
 
 ### Escalation ladder
 
-`haiku/medium | haiku/high (guided) → sonnet/high → opus/medium → opus/high → opus/max → fable/high` — at most one rung per failure,
+`haiku/medium | haiku/high (guided) → sonnet/high → opus/high → fable/high`, then a planner revision or the user (`opus/medium` is the first route for Opus signals, not a rung from `sonnet/high`) — at most one rung per failure,
 never sideways or down for the same work (one exception: an exact-edit fix list, above).
 
 | Failing tier | Failure | Next | Why |
@@ -345,19 +352,21 @@ never sideways or down for the same work (one exception: an exact-edit fix list,
 | `haiku/medium`, `haiku/high` (guided) | any routed finding; a check still failing after its three strikes; a `[ ]` in `contract-check` | `sonnet/high` | Don't raise Haiku's effort: at `high` it skipped the same items on replays (4 medium issues, as at medium); `max` fixed that at 1.9× `sonnet/high`'s cost and 3.8× its wall time [measured] |
 | `sonnet/medium` (caps, pressure, saver) | any routed finding | `sonnet/high` | escalate on the first review failure [current rule] |
 | `sonnet/high` | round-1 findings | fix at `sonnet/high` | [current rule] |
-| `sonnet/high` | the same class again in round 2 (a `class repeat:` line); `stuck` where the check is right and the approach keeps failing (an unfixed flaky test is `stuck`) | `opus/medium` | change model, not effort: Opus costs 2× Sonnet per token [list prices]; `sonnet/xhigh` is for the no-Opus cap [judgment] |
+| `sonnet/high` | the same class again in round 2 (a `class repeat:` line); `stuck` where the check is right and the approach keeps failing (an unfixed flaky test is `stuck`) | `opus/high` | change model, not effort: Opus costs 2× Sonnet per token [list prices]; `sonnet/xhigh` is for the no-Opus cap [judgment] |
 | `opus/medium` | round-1 findings that are neither diligence nor ability failures (routine review findings) | fix at `opus/medium` | same as Sonnet's round 1 [current rule] |
 | `opus/medium` | diligence: an omission, an edge case the contract named, thin tests, an unverified claim — the design is right | `opus/high` | raise effort within the model [judgment] |
-| `opus/medium` | ability: the same class after the Opus pass (a `class repeat:` line), the wrong mechanism twice, `stuck` on a hard item | `opus/high` | Fable on the failure ladder only follows a failed `opus/max` pass (2026-11-06; was a jump to `fable/high`) [current rule] |
-| `opus/high` | any | `opus/max` | raise effort within the model before changing model [current rule 2026-11-06] |
-| `opus/max` | any | `fable/high` | no user notice; journal the `escalation` event with the reason (reason 1 of § Fable outside planning) [current rule] |
+| `opus/medium` | ability: the same class after the Opus pass (a `class repeat:` line), the wrong mechanism twice, `stuck` on a hard item | `opus/high` | Fable on the failure ladder only follows a failed `opus/high` pass [current rule 2026-12-21; was `opus/max`] |
+| `opus/high` | any | `fable/high` | no user notice; journal the `escalation` event with the reason (reason 1 of § Fable outside planning); no `opus/max` rung: `max` runs only on the user's request [current rule 2026-12-21] |
 | `fable/high` | any | planner revision if the plan is the problem, else the user | no `fable/xhigh` unless the user asks [judgment] |
 
 - **A plan defect at any rung** (the contract can't hold as written) goes to a planner revision, not
   a tier raise; an environment need (sudo, a device, a denial) goes to SKILL.md's rung ladder. [current rule]
 - **Skip a rung** only when the failure reveals a signal the first routing missed: run the
   procedure again with it (a Haiku step that turned out to touch concurrency → `opus/medium`). [judgment]
-- **Fable** (implementer and every other non-planner role) needs one of the four reasons in § Fable outside planning. The failure ladder alone reaches it only after a failed `opus/max` pass on this work, never from Haiku, Sonnet or a lower Opus rung, and no planner flag starts it. [current rule]
+- **Fable** (implementer and every other non-planner role) needs one of the four reasons in § Fable outside planning. The failure ladder alone reaches it only after a failed `opus/high` pass on this work (fix-and-check cycle 3 is the other route), never from Haiku, Sonnet or `opus/medium`, and no planner flag starts it. [current rule]
+- **Under a cap** the ladder ends at the cap's highest rung (No Fable: `opus/high`; No Opus: `sonnet/xhigh`), then the user. Fix-and-check
+  cycle 3 follows the same rule: when cycle 2 already ran at that rung, it starts only after the user's answer to a parked
+  question (§ Fix rounds). [judgment]
 - Every `post-failure` pass gets the prior diff, notes and findings (SKILL.md).
 
 ### Cells
@@ -373,14 +382,14 @@ never sideways or down for the same work (one exception: an exact-edit fix list,
 | `sonnet/medium` | caps and pressure only | a cap excludes Haiku and the step passes the gate, at 5h WARN; a user effort ceiling; 7d saver routing | otherwise: 9.00 vs 9.54 on admitted tasks, about equal on replays, for 0.74–0.83× the cost | [measured] |
 | `sonnet/high` | **default** | everything the procedure doesn't route elsewhere, `boundary` steps (with their security review) and fix rounds included | `flag`, `unknown_cause`, `refusal`; `boundary` with the security review declined; lite | [measured, observed; judgment for `boundary`] |
 | `sonnet/xhigh` | cap only | no-Opus cap: Opus-signal steps, first escalation | Opus is allowed (`opus/medium` is the better buy) | [judgment] |
-| `sonnet/max` | cap only | no-Opus cap: second escalation | Opus is allowed | [judgment] |
+| `sonnet/max` | user request only | the user asks for it | the no-Opus cap (it ends at `sonnet/xhigh`); any route this file prescribes | [judgment, 2026-12-21] |
 | `opus/low` | excluded until benchmarked | — | — | [judgment] first candidate for the next benchmark |
-| `opus/medium` | signal tier, rung 3 of the ladder | Opus signals (`flag`, `unknown_cause`, `refusal`); lite; post-failure from `sonnet/high` | gate-passing or plain steps; `boundary` alone; routine fix rounds | [observed, reference] |
-| `opus/high` | rung 4 | diligence failure at `opus/medium`; `boundary` when the user declined a due security review; lite at the edge | before `opus/medium` has tried non-boundary work | [judgment, observed] |
-| `opus/xhigh` | unused on the ladder | a user request; a reviewer tier for a large diff | as an implementer rung: the ladder goes `opus/high → opus/max` | [judgment] |
-| `opus/max` | rung 5 | a failure at `opus/high`; the no-Fable cap's last pass | before `opus/high` has tried the work; as a first route | [judgment, 2026-11-06] |
+| `opus/medium` | signal tier | Opus signals (`flag`, `unknown_cause`, `refusal`); lite; a fix round that carries one of those signals | gate-passing or plain steps; `boundary` alone; routine fix rounds; as a rung after a failure at `sonnet/high` | [observed, reference] |
+| `opus/high` | rung 3 | post-failure from `sonnet/high` (the same class again, `stuck`) or from `opus/medium` (diligence, ability); `boundary` when the user declined a due security review; lite at the edge | as a first route for gate-passing or plain steps | [judgment, observed] |
+| `opus/xhigh` | unused on the ladder | a user request; a reviewer tier for a large diff | as an implementer rung: the ladder goes `opus/high → fable/high` | [judgment] |
+| `opus/max` | user request only | the user asks for it | any route this file prescribes (the ladder, a cap, a cycle); the hook refuses it without a `user` basis | [judgment, 2026-12-21] |
 | `fable/low`, `fable/medium` | never (benchmark candidates) | — | — | [measured as planner, 2026-11-13] `fable/medium` scored 6.12 against 7.12 for `opus/max` and `fable/high` and 6.50 for `opus/high`; no measured gain over Opus for implementers [judgment] |
-| `fable/high` | last rung | after a failed `opus/max` pass on this work; the other three reasons of § Fable outside planning; the user's request | straight from Haiku, Sonnet or a lower Opus rung without a listed reason; a planner flag; "complex", "important", "to be safe" | [current rule]; [measured] only for planners |
+| `fable/high` | last rung | after a failed `opus/high` pass on this work; fix-and-check cycle 3; the other reasons of § Fable outside planning; the user's request | straight from Haiku, Sonnet or `opus/medium` without a listed reason; a planner flag; "complex", "important", "to be safe" | [current rule]; [measured] only for planners |
 | `fable/xhigh` | on the user's request | the user asks after `fable/high` failed and the plan holds | otherwise | [judgment] |
 | `fable/max` | never for implementers | — | — | [judgment]; as planner, user request only (§ Tier table) |
 
@@ -389,14 +398,14 @@ never sideways or down for the same work (one exception: an exact-edit fix list,
 | Situation | Routing | Basis |
 |---|---|---|
 | No Haiku, or a repo lesson such as "no cheaper tiers" | gate-passing steps, pilots and exact-edit fixes → `sonnet/high` (`sonnet/medium` is allowed at 5h WARN, not required) | [observed] |
-| No Opus (and so no Fable unless the user says otherwise) | Opus-signal steps → `sonnet/xhigh`; ladder `haiku/medium → sonnet/high → sonnet/xhigh → sonnet/max` → the user | [judgment] |
+| No Opus (and so no Fable unless the user says otherwise) | Opus-signal steps → `sonnet/xhigh`; ladder `haiku/medium → sonnet/high → sonnet/xhigh` → the user. Fix-and-check cycle 3 after cycle 2 ran at `sonnet/xhigh`: a parked question first (§ Fix rounds) | [judgment] |
 | Sonnet only | as no Opus; gate-passing steps → `sonnet/high` (`sonnet/medium` at 5h WARN) | [measured] |
-| No Fable | the ladder ends `opus/high → opus/max` → the user | [judgment] |
+| No Fable | the ladder ends at `opus/high` → the user. Fix-and-check cycle 3 after cycle 2 ran at `opus/high`: a parked question first (§ Fix rounds) | [judgment] |
 | Effort ceiling, e.g. ≤ medium | `haiku/medium` gated, `sonnet/medium` otherwise, `opus/medium` for signals; escalate by model only | [observed] |
-| 5h WARN, STALE or UNKNOWN | no proactive `opus/high`, except a `boundary` step whose due security review the user declined (it keeps `opus/high`; if that can't run, pause); signal steps keep `opus/medium` (the plan earned it); no proactive Fable (an earned post-failure Fable pass still runs, as with `opus/max`); finish-point Mythos offers recommend `opus/high` (§ Mythos security review); batch fix findings; never send a step that fails the gate to Haiku for budget — pause instead | [judgment] |
+| 5h WARN, STALE or UNKNOWN | no proactive `opus/high`, except a `boundary` step whose due security review the user declined (it keeps `opus/high`; if that can't run, pause); signal steps keep `opus/medium` (the plan earned it); no proactive Fable (an earned post-failure Fable pass still runs); finish-point Mythos offers recommend `opus/high` (§ Mythos security review); batch fix findings; never send a step that fails the gate to Haiku for budget — pause instead | [judgment] |
 | 5h STOP | pause (SKILL.md) | [current rule] |
 | 7d ≥ 90% | ask as a parked question (SKILL.md § Checkpoints and questions: recommended option first; recommend continue-as-routed when the remaining work is flagged or sensitive, otherwise saver routing): continue as routed; **saver routing** — unflagged, non-`sensitive` steps that fail the gate → `sonnet/medium`, the gate admits any M step, `algorithm`/`state` flags → `sonnet/high` with the sketch and escalation on the first failure, Opus kept for concurrency, `unknown_cause`, `refusal`, `boundary` stays `sonnet/high`; or hold until the reset | [measured for `sonnet/medium`; judgment for the rest] |
-| User waiting / urgent | no Haiku; gate-passing steps → `sonnet/high`; Opus signal steps keep Opus, and say it is slower; no `opus/high` unless earned; Fable only under reason 4 of § Fable outside planning (it replaces an `opus/max` tier) | [measured wall time; judgment] |
+| User waiting / urgent | no Haiku; gate-passing steps → `sonnet/high`; Opus signal steps keep Opus, and say it is slower; no `opus/high` unless earned; urgency raises no tier, and is no reason for Fable | [measured wall time; judgment] |
 
 When a cap blocks a needed escalation, tell the user what it is costing; don't quietly break it.
 Never lower a `boundary` or `sensitive` step's tier for budget or usage pressure; pause instead. When a cap removes a tier a rule requires (lite mode with no Opus, the end of an effort-ceiling ladder), ask the user (a parked question) instead of picking a substitute.
@@ -436,7 +445,7 @@ A default-tier choice can use `"default: no factor pushes up or down"`.
 
 ### Basis
 
-A spawn above the Default column of § Tier table carries one line, first in its prompt (`orch brief --basis`
+A spawn above the Default column of § Tier table, or at effort `max` on any role (a `user` basis only), carries one line, first in its prompt (`orch brief --basis`
 prints it; `orch spawn --basis` checks it and journals it):
 
 ```
@@ -456,8 +465,7 @@ below reaches; above it only `user` counts): a lesson file must be `status: open
 spawned role; a `CLAUDE.md` must be one this session loaded (an `instructions` attachment in the transcript lists it)
 and must hold the quote. The other three are checked for form and against this table only: a token must be in it, for the
 spawned role, at or below the highest tier. Under a cap the same token applies and the tier is lower (`signal | flag` at
-`sonnet/xhigh` with no Opus; `failure | class_repeat` or `stuck` at `sonnet/xhigh`; `failure | prior_tier_failed` at
-`sonnet/max`). `--trigger` is the `escalation` event's value for the same route; reviewer, director and init routes have
+`sonnet/xhigh` with no Opus; `failure | class_repeat`, `stuck` or `prior_tier_failed` at `sonnet/xhigh`). Effort `max` takes a `user` basis only, on every model. `--trigger` is the `escalation` event's value for the same route; reviewer, director and init routes have
 no escalation event (`—`: `tier_choice` only). A route this file allows with no row here is refused until a row is added;
 `tests/python/test_tiers.py` reads this table and compares it with the guard.
 
@@ -469,15 +477,15 @@ no escalation event (`—`: `tier_choice` only). A route this file allows with n
 | `lite` | signal | `implementer` | `opus/medium` | Procedure item 1 (lite plans and codes), cell `opus/medium` | `plan_flag` |
 | `boundary_declined` | signal | `implementer` | `opus/high` | Procedure item 4 (`boundary` with the security review declined), cell `opus/high` | `plan_flag` |
 | `lite_edge` | signal | `implementer` | `opus/high` | Procedure item 1 (edge of lite eligibility), cell `opus/high` | `plan_flag` |
-| `class_repeat` | failure | `implementer` | `opus/medium` | Ladder row `sonnet/high`, the same class again; § Fix rounds | `review_pattern` |
-| `stuck` | failure | `implementer` | `opus/medium` | Ladder row `sonnet/high`, `stuck` | `blocker` |
+| `class_repeat` | failure | `implementer` | `opus/high` | Ladder row `sonnet/high`, the same class again; § Fix rounds | `review_pattern` |
+| `stuck` | failure | `implementer` | `opus/high` | Ladder row `sonnet/high`, `stuck` | `blocker` |
 | `diligence` | failure | `implementer` | `opus/high` | Ladder row `opus/medium`, diligence | `review_pattern` |
 | `ability` | failure | `implementer` | `opus/high` | Ladder row `opus/medium`, ability | `review_pattern` |
-| `fix_cycle` | failure | `implementer` | `opus/max` | § Fix rounds, fix-and-check cycle 3; ladder row `opus/high` | `review_pattern` |
-| `prior_tier_failed` | failure | `implementer` | `opus/max` | Ladder row `opus/high`, any failure | `prior_tier_failed` |
+| `fix_cycle` | failure | `implementer` | `fable/high` | § Fix rounds, a fix-and-check climb (cycle 2 or 3); for cycle 3, reason 4 of § Fable outside planning | `review_pattern` |
+| `prior_tier_failed` | failure | `implementer` | `fable/high` | Ladder row `opus/high`, any failure; reason 1 of § Fable outside planning | `prior_tier_failed` |
 | `prior_tier_failed` | failure | `planner` | `fable/high` | Tier table, Planner: a plan whose own design failed (`post-failure`) | `prior_tier_failed` |
 | `kept_rung` | failure | `implementer` | `fable/high` | § Fix rounds: a step that reached `fable/high` keeps it; cell `fable/high` | `prior_tier_failed` |
-| `opus_max_failed` | failure | `implementer`, `code-reviewer`, `security-reviewer`, `plan-reviewer`, `director` | `fable/high` | Ladder row `opus/max`; § Fable outside planning, reason 1 | `prior_tier_failed` |
+| `opus_failed` | failure | `code-reviewer`, `security-reviewer`, `plan-reviewer` | `fable/high` | § Fable outside planning, reason 1: the role's highest listed Opus tier failed on this work | `prior_tier_failed` |
 | `need_escalate` | failure | `planner` | `fable/high` | Tier table, Planner: `need: escalate` with forks and an undo artifact | `planner_escalate` |
 | `premise_broke` | failure | `planner` | `fable/high` | Tier table, Planner: a roadmap revision after a broken premise | `blocker` |
 | `shape_roadmap` | rule | `planner` | `fable/high` | Tier table, Planner: a roadmap (`need: shape_roadmap`) | `plan_shape` |
@@ -485,10 +493,9 @@ no escalation event (`—`: `tier_choice` only). A route this file allows with n
 | `sensitive_diff` | rule | `code-reviewer`, `security-reviewer` | `opus/xhigh` | Tier table, reviewers: a sensitive diff; cell `opus/xhigh` | — |
 | `sensitive_milestone` | rule | `plan-reviewer` | `opus/medium` | Tier table, Plan reviewer: a sensitive milestone | — |
 | `no_reference` | rule | `init` | `opus/medium` | Tier table, Init: an ecosystem with no reference file | — |
-| `verdict_reversed` | rule | `director` | `opus/max` | Tier table, Director: the user reversed an accepted verdict | — |
+| `verdict_reversed` | rule | `director` | `fable/high` | Tier table, Director: the user reversed an accepted verdict; reason 4 of § Fable outside planning | — |
 | `capability` | rule | `implementer`, `code-reviewer`, `security-reviewer`, `plan-reviewer`, `director` | `fable/high` | § Fable outside planning, reason 2 | `capability` |
 | `measured` | rule | `implementer`, `code-reviewer`, `security-reviewer`, `plan-reviewer`, `director` | `fable/high` | § Fable outside planning, reason 3 | `measured` |
-| `urgency` | rule | `implementer`, `code-reviewer`, `security-reviewer`, `plan-reviewer`, `director` | `fable/high` | § Fable outside planning, reason 4 | `urgency` |
 
 The Mythos variant (`mythos/high`) has no token: only a `user` basis (the user accepts the offer or asks). Do not
 pick a token for a route it does not describe; a wrong label is recorded, not caught, and misleads the audit trail.

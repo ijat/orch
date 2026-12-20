@@ -149,7 +149,9 @@ class TestSpawnPrompt(BriefBase):
 
     def test_above_default_without_a_basis_shows_a_placeholder_and_warns(self):
         for kind, args, tier in (("implement", ("1",), "opus/medium"), ("review", (), "opus/xhigh"),
-                                 ("security", (), "opus/xhigh"), ("director", ("1",), "opus/max")):
+                                 ("security", (), "opus/xhigh"), ("director", ("1",), "opus/max"),
+                                 ("implement", ("1",), "haiku/max"), ("implement", ("1",), "sonnet/max"),
+                                 ("review", (), "sonnet/max")):
             self.brief(kind, *args, "--tier", tier, "--escalation", "none", "--tradeoff", "t")
             self.assertIn("tradeoff: t\nbasis: <basis>\n", self.prompt(self.last_out), kind)
             self.assertEqual(self.last_err.strip(), "orch brief: no --basis given; the spawn prompt shows <basis> as a placeholder", kind)

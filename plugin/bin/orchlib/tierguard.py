@@ -6,10 +6,10 @@ parse error or any other surprise allows the call.
 1. Cheap roles: orch:explorer, orch:executor, orch:graph run on haiku at effort low (sonnet is allowed only at
    effort low: the Haiku-ban cap). A spawn is denied when its `model` or `effort` is above that, or when the
    session env would put the role on another model (CLAUDE_CODE_SUBAGENT_MODEL, CLAUDE_CODE_SUBAGENT_MODEL_FORCE).
-2. Escalation: every other orch role with a default tier (tiers.py). A spawn above its default needs a `basis:`
+2. Escalation: every other orch role with a default tier (tiers.py). A spawn above its default, or at effort `max`, needs a `basis:`
    first line in the prompt with a recorded, allowed reason (tiers.py checks the form, the token against the role
-   and tier, and for a `user` basis finds the user's quote in the session transcript). A spawn at or below the
-   default is never refused or delayed. A guard bug (an exception) allows the spawn and logs `decision: error`.
+   and tier, and for a `user` basis finds the user's quote in the session transcript). Effort `max` takes a `user` basis on
+   every model, even below the role's default. Any other spawn at or below the default is never refused or delayed. A guard bug (an exception) allows the spawn and logs `decision: error`.
 
 A `subagent_type` is read the way Claude Code resolves it when no agent matches exactly (NFKC, lowercase, white space,
 dashes and `_` dropped): `orch:Planner` or `orch:plan_ner` run the real role, so they get that role's check, and an

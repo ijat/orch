@@ -605,7 +605,7 @@ BASIS_ROLES = {"implement": "implementer", "fix": "implementer", "director": "di
 
 
 def above_default_tier(kind, tier):
-    """True when `tier` (<model>/<effort>) is above the default of the role this brief kind spawns."""
+    """True when `tier` (<model>/<effort>) needs a basis for the role this brief kind spawns: above its default, or at effort `max`."""
     role = BASIS_ROLES.get(kind)
     if not role or not tier or "/" not in tier:
         return False
@@ -618,7 +618,7 @@ def above_default_tier(kind, tier):
 
 def spawn_prompt(path, ns, kind, reuse=None):
     """The complete spawn prompt for this brief, so the orchestrator sends it unchanged: tier, escalation, tradeoff,
-    a basis line when the tier is above the role's default (or `--basis` was given) and the brief path, nothing else
+    a basis line when the tier is above the role's default or at effort `max` (or `--basis` was given) and the brief path, nothing else
     (no test scope, no gate, no operating instruction). A value not given is a visible placeholder."""
     given = [("tier", ns.tier), ("escalation", ns.escalation), ("tradeoff", getattr(ns, "tradeoff", None))]
     basis = tiers.basis_text(getattr(ns, "basis", None))
@@ -1402,8 +1402,8 @@ def register(add):
     sp.add_argument("--escalation", default=None)
     sp.add_argument("--tradeoff", default=None)
     sp.add_argument("--basis", default=None,
-                    help="the text of the spawn prompt's `basis:` line (the reason for a tier above the role's default); "
-                         "printed as the prompt's fourth line, a placeholder when the tier is above default and none is given")
+                    help="the text of the spawn prompt's `basis:` line (the reason for a tier above the role's default, or for effort `max`); "
+                         "printed as the prompt's fourth line, a placeholder when the tier is above default or at effort max and none is given")
     sp.add_argument("--range", default=None)
     sp.add_argument("--round", type=int, default=None)
     sp.add_argument("--check", action="store_true")

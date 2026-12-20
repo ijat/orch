@@ -51,18 +51,18 @@ without a sha can't satisfy `orch merge`: it refuses and the merge goes to the u
 
 One agent file per role; the **tier** is chosen per spawn by passing `model` and `effort` to the
 `Agent` tool (both override the file's defaults). Write a tier
-as `<model>/<effort>`, e.g. `opus/max`. Models: `haiku | sonnet | opus | fable` (aliases, never pinned IDs, so roles track the newest model — see `TIERS.md`); the one pinned ID is Mythos, in the rendered agent `orch:security-reviewer-mythos` (step 5). Efforts:
+as `<model>/<effort>`, e.g. `opus/high`. Models: `haiku | sonnet | opus | fable` (aliases, never pinned IDs, so roles track the newest model — see `TIERS.md`); the one pinned ID is Mythos, in the rendered agent `orch:security-reviewer-mythos` (step 5). Efforts:
 `low | medium | high | xhigh | max` (a level a model doesn't support falls back to the highest one
-below it).
+below it). No role runs at `max` unless the user asks for it: the tier guard refuses it without a `user` basis (`TIERS.md` § Tier table).
 
 | Role | `subagent_type` | Default tier | Escalation ladder |
 |---|---|---|---|
 | Planner | `orch:planner` | `opus/high` | → `fable/high` only by § Tier selection (user, roadmap, planner flag, design failure); above it, the user |
-| Implementer | `orch:implementer` | `sonnet/high` | → `opus/medium` → `opus/high` → `opus/max` → `fable/high` (the ladder reaches Fable only after a failed `opus/max` pass; otherwise `TIERS.md` § Fable outside planning); `haiku/medium` for gated steps (`TIERS.md`) |
+| Implementer | `orch:implementer` | `sonnet/high` | → `opus/high` → `fable/high`, then a planner revision or the user (`opus/medium` is the first route for Opus signals; the ladder reaches Fable after a failed `opus/high` pass or at fix-and-check cycle 3; otherwise `TIERS.md` § Fable outside planning); `haiku/medium` for gated steps (`TIERS.md`) |
 | Code reviewer | `orch:code-reviewer` | `opus/high` | — |
 | Security reviewer | `orch:security-reviewer` | `opus/high` | — **by rule** (step 5) or on request; every run or skip journaled. `orch:security-reviewer-mythos` (`mythos/high`) only after the user accepts a Mythos offer or asks (step 5) |
 | Plan reviewer | `orch:plan-reviewer` | `sonnet/high` | — roadmaps, plans written at `fable/high` and plans whose Summary names an `undo:` artifact only (`PROGRAM.md` §1) |
-| Director | `orch:director` | `opus/high` | → `opus/max` after the user reverses an accepted verdict — plan steps marked `visual:` only (step 7) |
+| Director | `orch:director` | `opus/high` | → `fable/high` after the user reverses an accepted verdict — plan steps marked `visual:` only (step 7) |
 | Explorer | `orch:explorer` | `haiku/low` | read-only lookups and claim checks |
 | Graph | `orch:graph` | `haiku/low` | keeps the code index (orch-index) fresh (check; rebuild when stale or missing; install a missing binary once, only under its install conditions); you, the planner or the user call it, never the explorer. The explorer is the only role that queries the index |
 | Executor | `orch:executor` | `haiku/low` | runs builds/tests/lint, returns a digest |
@@ -102,10 +102,10 @@ mode, an escalation, skipping a step or a question, or the scope. Those come onl
 session, the approved plan or roadmap, a lesson, a `CLAUDE.md`, this skill's rules, or a real failure. A memory that
 still matters is moved into a lesson first (`orch memory audit`); until then it is at most a reason to ask the user.
 
-**Every spawn above its role's default tier carries a basis**: pass `--basis "<text>"` to `orch brief` (it prints the
+**Every spawn above its role's default tier, and every spawn at effort `max`, carries a basis**: pass `--basis "<text>"` to `orch brief` (it prints the
 `basis:` line into the spawn prompt) and to `orch spawn` (it checks the form and the token table and journals the text);
 send the prompt unchanged. The `orch hook tier` PreToolUse hook refuses the spawn without a valid `basis:` first line,
-and for a `user` basis looks the quote up in this session. A spawn at or below the default needs none. The forms and the
+and for a `user` basis looks the quote up in this session. A spawn at or below the default needs none, unless its effort is `max`: a `user` basis only, on every model. The forms and the
 token table are in `TIERS.md` § Record it.
 
 - `user | "<quote>"`: the user's own words in this session, 12+ characters, copied exactly (`...` may skip words). They
@@ -145,7 +145,7 @@ requires naming what the prior pass got wrong.
 Record the tier, the escalation kind and the **`tradeoff` line** (`TIERS.md`) in the spawn prompt (the role copies it
 into its file's header; the planner's goes in the `plan.md` header). For every role that has a brief
 (implementer, director, code and security reviewer, fix rounds, planner revision `revise`, plan reviewer `plan-review`) pass the three to `orch brief` (`--tier`,
-`--escalation`, `--tradeoff`, and `--basis` above the role's default tier) and send the spawn prompt it prints, unchanged: never a hand-written one. `--extra`
+`--escalation`, `--tradeoff`, and `--basis` above the role's default tier or at effort `max`) and send the spawn prompt it prints, unchanged: never a hand-written one. `--extra`
 carries facts, never test scope or gate instructions; only a step's `full-gate:` field lets the implementer run
 the gate. `--extra` takes the path of a file, not inline text. Any other value a spawn needs goes in that file, and
 so into the brief: the prior pass's diff and notes paths on a `post-failure` spawn, the security-ledger path for the
@@ -238,7 +238,7 @@ the reading before each spawn (`orch spawn` has no override flag: for a `STOP` t
 ### Dispatch protocol — every spawn
 
 1. **Pre-flight and journal, one call:** `orch spawn <role> --agent <agent> --tier <tier> --steps <steps>
-   --reason "<why>" --alt "<alternative>" --tradeoff "<one line>" [--basis "<text>"]` (the basis is required for a tier above the role's default) runs the estimator, then writes the
+   --reason "<why>" --alt "<alternative>" --tradeoff "<one line>" [--basis "<text>"]` (the basis is required for a tier above the role's default, and for effort `max` on any role) runs the estimator, then writes the
    `tier_choice`, `escalation` (when raised: add `--escalation proactive|post-failure --from <tier>
    --trigger <trigger>`) and `spawn` lines. `STOP` → exit 2, nothing written: don't spawn, pause. An implementer,
    code-reviewer, security-reviewer or director (also `--reused`) is refused (exit 2) unless a brief of its kind exists, and a new one
@@ -709,7 +709,7 @@ Refused → spawn fresh without `--reused`: for a check, a fresh reviewer on the
 tier. A failed send → `orch return <role> --outcome failed`, then spawn fresh. Never for a real code round (its
 brief prints no resume line) and never for security round 1. The implementer is resumed (`--reused`, as above) when
 `orch brief fix` prints `cycle route: stay`; when it prints `climb` the tier changes, `--reused` refuses and it is a
-fresh spawn. The reviewer is resumed either way.
+fresh spawn (so is cycle 3 at a capped tier after the user's answer, `TIERS.md` § Fix rounds). The reviewer is resumed either way.
 
 **Parallel only when `plan.md` explicitly declares disjoint file sets.** Then each part gets its own
 branch and worktree off the task branch (own brief and row, `implementer:<part>`):
@@ -755,7 +755,7 @@ worktree and task directory plus the branch name.
 ## What not to do
 
 - Let auto-memory decide anything in a task (tier, mode, escalation, skipping a step or a question, scope); spawn above a
-  role's default tier without `--basis`; pass `--via pane`; choose a basis token that does not describe the route.
+  role's default tier, or at effort `max`, without `--basis`; pass `--via pane`; choose a basis token that does not describe the route.
 - Create the worktree before plan approval; merge outside `orch merge` without the user's explicit
   confirmation, fast-forward, or push; delete a worktree or branch before a confirmed merge.
 - Run or skip the security reviewer outside the step 5 rule, or without journaling it.

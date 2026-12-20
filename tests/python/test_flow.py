@@ -1510,6 +1510,18 @@ class TestSpawnBasis(FlowBase):
             self.assertEqual(self.journal()[-1]["basis"], basis)
             self.assertEqual(self.journal()[-1]["tier"], tier)
 
+    def test_effort_max_needs_a_user_basis_even_below_the_default_rank(self):
+        before = self.read(self.d, "journal.jsonl")
+        for role, tier in (("implementer", "haiku/max"), ("implementer", "sonnet/max"), ("planner", "sonnet/max"),
+                           ("implementer", "opus/max")):
+            err = self.refuse(1, *self.sp(role, tier))
+            self.assertIn("needs the user's own words", err, (role, tier))
+            self.assertNotIn("above its default", err, (role, tier))
+            err = self.refuse(1, *self.sp(role, tier, "--basis", "failure | prior_tier_failed"))
+            self.assertIn("takes a `user` basis only", err, (role, tier))
+        self.assertEqual(self.read(self.d, "journal.jsonl"), before)
+        self.ok(*self.sp("implementer", "sonnet/max", "--basis", 'user | "run this one at sonnet max"'))
+
     def test_a_basis_text_may_carry_the_prefix(self):
         self.ok(*self.sp("implementer", "opus/medium", "--basis", "basis: signal | flag"))
         self.assertEqual(self.journal()[-1]["basis"], "signal | flag")

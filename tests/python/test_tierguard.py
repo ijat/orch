@@ -243,31 +243,31 @@ DEFAULT = {"planner": "opus/high", "implementer": "sonnet/high", "code-reviewer"
            "init": "sonnet/high"}
 S_IMPL = ("implementer",)
 S_FABLE = ("implementer", "code-reviewer", "security-reviewer", "plan-reviewer", "director")
+S_OPUS_FAILED = ("code-reviewer", "security-reviewer", "plan-reviewer")
 # (kind, token, roles, highest tier TIERS.md allows) -- written out here on purpose, not read from tiers.TOKENS
 ROUTES = [
     ("signal", "flag", S_IMPL, "opus/medium"), ("signal", "unknown_cause", S_IMPL, "opus/medium"),
     ("signal", "refusal", S_IMPL, "opus/medium"), ("signal", "lite", S_IMPL, "opus/medium"),
     ("signal", "boundary_declined", S_IMPL, "opus/high"), ("signal", "lite_edge", S_IMPL, "opus/high"),
-    ("failure", "class_repeat", S_IMPL, "opus/medium"), ("failure", "stuck", S_IMPL, "opus/medium"),
+    ("failure", "class_repeat", S_IMPL, "opus/high"), ("failure", "stuck", S_IMPL, "opus/high"),
     ("failure", "diligence", S_IMPL, "opus/high"), ("failure", "ability", S_IMPL, "opus/high"),
-    ("failure", "fix_cycle", S_IMPL, "opus/max"),
-    ("failure", "prior_tier_failed", S_IMPL, "opus/max"), ("failure", "prior_tier_failed", ("planner",), "fable/high"),
+    ("failure", "fix_cycle", S_IMPL, "fable/high"),
+    ("failure", "prior_tier_failed", S_IMPL, "fable/high"), ("failure", "prior_tier_failed", ("planner",), "fable/high"),
     ("failure", "kept_rung", S_IMPL, "fable/high"),
-    ("failure", "opus_max_failed", S_FABLE, "fable/high"),
+    ("failure", "opus_failed", S_OPUS_FAILED, "fable/high"),
     ("failure", "need_escalate", ("planner",), "fable/high"), ("failure", "premise_broke", ("planner",), "fable/high"),
     ("rule", "shape_roadmap", ("planner",), "fable/high"),
     ("rule", "large_diff", ("code-reviewer", "security-reviewer"), "opus/xhigh"),
     ("rule", "sensitive_diff", ("code-reviewer", "security-reviewer"), "opus/xhigh"),
     ("rule", "sensitive_milestone", ("plan-reviewer",), "opus/medium"),
     ("rule", "no_reference", ("init",), "opus/medium"),
-    ("rule", "verdict_reversed", ("director",), "opus/max"),
+    ("rule", "verdict_reversed", ("director",), "fable/high"),
     ("rule", "capability", S_FABLE, "fable/high"), ("rule", "measured", S_FABLE, "fable/high"),
-    ("rule", "urgency", S_FABLE, "fable/high"),
 ]
 # the no-opus cap cells (TIERS.md § Caps and pressure): the same tokens at a lower tier
 CAP_ROUTES = [("signal", "flag", "sonnet/xhigh"), ("signal", "unknown_cause", "sonnet/xhigh"),
               ("signal", "refusal", "sonnet/xhigh"), ("failure", "class_repeat", "sonnet/xhigh"),
-              ("failure", "stuck", "sonnet/xhigh"), ("failure", "prior_tier_failed", "sonnet/max")]
+              ("failure", "stuck", "sonnet/xhigh"), ("failure", "prior_tier_failed", "sonnet/xhigh")]
 
 
 def split_tier(tier):
@@ -359,8 +359,8 @@ class AtOrBelowDefault(Escalation):
             self.allowed(payload("orch:" + role, model=m, effort=e))
             self.allowed(payload("orch:" + role, model="claude-%s-4-1" % m, effort=e.upper()))
             self.allowed(payload("orch:" + role, effort="low"))
-            self.allowed(payload("orch:" + role, model="haiku", effort="max"))
-        self.allowed(payload("orch:planner", model="sonnet", effort="max"))
+            self.allowed(payload("orch:" + role, model="haiku", effort="high"))
+        self.allowed(payload("orch:planner", model="sonnet", effort="xhigh"))     # below the default by model
         self.assertEqual(self.log_records(), [])
         self.assertEqual(self.sleeps, [])
 
@@ -407,8 +407,12 @@ class RouteWalk(Escalation):
     def test_one_step_above_the_ceiling_is_denied(self):
         for kind, token, roles, ceiling in ROUTES:
             for role in roles:
-                r = self.denied(self.spawn(role, step_above(ceiling), "basis: %s | %s" % (kind, token)))
-                self.assertIn("allows orch:%s at most %s" % (role, ceiling.replace("/", "/")), r)
+                above = step_above(ceiling)
+                r = self.denied(self.spawn(role, above, "basis: %s | %s" % (kind, token)))
+                if above.endswith("/max"):          # no token reaches effort max
+                    self.assertIn("`max` takes a `user` basis only", r)
+                else:
+                    self.assertIn("allows orch:%s at most %s" % (role, ceiling), r)
 
     def test_a_token_on_another_role_is_denied(self):
         for kind, token, roles, ceiling in ROUTES:
@@ -517,12 +521,103 @@ class Refusal(Escalation):
         self.assertEqual(sorted(rec), ["caller", "code", "decision", "effort", "model", "role", "session_id", "ts"])
 
 
+class MaxEffort(Escalation):
+    """No role runs at effort `max` unless the user asks: only a `user` basis allows it, on every model, even
+    below the role's default rank. Tests that used to pass a below-default `max` spawn silently now expect a
+    refusal (AtOrBelowDefault, test_above_default in test_tiers.py)."""
+    MODELS = ("haiku", "sonnet", "opus", "fable")
+
+    def test_every_role_and_model_at_max_without_a_basis_is_denied(self):
+        for role in ROLES:
+            for model in self.MODELS:
+                r = self.denied(self.spawn(role, model + "/max", None))
+                self.assertIn("needs the user's own words", r, (role, model))
+                self.assertNotIn("above its default", r, (role, model))
+        self.assertEqual({rec["code"] for rec in self.log_records()}, {"max-user"})
+
+    def test_the_effort_is_read_case_and_space_insensitively(self):
+        for effort in ("MAX", " max ", "Max"):
+            for role in ROLES:
+                self.denied(payload("orch:" + role, model="haiku", effort=effort))
+
+    def test_an_unset_effort_and_a_non_max_spawn_at_the_default_pass(self):
+        for role in ROLES:
+            self.allowed(payload("orch:" + role))
+            self.allowed(payload("orch:" + role, model="haiku", effort="xhigh"))
+
+    def test_no_token_reaches_max_on_its_own_role(self):
+        for kind, token, roles, _ in ROUTES:
+            for role in roles:
+                r = self.denied(self.spawn(role, "opus/max", "basis: %s | %s" % (kind, token)))
+                self.assertIn("takes a `user` basis only", r, (kind, token, role))
+        r = self.denied(self.spawn("implementer", "sonnet/max", "basis: failure | prior_tier_failed"))
+        self.assertIn("takes a `user` basis only", r)
+        self.assertNotIn("above its default", r)
+
+    def test_lesson_and_claude_md_do_not_reach_max(self):
+        os.makedirs(os.path.join(self.tasks, "lessons"))
+        with open(os.path.join(self.tasks, "lessons", "2026-11-01-impl.md"), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("# t\n\n- status: open\n- role: implementer\n- scope: global\n")
+        md = os.path.join(self.tmp, "CLAUDE.md")
+        with open(md, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("# Rules\n\nSpawn the planner on fable high when the user asks for a roadmap.\n")
+        tr = self.transcript(self.instructions_entry(md))
+        r = self.denied(self.spawn("implementer", "opus/max", "basis: lesson | global/2026-11-01-impl"))
+        self.assertIn("takes a `user` basis only", r)
+        p = self.spawn("implementer", "opus/max", 'basis: claude-md | %s | "planner on fable high when the user asks"' % md)
+        self.assertIn("takes a `user` basis only", self.denied(self.with_transcript(p, tr)))
+
+    def test_a_user_quote_allows_max_on_any_model(self):
+        tr = self.transcript("typed")
+        for role, tier in (("planner", "opus/max"), ("planner", "fable/max"), ("implementer", "haiku/max"),
+                           ("implementer", "sonnet/max"), ("director", "opus/max")):
+            self.allowed(self.spawn(role, tier, self.user(), tr))
+
+    def test_a_user_quote_that_is_not_in_the_session_is_denied_at_max(self):
+        r = self.denied(self.spawn("implementer", "haiku/max", self.user("words the user never typed"), self.transcript("typed")))
+        self.assertIn("quote was not found", r)
+        self.assertIn("needs the user's own words", r)
+
+    def test_off_switch(self):
+        self.allowed(payload("orch:implementer", model="opus", effort="max"), {"ORCH_TIER_GUARD": "0"})
+
+    def test_the_refusal_names_a_mythos_variant_at_max_too(self):
+        self.denied(payload("orch:security-reviewer-mythos", prompt="no basis", effort="max"))
+
+
+class NewFableRoutes(Escalation):
+    def test_cycle_three_and_verdict_reversed_reach_fable_high_but_not_xhigh(self):
+        for kind, token, role in (("failure", "fix_cycle", "implementer"), ("failure", "prior_tier_failed", "implementer"),
+                                  ("rule", "verdict_reversed", "director")):
+            basis = "basis: %s | %s" % (kind, token)
+            self.allowed(self.spawn(role, "fable/high", basis))
+            self.denied(self.spawn(role, "fable/xhigh", basis))
+
+    def test_class_repeat_and_stuck_reach_opus_high_but_not_xhigh(self):
+        for token in ("class_repeat", "stuck"):
+            basis = "basis: failure | " + token
+            self.allowed(self.spawn("implementer", "opus/high", basis))
+            self.denied(self.spawn("implementer", "opus/xhigh", basis))
+
+    def test_the_old_tokens_are_unknown(self):
+        for kind, token in (("failure", "opus_max_failed"), ("rule", "urgency")):
+            r = self.denied(self.spawn("code-reviewer", "fable/high", "basis: %s | %s" % (kind, token)))
+            self.assertIn("not a token", r, token)
+
+    def test_opus_failed_is_for_the_reviewers_only(self):
+        for role in S_OPUS_FAILED:
+            self.allowed(self.spawn(role, "fable/high", "basis: failure | opus_failed"))
+        for role in ("implementer", "director", "planner", "init"):
+            r = self.denied(self.spawn(role, "fable/high", "basis: failure | opus_failed"))
+            self.assertIn("does not apply", r, role)
+
+
 class MythosVariant(Escalation):
     def test_always_above_and_user_only(self):
         sub = "orch:security-reviewer-mythos"
         self.denied(payload(sub, prompt="no basis"))
         for basis in ("basis: rule | large_diff", "basis: rule | sensitive_diff", "basis: signal | flag",
-                      "basis: failure | opus_max_failed", "basis: lesson | global/2026-11-01-x",
+                      "basis: failure | opus_failed", "basis: lesson | global/2026-11-01-x",
                       'basis: claude-md | /w/CLAUDE.md | "quote that is long enough"'):
             r = self.denied(payload(sub, prompt=basis, model="opus", effort="high"))
             self.assertIn("`user` basis only", r, basis)
