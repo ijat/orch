@@ -20,8 +20,24 @@ while IFS= read -r -d '' f; do
   if jq -e . "$f" >/dev/null 2>&1; then files+=("$f"); else bad+=("$f"); fi
 done < <(find "$root" -mindepth 3 -maxdepth 3 -name journal.jsonl -print0 2>/dev/null)
 
+# direct routes (`orch route direct`): <root>/routes.jsonl, one JSON object per line. Counted here, line by line (the file only
+# grows, so it never goes to jq as an argument); a missing file counts as 0, a malformed line is skipped with a warning.
+direct=0; badroutes=0
+if [ -f "$root/routes.jsonl" ]; then
+  rc=$(jq -Rn --arg since "$since" '[inputs | select(length > 0) | (try fromjson catch null) | if type == "object" then . else "bad" end]
+    | "\(map(select(type == "object" and .route == "direct" and ($since == "" or (.ts // "") >= $since))) | length) \(map(select(. == "bad")) | length)"' \
+    -r "$root/routes.jsonl" 2>/dev/null || echo "0 0")
+  direct=${rc% *}; badroutes=${rc#* }
+fi
+dnote=""; [ -n "$repo" ] && dnote=" (all repos)"
+
 for f in ${bad[@]+"${bad[@]}"}; do echo "WARN invalid JSON, skipped: $f" >&2; done
-if [ ${#files[@]} -eq 0 ]; then echo "no valid journal.jsonl files under $root"; exit 0; fi
+if [ "$badroutes" != 0 ]; then echo "WARN $badroutes malformed line(s) in $root/routes.jsonl, skipped" >&2; fi
+if [ ${#files[@]} -eq 0 ]; then
+  echo "no valid journal.jsonl files under $root"
+  echo "routes: direct $direct$dnote  raised from direct 0  lite->standard switches 0"
+  exit 0
+fi
 
 # repo/task keys that have a retro.md (path layout: <root>/<repo>/<task>/)
 retros=$(for f in "${files[@]}"; do d=$(dirname "$f"); if [ -f "$d/retro.md" ]; then printf '%s/%s\n' "$(basename "$(dirname "$d")")" "$(basename "$d")"; fi; done | jq -Rsc 'split("\n") | map(select(length > 0))')
@@ -46,7 +62,7 @@ for f in "${files[@]}"; do
     | if has("tier") then .tier |= nt else . end
     | if has("from") then .from |= nt else . end
     | if has("to") then .to |= nt else . end' "$f"
-done | jq -rs --arg repo "$repo" --arg since "$since" --argjson retros "$retros" '
+done | jq -rs --arg repo "$repo" --arg since "$since" --argjson retros "$retros" --argjson direct "$direct" --arg dnote "$dnote" '
   map(select(($repo == "" or .repo == $repo) and ($since == "" or .ts >= $since)))
   | . as $e
   | def by(k): if length == 0 then "  none" else group_by(k) | map("  \(.[0] | k // "null"): \(length)") | join("\n") end;
@@ -70,6 +86,7 @@ done | jq -rs --arg repo "$repo" --arg since "$since" --argjson retros "$retros"
   "outcome (task_end):", (kind("task_end") | by(.outcome)),
   "",
   "mode (task_start):", (kind("task_start") | by(.mode)),
+  "routes: direct \($direct)\($dnote)  raised from direct \(kind("task_start") | map(select(.from == "direct")) | length)  lite->standard switches \(kind("mode_switch") | map(select(.from == "lite" and .to == "standard")) | length)",
   "mode switches:", (kind("mode_switch") | map(.k = "\(.from)->\(.to) [\(.reason) @ \(.phase)]") | by(.k)),
   "by mode (task_end; a switched task counts as its final mode):",
   (kind("task_end") | map(. as $t | .m = ($modes["\($t.repo)/\($t.task)"] // "null")) | if length == 0 then "  none" else group_by(.m)

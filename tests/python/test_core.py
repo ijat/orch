@@ -123,7 +123,8 @@ class TestLauncherAndGuard(Base):
                      ["log", "hello", "-t", "myapp/add-login"],
                      ["set", "mode=lite", "-t", "myapp/add-login"],
                      ["role", "planner", "done", "-t", "myapp/add-login"],
-                     ["journal", "override", "what=x", "-t", "myapp/add-login"]):
+                     ["journal", "override", "what=x", "-t", "myapp/add-login"],
+                     ["route", "direct", "--why", "small fix"]):
             r = self.run_launcher(*argv)
             self.assertEqual(r.returncode, 1, argv)
             self.assertIn("development copy: set ORCH_DIR", r.stderr)
@@ -226,13 +227,37 @@ class TestInit(Base):
         self.assertEqual(roles["planner"]["state"], "n/a (lite)")
         self.assertEqual(self.journal_lines(d)[0]["mode"], "lite")
 
-    def test_interactive_mode(self):
-        d = self.init(mode="interactive")
-        roles = dict(st.Status.load(os.path.join(d, "status.md")).roles())
-        self.assertNotEqual(roles["planner"]["state"], "n/a (lite)")
-        self.assertIn("- mode: interactive\n", self.read(d, "status.md").decode())
-        self.assertEqual(self.journal_lines(d)[0]["mode"], "interactive")
+    def test_interactive_mode_refused_for_new_tasks(self):
+        err = self.refuse(1, "init", "myapp", "add-login", "--repo-path", "/home/u/p", "--base", "main",
+                          "--mode", "interactive", "--request", "x")
+        self.assertIn("talk first", err)
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_old_interactive_status_still_reads(self):
+        d = self.init()
+        status = os.path.join(d, "status.md")
+        with open(status, "rb") as fh:
+            data = fh.read().replace(b"- mode: standard\n", b"- mode: interactive\n")
+        with open(status, "wb") as fh:
+            fh.write(data)
+        self.assertEqual(st.Status.load(status).get("mode"), "interactive")
         self.ok("set", "planner_tier=session opus/high", "-t", "myapp/add-login")
+        self.ok("show", "-t", "myapp/add-login")
+
+    def test_init_why_and_from_direct_land_in_task_start(self):
+        d = self.init(slug="a")
+        self.assertNotIn("route_reason", self.journal_lines(d)[0])
+        self.assertNotIn("from", self.journal_lines(d)[0])
+        self.ok("init", "myapp", "b", "--repo-path", "/home/u/p", "--base", "main", "--request", "x",
+                "--why", "one area,\nsettled", "--from-direct")
+        rec = self.journal_lines(self.tdir("myapp", "b"))[0]
+        self.assertEqual((rec["route_reason"], rec["from"]), ("one area, settled", "direct"))
+        self.ok("init", "myapp", "c", "--repo-path", "/home/u/p", "--base", "main", "--request", "x", "--why", "why")
+        rec = self.journal_lines(self.tdir("myapp", "c"))[0]
+        self.assertEqual(rec["route_reason"], "why")
+        self.assertNotIn("from", rec)
+        self.refuse(1, "init", "myapp", "d", "--repo-path", "/home/u/p", "--base", "main", "--request", "x", "--why", " ")
+        self.assertFalse(os.path.exists(self.tdir("myapp", "d")))
 
     def test_repo_with_space_and_task_arg_forms(self):
         d = self.init(repo="My App", slug="fix-menu")
@@ -253,6 +278,108 @@ class TestInit(Base):
         self.ok("init", "myapp", "two", "--repo-path", "/home/u/p", "--base", "main", "--request", "line one\nline two")
         self.assertEqual(self.journal_lines(self.tdir("myapp", "two"))[0]["request"], "line one line two")
         self.assertTrue(d)
+
+
+class TestRoute(Base):
+    def routes(self):
+        p = os.path.join(self.root, "routes.jsonl")
+        if not os.path.exists(p):
+            return []
+        return [json.loads(l) for l in self.read(p).decode().splitlines()]
+
+    def test_route_direct_appends_one_line_and_makes_no_task_dir(self):
+        before = set(os.listdir(self.root))
+        self.ok("route", "direct", "--why", "two files,\none way", env={"CLAUDE_CODE_SESSION_ID": "sess-1"})
+        self.ok("route", "direct", "--why", "second")
+        (a, b) = self.routes()
+        self.assertEqual(a, {"ts": DEFAULT_NOW, "session": "sess-1", "cwd": os.getcwd(), "route": "direct",
+                             "why": "two files, one way"})
+        self.assertEqual((b["why"], b["session"]), ("second", None))
+        self.assertEqual(set(os.listdir(self.root)) - before, {"routes.jsonl"})
+
+    def test_empty_why_exits_1_and_writes_nothing(self):
+        for why in ("", "  ", "\n"):
+            self.refuse(1, "route", "direct", "--why", why)
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_only_direct_is_a_route(self):
+        self.refuse(1, "route", "lite", "--why", "x")
+        self.assertEqual(os.listdir(self.root), [])
+
+
+@unittest.skipUnless(shutil.which("jq"), "jq not installed")
+class TestRouteStats(Base):
+    def stats(self):
+        e = dict(os.environ, ORCH_DIR=self.root)
+        r = subprocess.run(shexec.argv([os.path.join(BIN, "orch-stats.sh")]), env=e, capture_output=True,
+                           encoding="utf-8", errors="replace")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.err = r.stderr
+        return r.stdout
+
+    def stats_args(self, *args):
+        e = dict(os.environ, ORCH_DIR=self.root)
+        r = subprocess.run(shexec.argv([os.path.join(BIN, "orch-stats.sh"), *args]), env=e, capture_output=True,
+                           encoding="utf-8", errors="replace")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.err = r.stderr
+        return r.stdout
+
+    def line(self, out):
+        (l,) = [x for x in out.splitlines() if x.startswith("routes:")]
+        return l
+
+    def test_counts_direct_raised_and_lite_to_standard(self):
+        d = self.init(slug="a")
+        self.ok("init", "myapp", "b", "--repo-path", "/home/u/p", "--base", "main", "--request", "x", "--from-direct")
+        self.ok("journal", "mode_switch", "from=lite", "to=standard", "reason=scope_exceeded", "phase=plan",
+                "-t", "myapp/a")
+        self.assertEqual(self.line(self.stats()), "routes: direct 0  raised from direct 1  lite->standard switches 1")
+        self.ok("route", "direct", "--why", "x")
+        self.ok("route", "direct", "--why", "y")
+        self.assertEqual(self.line(self.stats()), "routes: direct 2  raised from direct 1  lite->standard switches 1")
+        self.assertTrue(d)
+
+    def test_old_interactive_task_still_counted(self):
+        d = self.init(slug="a")
+        p = os.path.join(d, "journal.jsonl")
+        with open(p, "rb") as fh:
+            data = fh.read().replace(b'"mode":"standard"', b'"mode":"interactive"')
+        with open(p, "wb") as fh:
+            fh.write(data)
+        self.assertIn("  interactive: 1", self.stats())
+
+    def test_large_routes_file_is_counted(self):
+        self.init(slug="a")
+        rec = json.dumps({"ts": DEFAULT_NOW, "session": None, "cwd": "/x" * 40, "route": "direct", "why": "w" * 100}) + "\n"
+        with open(os.path.join(self.root, "routes.jsonl"), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(rec * 6000)
+        self.assertGreater(os.path.getsize(os.path.join(self.root, "routes.jsonl")), 1048576)
+        self.assertEqual(self.line(self.stats()), "routes: direct 6000  raised from direct 0  lite->standard switches 0")
+        self.assertEqual(self.err, "")
+
+    def test_malformed_route_line_is_warned_and_skipped(self):
+        self.init(slug="a")
+        self.ok("route", "direct", "--why", "x")
+        self.ok("route", "direct", "--why", "y")
+        with open(os.path.join(self.root, "routes.jsonl"), "a", encoding="utf-8", newline="\n") as fh:
+            fh.write("{broken\n\n42\n")
+        self.assertEqual(self.line(self.stats()), "routes: direct 2  raised from direct 0  lite->standard switches 0")
+        self.assertIn("2 malformed line(s)", self.err)
+
+    def test_routes_line_is_printed_with_no_journals(self):
+        self.ok("route", "direct", "--why", "x")
+        out = self.stats()
+        self.assertIn("no valid journal.jsonl files", out)
+        self.assertEqual(self.line(out), "routes: direct 1  raised from direct 0  lite->standard switches 0")
+
+    def test_repo_filter_labels_the_direct_count_as_all_repos(self):
+        self.init(slug="a")
+        self.ok("route", "direct", "--why", "x")
+        self.assertEqual(self.line(self.stats_args("--repo", "myapp")),
+                         "routes: direct 1 (all repos)  raised from direct 0  lite->standard switches 0")
+        self.assertEqual(self.line(self.stats_args("--since", "2999-01-01")),
+                         "routes: direct 0  raised from direct 0  lite->standard switches 0")
 
 
 class TestGolden(Base):

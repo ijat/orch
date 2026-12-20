@@ -22,9 +22,8 @@ another session any other way: no `SendMessage`, no `orch project-agents send` t
 
 Call `orch_open` with `repo` (the repository's path), `task` and, as `text`, what the agent must do and what to report
 back. `task` is your orch task's slug when you run one, else a short key (lowercase letters, digits, hyphens); use the
-same key for the same work, so the same agent is reused. `text` may name the orch mode the agent works in (lite, standard,
-interactive or single session); when it names none, the agent uses standard for work that needs orchestration and asks
-no mode question. Pass `model` and `effort` only when your user asked for a different one for that agent: a new agent
+same key for the same work, so the same agent is reused. `text` may name the route the agent works in (direct, lite or standard); when it names none, the agent
+routes by the same rules as any session and asks no route question. Pass `model` and `effort` only when your user asked for a different one for that agent: a new agent
 otherwise runs on your own model and effort, and a reopened one keeps the ones it has. Read the result:
 
 - `use: root` or `use: agent` → that session already exists; use `orch_send` to its id (`pa-…` or a session id).

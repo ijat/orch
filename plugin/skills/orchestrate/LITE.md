@@ -6,20 +6,20 @@ One `orch:implementer` plans **and** implements, so the repo gets explored once 
 Everything else stays: task dir, journal, plan gate, worktree, code review, retro — and the standard
 stop policy (step 5 rule, assumed decisions, parked questions, `REVIEW.md` step 10's automatic merge).
 
-**Eligible only if all hold** (judge from the request plus a quick look; when unsure, standard):
-about ≤ 5 files and ≤ 3 steps; no sensitive area (step 5 list); no concurrency, performance-
-sensitive algorithm, migration or other hard-to-undo change; one obvious design (nothing that would
-earn `fable/high` as planner). The user may force lite anyway — journal it as `override`.
+**Eligible only if all hold** (judge from the request plus a quick look; when unsure, standard): one area of the code, one
+settled design (nothing that would earn `fable/high` as planner, and no talk needed: SKILL.md step 4), no sensitive area (step 5 list), and no concurrency,
+performance-sensitive algorithm, migration or other hard-to-undo change. No file or step count: real lite tasks were larger
+than a handful of files and still merged. The user may force lite anyway — journal it as `override`.
 
 **Tier:** `opus/medium` by default (it must plan as well as code; `sonnet/high` plans worse).
 `opus/high` if the task is at the edge of eligibility. Never Fable — that need means standard mode.
 
 **Flow** — the standard procedure with these differences:
 
-- **Step 3:** `orch init … --mode lite` (`mode: lite`, planner row `n/a (lite)`, `task_start` mode `"lite"`).
+- **Step 3:** `orch init … --mode lite --why "<why>"` (`mode: lite`, planner row `n/a (lite)`, `task_start` mode `"lite"`).
 - **Step 4:** after the pre-plan `orch:graph` call, spawn the lite agent (`orch spawn` does not look for a brief on a lite task's
   implementer: phase 1 has no plan to brief, phase 2 and its fix rounds are sent by message) (`description`: `orch-implementer-<model>[<effort>] lite: <task>`)
-  in **phase 1**: read-only on the repo, writes a lite `plan.md` (see the role file) and returns; you
+  in **phase 1** (a task raised from direct: name `artifacts/direct.patch` in the spawn prompt as its starting point; its plan must name that path): read-only on the repo, writes a lite `plan.md` (see the role file) and returns; you
   `orch plan-check --lite` it and set `task_state: awaiting_approval`. Gate it exactly as a standard
   plan. Revisions go back to the same agent via `SendMessage`.
 - **Step 5:** if the lite plan names a sensitive area after all, switch to standard (below).
@@ -34,7 +34,7 @@ earn `fable/high` as planner). The user may force lite anyway — journal it as 
   still open after cycle 3 of a round is the cycle stop in § Review loops (a parked question), in either mode.
 
 **Switching to standard** — when the agent returns `blocked` with `need: scope_exceeded`, the plan
-fails eligibility, or round 2 ends with a blocker open, a commit awaiting review or a fresh round due: journal a `mode_switch` (`from`, `to`,
+fails eligibility, a talk turns out to be needed before approval, or round 2 ends with a blocker open, a commit awaiting review or a fresh round due: journal a `mode_switch` (`from`, `to`,
 `reason`), set `mode: standard` in `status.md`, and continue at the matching standard step. A
 switch at planning spawns a real planner that is given the lite `plan.md` as its starting findings.
 Don't argue an agent out of `scope_exceeded`.

@@ -35,11 +35,14 @@ sketches. Verify what the plan relies on exactly as a planner would — the plan
 checks against. Run `orch plan-check <plan.md> --lite` and fix every FAIL. Then set your row to `done` with note `phase 1: plan written, awaiting approval` and
 return. **Write no code before the orchestrator says phase 2.**
 
-**Scope check — stop instead of planning big.** If you find the task needs more than about 5 files
-or 3 steps, touches a sensitive area, involves concurrency, a performance-sensitive algorithm, a
+**Scope check — stop instead of planning big.** If you find the task spans more than one area of
+the code, touches a sensitive area, involves concurrency, a performance-sensitive algorithm, a
 migration or another hard-to-undo change, or has more than one defensible design: set `blocked`
 with `need: scope_exceeded — <which>`, write what you found into `plan.md` Findings, and return.
 That's a success, not a failure: a real planner takes over from your findings.
+
+**Starting patch.** A prompt or brief that names `artifacts/direct.patch` carries the session's own earlier edits, already taken
+out of the checkout: read it, name its path in the plan's **Findings** and in the step that applies it, build the plan on it, and apply it in the worktree in phase 2 (`git apply`) before your own edits.
 
 **Revisions (phase 1).** User feedback arrives by message; append a `## Revision N` section, don't
 rewrite.
