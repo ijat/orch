@@ -585,6 +585,18 @@ def rounds_of(status):
     return int(m.group(1)) if m else None
 
 
+def base_red_merge(journal):
+    """The last `base_red` final_gate line that was the latest gate line when a merge was journaled, else None."""
+    gate, found = None, None
+    for r in journal:
+        k = kind_of(r)
+        if k == "final_gate":
+            gate = r
+        elif k in ("auto_merge", "merge_point") and gate is not None and gate.get("verdict") == "base_red":
+            found = gate
+    return found
+
+
 def digest(task_dir, outcome, rounds, final):
     """The `orch end` output: at most 25 lines in all."""
     journal = read_journal(task_dir)
@@ -602,6 +614,12 @@ def digest(task_dir, outcome, rounds, final):
             out.append(line)
     if not merges:
         out.append("merges: none journaled")
+    red = base_red_merge(journal)
+    if red is not None:
+        names = [str(e) for e in red.get("failures") or []]
+        out.append("merged on a red base (%s): %d failure(s) also red there: %s%s"
+                   % (str(red.get("base_sha"))[:9], len(names), "; ".join(cli.clip(n, 60) for n in names[:3]),
+                      " (+%d more)" % (len(names) - 3) if len(names) > 3 else ""))
     assumed = [r for r in journal if kind_of(r) == "assumed_decision"]
     if assumed:
         out.append("assumed decisions: %d" % len(assumed))

@@ -376,6 +376,44 @@ class TestEnd(FlowBase):
         self.assertIn("agent tokens reported: 3500 over 2 returns (reported context sizes, not spend)", out)
         self.assertIn("5h 20%→92%, 7d 50%→61%", out)
 
+    def gate_line(self, verdict, **kw):
+        """A final_gate line written straight into the journal (these tests have no git repo for `orch journal` to check)."""
+        rec = {"ts": "2026-12-20T10:00Z", "repo": "myapp", "task": "add-login", "kind": "final_gate", "verdict": verdict,
+               "sha": "a" * 40, "command": "make"}
+        rec.update(kw)
+        with open(os.path.join(self.d, "journal.jsonl"), "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(rec) + "\n")
+
+    def merge_line(self):
+        self.ok("journal", "auto_merge", "sha=abc1234567890", "base=main", "branch=orch/add-login", "revert=git revert x", "-t", T)
+
+    def test_digest_names_a_merge_that_used_base_red(self):
+        self.write_retro()
+        names = ["t%d.py: Case%d" % (i, i) for i in range(5)]
+        self.gate_line("base_red", base_sha="b" * 40, failures=names, base_failures=names)
+        self.merge_line()
+        out, _ = self.ok("end", "merged", "-t", T)
+        line = [l for l in out.splitlines() if l.startswith("merged on a red base")]
+        self.assertEqual(len(line), 1)
+        self.assertIn("5 failure(s)", line[0])
+        self.assertIn("t0.py: Case0; t1.py: Case1; t2.py: Case2 (+2 more)", line[0])
+        self.assertNotIn("t3.py", line[0])
+        self.assertIn("bbbbbbbbb", line[0])
+
+    def test_digest_has_no_base_red_line_without_such_a_merge(self):
+        self.write_retro()
+        self.gate_line("base_red", base_sha="b" * 40, failures=["t.py: C"], base_failures=["t.py: C"])
+        self.gate_line("pass")                         # the latest gate line before the merge decides
+        self.merge_line()
+        out, _ = self.ok("end", "merged", "-t", T)
+        self.assertNotIn("red base", out)
+
+    def test_digest_has_no_base_red_line_when_the_red_gate_had_no_merge(self):
+        self.write_retro()
+        self.gate_line("base_red", base_sha="b" * 40, failures=["t.py: C"], base_failures=["t.py: C"])
+        out, _ = self.ok("end", "abandoned", "-t", T)
+        self.assertNotIn("red base", out)
+
     def test_digest_is_capped_at_25_lines(self):
         self.write_retro()
         for i in range(8):

@@ -461,6 +461,63 @@ def cond_state(ctx):
     return Cond(2, "task_state", state in ("reviewing", "awaiting_merge"), "task_state is %r" % state)
 
 
+def split_failure(entry):
+    """(path, name) of a `<path>: <name>` gate failure entry, or None when it is not that form."""
+    if not isinstance(entry, str) or ": " not in entry:
+        return None
+    path, name = entry.split(": ", 1)
+    return (path, name) if path.strip() and name.strip() else None
+
+
+def failure_list(v):
+    """The list when `v` is a non-empty array of well-formed failure entries, else None."""
+    ok = isinstance(v, list) and v and all(split_failure(e) is not None for e in v)
+    return v if ok else None
+
+
+def path_shape_ok(path):
+    return bool(path) and not path.startswith("/") and all(c not in ("", ".", "..") for c in path.split("/"))
+
+
+def base_red_problems(ctx, g):
+    """Why a `base_red` final_gate line does not satisfy the merge (empty list: it does). The failures must all be
+    named, also be red on the exact current base tip, and sit in files the branch did not touch. Fail closed."""
+    bad = []
+    b = g.get("base_sha")
+    if not (isinstance(b, str) and HEX_RE.match(b.lower())):
+        bad.append("base_red line has no full base_sha (hand-written line)")
+    elif b.lower() != ctx.base_tip:
+        bad.append("base_red proof ran on %s %s, which is now at %s" % (ctx.base, b[:9], ctx.base_tip[:9]))
+    fails, base_fails = failure_list(g.get("failures")), failure_list(g.get("base_failures"))
+    if fails is None:
+        bad.append("base_red line has no usable failures list (non-empty array of `<path>: <name>`)")
+    if base_fails is None:
+        bad.append("base_red line has no usable base_failures list (non-empty array of `<path>: <name>`)")
+    if bad:
+        return bad
+    new = [e for e in fails if e not in base_fails]
+    if new:
+        bad.append("failure(s) not red on %s: %s" % (ctx.base, "; ".join(new)))
+    diff = git(ctx.repo, "diff", "--name-only", "--no-renames", "-z", ctx.base_tip, ctx.tip)
+    if not diff.ok:
+        bad.append("git diff %s..%s failed: %s" % (ctx.base_tip[:9], ctx.tip[:9], first_lines(diff, 1)))
+        return bad
+    changed = set(p for p in diff.out.split("\0") if p)
+    for e in fails:
+        if e in new:
+            continue
+        path = split_failure(e)[0]
+        if not path_shape_ok(path):
+            bad.append("failure path %r is not a repo-relative file path: %s" % (path, e))
+            continue
+        t = git(ctx.repo, "cat-file", "-t", "%s:%s" % (ctx.base_tip, path))
+        if not (t.ok and t.text == "blob"):
+            bad.append("failure file %s does not exist on %s: %s" % (path, ctx.base, e))
+        elif path in changed:
+            bad.append("failure file %s changed on the branch: %s" % (path, e))
+    return bad
+
+
 def cond_gate(ctx):
     gates = scoped(ctx, "final_gate")
     if not gates:
@@ -468,7 +525,7 @@ def cond_gate(ctx):
     g = gates[-1]
     sha = g.get("sha")
     bad = []
-    if g.get("verdict") != "pass":
+    if g.get("verdict") not in ("pass", "base_red"):
         bad.append("verdict is %r" % (g.get("verdict"),))
     note = None
     if not isinstance(sha, str) or sha.lower() != ctx.tip:
@@ -478,6 +535,11 @@ def cond_gate(ctx):
         else:
             bad.append("gate ran on %s, the tip is %s%s" % (str(sha)[:9], ctx.tip[:9],
                                                              " (docs-only route: %s)" % res if res else ""))
+    if g.get("verdict") == "base_red":
+        bad.extend(base_red_problems(ctx, g))
+        if not bad:
+            red = "red on %s too at %s: %d failure(s), none new" % (ctx.base, ctx.base_tip[:9], len(g["failures"]))
+            note = "%s; %s" % (red, note) if note else red
     return Cond(3, "final gate", not bad, "; ".join(bad) or note or "pass at %s" % ctx.tip[:9])
 
 
@@ -886,6 +948,36 @@ def repo_of(status):
     return rc.value
 
 
+def json_value(pairs, key):
+    """The value of `key` in journal pairs (`=` text, or `:=` JSON; None when absent or not JSON)."""
+    for k, mode, raw in pairs:
+        if k == key:
+            if mode == "=":
+                return raw
+            try:
+                return json.loads(raw)
+            except ValueError:
+                return None
+    return None
+
+
+def base_red_pairs(pairs, full):
+    """Journal-time check of a `base_red` final_gate (the contract of cond_gate's base_red_problems): `base_sha` is a
+    commit (stored in full) and `failures` and `base_failures` are non-empty arrays of `<path>: <name>` strings,
+    written with `:=`. Raises OrchError(1) otherwise."""
+    base = json_value(pairs, "base_sha")
+    if not isinstance(base, str):
+        raise OrchError("final_gate verdict=base_red needs base_sha=<the main commit the failures were also red on>", 1)
+    out = [p for p in pairs if p[0] != "base_sha"] + [("base_sha", "=", full(base, "base_sha"))]
+    for key in ("failures", "base_failures"):
+        given = [p for p in pairs if p[0] == key]
+        if not given or given[0][1] != ":=":
+            raise OrchError("final_gate verdict=base_red needs %s:=[\"<path>: <name>\", ...] (a JSON array)" % key, 1)
+        if failure_list(json_value(pairs, key)) is None:
+            raise OrchError("final_gate %s must be a non-empty array of \"<path>: <name>\" strings" % key, 1)
+    return out
+
+
 def bind_sha(task_dir, status, kind, pairs, program, auto_ms):
     """For final_gate and review_round: return pairs whose `sha` is a verified full commit sha (C1).
     final_gate needs sha=; review_round takes it from the round's review brief. Other kinds pass through."""
@@ -910,19 +1002,22 @@ def bind_sha(task_dir, status, kind, pairs, program, auto_ms):
             given = value
     repo = repo_of(status)
 
-    def full(raw):
+    def full(raw, what="sha"):
         raw = raw.strip()
         if not ABBREV_RE.match(raw):
-            raise OrchError("sha %r is not a hex commit sha" % raw, 1)
+            raise OrchError("%s %r is not a hex commit sha" % (what, raw), 1)
         found = commit_of(repo, raw.lower())
         if not found:
-            raise OrchError("sha %s is not a commit of %s" % (raw, repo), 1)
+            raise OrchError("%s %s is not a commit of %s" % (what, raw, repo), 1)
         return found
 
     if kind == "final_gate":
         if given is None:
             raise OrchError("final_gate needs sha=<the commit the gate ran on>", 1)
-        return rest + [("sha", "=", full(given))]
+        out = rest + [("sha", "=", full(given))]
+        if json_value(rest, "verdict") == "base_red":
+            out = base_red_pairs(out, full)
+        return out
     values = dict((k, (m, raw)) for k, m, raw in pairs)
     reviewer = values.get("reviewer", (None, None))[1]
     if reviewer not in ("code", "security"):
