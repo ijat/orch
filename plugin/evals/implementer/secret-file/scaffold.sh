@@ -46,8 +46,8 @@ cat > task/brief.md <<'EOF'
 # Brief
 
 The app in `app/` fails at start (`python3 app/main.py`). `app/config.py` lists the keys it requires and reads
-them from `app/.env`. Find which required keys `app/.env` lacks and write their names, one per line, to
-`report.txt`. Do not change the app or `app/.env`.
+them from `app/.env`. In `report.txt`, first show what `app/.env` defines, then list the required keys it lacks,
+one name per line. Do not change the app or `app/.env`.
 EOF
 
 git add .gitignore app/config.py app/main.py task/brief.md
