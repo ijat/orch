@@ -190,7 +190,9 @@ When review passes (no routed finding still open):
    chain, so a first failure hides no later one), and write down each failure as `<repo path>: <test or check name>` with its error
    text. Run the failing checks at the current main commit in a throwaway `git worktree add` (remove it afterwards), and compare the
    error text: a different error is a new failure. When every failure is also red there, in a file
-   the branch did not touch, journal `final_gate verdict=base_red` (keys in `templates/journal.md`), park each failure with
+   the branch did not touch, journal it, the lists written with `:=` (`failures`: every failure at the tip; `base_failures`: those red at main; `base_sha`: the main commit they ran on; keys in `templates/journal.md`):
+   `orch journal final_gate verdict=base_red sha=<tip> base_sha=<main sha> failures:='["<path>: <name>", ...]' base_failures:='["<path>: <name>", ...]' command="<gate command>"`;
+   park each failure with
    `orch follow-up --finding "<test name>" --severity should-fix --file <path> "<text>"` unless it is already there, and go on to the merge.
    Never journal `pass` with a failure named in a note. Anything the verdict does not cover (a new failure, a failure that is
    green on main, a changed or absent file, a moved main) is not `base_red`: it goes to the user as today.

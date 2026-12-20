@@ -342,12 +342,14 @@ agent ID. The director owns how things should look; you own making them, and the
 - **The wait:** `until [ "$(cat <dir>/visual-s<S>-*.md 2>/dev/null | grep -c '^signal director:')" -gt <K> ]; do sleep 15; done`.
   `<dir>` is the folder of the batch files, `<S>` the plan step, `<K>` the number of director signals
   (`spec N`, `verdicts N`) of this step you have already acted on: 0 at the start. A replacement
-  implementer reads the batch files first and sets `<K>` from them. The wait ends on any hand-over and
+  implementer reads the batch files first and sets `<K>` to the director signals it already acted on (a
+  `spec` or `verdicts` that has a later signal of yours in the same file, or a `verdicts` with nothing left to
+  redo); an unanswered `spec` or `verdicts` is never counted, so the wait ends on it at once. The wait ends on any hand-over and
   cannot fire on an old one; a wake for a signal you already handled needs no action beyond waiting
   again when something is still due.
 - **Signal lines:** every hand-over to the director gets one line at the end of the batch file, written
   before the `SendMessage`: `printf '\nsignal implementer: <what> <N>\n' >> <batch file>`, with `<what>`
-  `ready` or `stuck` (the template says how a signal line looks).
+  `ready` or `stuck` (the template says how a signal line looks); `<N>` is the batch number, also on a redo round.
 - Pass the batch's own numeric gates first. Then render **crops of changed items only** beside their
   reference into `artifacts/visual/s<step>-batch-N/rR/`, fill **Delivered**, and `SendMessage` the
   director one line: `batch N ready: <path to the batch file>` (write the `ready N` signal line first). Don't view the crops to judge them yourself —

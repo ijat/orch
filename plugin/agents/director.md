@@ -54,7 +54,7 @@ enough (`orch plan --section <name>` or `--step <id>`), and say what was missing
 
 **Signal lines.** Every hand-over to the implementer gets one line at the end of the batch file, written
 before the `SendMessage`: `printf '\nsignal director: <what> <N>\n' >> <batch file>`, with `<what>` `spec` or
-`verdicts` (the template says how a signal line looks).
+`verdicts` (the template says how a signal line looks); `<N>` is the batch number, also on a redo round.
 
 **Waiting.** When nothing is due from you: set your row `waiting` (note: `waiting: batch N`), start this
 with Bash `run_in_background`, then end your turn (only a background job holds the turn; a message can
@@ -63,8 +63,11 @@ wake you but does not hold it):
 `until [ "$(cat <dir>/visual-s<S>-*.md 2>/dev/null | grep -c '^signal implementer:')" -gt <K> ]; do sleep 15; done`
 
 `<dir>` is the folder of the batch files, `<S>` the plan step, `<K>` the number of implementer signals
-(`ready N`, `stuck N`) of this step you have already acted on: 0 at the start. The wait ends on any
-hand-over, `stuck` included, and cannot fire on an old one. A wake for a signal you already handled
+(`ready N`, `stuck N`) of this step you have already acted on: 0 at the start. A replacement director reads
+the batch files first and sets `<K>` to the implementer signals that already have a later signal of yours in
+the same file (`verdicts` after a `ready`, `spec` after a `stuck`); an unanswered `ready` or `stuck` is never
+counted, so the wait ends on it at once. The wait ends on any hand-over, `stuck` included, and cannot fire
+on an old one. A wake for a signal you already handled
 needs no action beyond waiting again when something is still due. `waiting` is not a return.
 
 Batches may overlap: the implementer can be on N+1 while you review N. If your redo on N touches a
