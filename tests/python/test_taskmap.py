@@ -3,10 +3,13 @@ the real `orch write review` and `orch finding resolve`, the files they name by 
 import io
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import unittest
 from unittest import mock
+from urllib.parse import unquote
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -468,8 +471,8 @@ class TestShow(MapBase):
         self.assertIn("- outcome: done, 2026-02-04", lines)
         for want in ("## Request", "Brew", "- 1. lid \u2014 `src/a.py`, `src/b.py`", "- D1 Pot shape", "### src/a.py",
                      "- blocker, not confirmed fixed (F2): lid falls off",
-                     "- [teapot/spout](../spout/map.md) \u2014 shares src/a.py",
-                     "- [mugtree/mug](../../mugtree/mug/map.md) \u2014 names this task",
+                     "- [teapot/spout](../spout/status.md) \u2014 shares src/a.py",    # no page built yet
+                     "- [mugtree/mug](../../mugtree/mug/status.md) \u2014 names this task",
                      "- [plan.md](plan.md)", "- [review.md](review.md)"):
             self.assertIn(want, lines)
         self.assertLess(lines.index("### src/a.py"), lines.index("### src/b.py"))       # the blocker's file first
@@ -494,6 +497,119 @@ class TestShow(MapBase):
     def test_an_unknown_task_is_refused(self):
         for name in ("teapot/saucer", "teapot", "../x", "teapot/asker/x"):
             self.assertIn("map show", self.refuse(1, "map", "show", name))
+
+class TestBuild(MapBase):
+    def pages(self):
+        out = {}
+        for d, _, files in os.walk(self.root):
+            if "map.md" in files:
+                path = os.path.join(d, "map.md")
+                out[os.path.relpath(path, self.root).replace(os.sep, "/")] = (core.sha(path), os.stat(path).st_mtime_ns)
+        return out
+
+    def page(self, *parts):
+        return self.read(self.root, *(parts + ("map.md",))).decode("utf-8")
+
+    def build(self, *argv):
+        return self.ok("map", "build", *(argv or ("-t", "teapot/asker")))[0]
+
+    def assert_links_resolve(self):
+        links = 0
+        for rel in self.pages():
+            page = os.path.join(self.root, rel)
+            with open(page, encoding="utf-8") as fh:
+                text = fh.read()
+            for target in re.findall(r"\]\(([^)]*)\)", text):
+                self.assertNotIn(" ", target)
+                self.assertTrue(os.path.exists(os.path.join(os.path.dirname(page), unquote(target))), (rel, target))
+                links += 1
+        return links
+
+    def test_a_task_page_and_the_project_page(self):
+        d = self.task("kettle", ended=4)
+        self.plan(d, "Plan: A kettle", steps=[("lid", "src/a.py")])
+        self.review("kettle", ("F1", "blocker", "src/a.py:2", "lid falls off"), ("F2", "nit", "src/b.py"))
+        self.review("kettle", ("S1", "high", "src/a.py"), security=True)
+        self.plan(self.task("spout", ended=6), "Plan: spout", steps=[("s", "src/a.py")])
+        self.lesson("teapot", "Warm the pot", "Warm it first.")
+        out = self.build()
+        self.assertIn("map build: 3 of 3 pages written", out)
+        self.assertEqual(sorted(self.pages()), ["teapot/kettle/map.md", "teapot/map.md", "teapot/spout/map.md"])
+        lines = self.page("teapot", "kettle").splitlines()
+        self.assertEqual(lines[0], tm.GENERATED)
+        shown = self.ok("map", "show", "teapot/kettle")[0].splitlines()[:-2]      # without the private-names line
+        self.assertEqual(lines[1:], shown)
+        self.assertIn("- [teapot/spout](../spout/map.md) \u2014 shares src/a.py", lines)
+        lines = self.page("teapot").splitlines()
+        self.assertEqual(lines[0], tm.GENERATED)
+        rows = lines[lines.index("## Tasks") + 2:lines.index("## Files with the most bugs") - 1]
+        self.assertEqual([r for r in rows if "asker" not in r],
+                         ["- 2026-02-06, done: [spout](spout/map.md) \u2014 Brew",
+                          "- 2026-02-04, done: [kettle](kettle/map.md) \u2014 A kettle"])
+        self.assertIn("(asker/status.md)", rows[0] + rows[-1])
+        self.assertEqual(lines[lines.index("## Files with the most bugs") + 2:][:2],
+                         ["- `src/a.py` \u2014 2", "- `src/b.py` \u2014 1"])
+        self.assertIn("- [lessons](LESSONS.md)", lines)
+        self.assert_links_resolve()
+
+    def test_links_across_projects_and_a_space_in_a_name(self):
+        self.plan(self.task("kettle", repo_name="tea pot"), "Plan: kettle", "as teapot/mug did", [("s", "src/a.py")])
+        self.plan(self.task("mug", ended=2), "Plan: mug", steps=[("s", "src/a.py")])
+        self.build()
+        self.assertNotIn("tea pot/map.md", self.pages())                          # the other folder: not this build's
+        self.assertIn("(../../tea%20pot/kettle/status.md)", self.page("teapot", "mug"))
+        self.assertIn("[tea pot](../tea%20pot) \u2014 the same checkout", self.page("teapot"))
+        self.assert_links_resolve()
+        self.build("--all")
+        self.assertIn("- [tea pot/kettle](../../tea%20pot/kettle/map.md) \u2014 names this task",
+                      self.page("teapot", "mug").splitlines())
+        self.assertIn("- [teapot/mug](../../teapot/mug/map.md) \u2014 named here", self.page("tea pot", "kettle").splitlines())
+        self.assertIn("[tea pot](../tea%20pot/map.md) \u2014 the same checkout", self.page("teapot"))
+        self.assertGreater(self.assert_links_resolve(), 8)
+
+    def test_a_second_build_changes_nothing_and_a_rename_is_followed(self):
+        d = self.task("kettle", ended=4)
+        self.plan(d, "Plan: kettle", steps=[("lid", "src/a.py")])
+        self.plan(self.task("spout", ended=2), "Plan: spout", steps=[("s", "src/a.py")])
+        os.makedirs(os.path.join(d, "artifacts"))
+        self.put(os.path.join(d, "artifacts"), "dump.md", "big\n")
+        self.build("--all")
+        first = self.pages()
+        self.assertIn("map build: 0 of 3 pages written", self.build("--all"))
+        self.assertEqual(self.pages(), first)
+        shutil.rmtree(os.path.join(d, "artifacts"))
+        self.build("--all")
+        self.assertEqual(self.pages(), first)
+        os.rename(d, self.tdir("teapot", "urn"))
+        self.build()
+        self.assertIn("(../urn/map.md)", self.page("teapot", "spout"))
+        self.assertIn("[urn](urn/map.md)", self.page("teapot"))
+        self.assert_links_resolve()
+
+    def test_a_file_that_most_tasks_name_links_nothing_only_in_a_large_project(self):
+        for slug in ("kettle", "spout", "mug"):
+            self.plan(self.task(slug, ended=2), "Plan: " + slug, steps=[("s", "src/a.py")])
+        self.build()
+        self.assertIn("(../spout/map.md) \u2014 shares src/a.py", self.page("teapot", "kettle"))
+        for slug in ("urn", "jug"):
+            self.plan(self.task(slug, ended=2), "Plan: " + slug, steps=[("s", "src/a.py")])
+        self.build()                                                              # 5 of the 6 tasks name it now
+        self.assertNotIn("shares src/a.py", self.page("teapot", "kettle"))
+
+    def test_a_file_orch_did_not_write_is_left_alone(self):
+        d = self.task("kettle")
+        self.put(d, "map.md", "my own drawing\n")
+        rc, out, err = self.run_orch("map", "build", "-t", "teapot/asker")
+        self.assertEqual(rc, 1)
+        self.assertIn("not a page orch generated", err)
+        self.assertEqual(self.read(d, "map.md"), b"my own drawing\n")
+        self.assertIn("teapot/map.md", self.pages())                              # the others are still written
+
+    def test_a_copy_that_may_not_write_builds_nothing(self):
+        d = self.task("kettle")
+        with mock.patch.object(tm, "writes_allowed", return_value=False), mock.patch.dict(os.environ, self.env):
+            tm.build_project(d, self.fail)
+        self.assertEqual(self.pages(), {})
 
 
 if __name__ == "__main__":

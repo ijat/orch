@@ -891,6 +891,8 @@ def cmd_merge(ns, extra):
             raise OrchError("merge refused (%d condition%s):\n%s" % (len(failed), "s" if len(failed) != 1 else "", "\n".join(table(failed))), 2)
         out, warnings = run_merge(ctx, task_dir)
     refresh_index(warn_stderr)
+    from . import taskmap  # here: taskmap imports this module
+    taskmap.build_project(task_dir, warn_stderr)
     for line in out:
         print(line)
     for w in warnings:

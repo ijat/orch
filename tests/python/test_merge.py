@@ -24,7 +24,7 @@ from orchlib.paths import OrchError, is_link, link_dir  # noqa: E402
 T = "myapp/add-login"
 # the test's own list (merge.FORBIDDEN is checked against it, not the other way round)
 NEVER = ("push", "--force", "-D", "reset", "checkout", "clean", "--ff-only")
-READ_ONLY = ("rev-parse", "symbolic-ref", "status", "merge-base", "check-ref-format", "rev-list", "diff", "cat-file")
+READ_ONLY = ("rev-parse", "symbolic-ref", "status", "merge-base", "check-ref-format", "rev-list", "diff", "cat-file", "log")
 
 
 def rd(path, mode="r"):
