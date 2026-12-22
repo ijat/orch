@@ -1155,6 +1155,27 @@ class Clean(Apply):
         self.assertEqual([self.run_cli(*argv)[0] for argv in (("--clean", self.shop), (self.shop,), ())], [1, 1, 1])
 
 
+class OtherDocs(Apply):
+    def test_docs_of_other_projects_that_name_the_old_one_are_listed_and_left(self):
+        shop = self.project()
+        store = os.path.join(self.data, "docs")
+        write(os.path.join(store, "shop", "CLAUDE.md"), "see ~/Projects/shop/src and shop/login\n")
+        os.symlink(os.path.join(store, "shop"), os.path.join(shop, ".agent"))
+        write(os.path.join(store, "cart", "CLAUDE.md"), "see ~/Projects/shop/src\n")
+        write(os.path.join(store, "pay", "docs", "notes.md"), "after shop/login.\n")
+        write(os.path.join(store, "web", "CLAUDE.md"), "see ~/Projects/shop-web and shop-web/login\n")
+        others = [os.path.join(store, n) for n in ("cart", "pay", "web")]
+        before = [tree_hash(p) for p in others]
+        out = self.applied(shop, "store")
+        line = next(line for line in out.split("\n") if "outside this project's own entry" in line)
+        self.assertEqual(sorted(line.split("changed: ")[1].rstrip(".").split(", ")),
+                         sorted(rename.tilde(os.path.join(store, *p)) for p in
+                                (("cart", "CLAUDE.md"), ("pay", "docs", "notes.md"))))
+        self.assertIn("Leftovers: none", out)
+        self.assertEqual([tree_hash(p) for p in others], before)
+        self.assertEqual(read(os.path.join(store, "store", "CLAUDE.md")), "see ~/Projects/store/src and store/login\n")
+
+
 class Warnings(Apply):
     def test_a_chat_folder_name_that_would_be_too_long_is_left_and_named(self):
         shop = self.project()

@@ -1134,6 +1134,22 @@ def survey_texts(s, want_lines):
 
 # -- what stays by hand ---------------------------------------------------------------------------
 
+def other_docs(s):
+    """The files of the docs store outside this project's own entry that name an old path or task id, by the rules
+    the texts are changed with."""
+    own = s.docs_entries + list(s.docs[:2] if s.docs else ())
+    replacer, wanted = Replacer(s.rules), needles(s.old_name)
+    out = []
+    for path in walk_files(docs_store(), lambda n: n.endswith(".md") or n == ".home"):
+        if any(under(path, entry) for entry in own):
+            continue
+        data = read_bytes(path)
+        if data is not None and any(n in data for n in wanted):
+            if replacer.replace(data.decode("utf-8", "surrogateescape"))[1]:
+                out.append(tilde(path))
+    return out
+
+
 def survey_yours(s):
     """Texts and settings that name the old path, which this command never changes."""
     rules = {}
@@ -1167,6 +1183,10 @@ def survey_yours(s):
                 found.append(tilde(path) + " (a link)")
     if found:
         s.yours.append("Change the old path yourself in: %s." % ", ".join(found))
+    theirs = other_docs(s)
+    if theirs:
+        s.yours.append("Private docs outside this project's own entry name the old path or one of its tasks, and are "
+                       "not changed: %s." % ", ".join(theirs))
     config = os.path.join(claude_home(), ".claude.json")
     if not os.environ.get("ORCH_CLAUDE_HOME"):
         config = os.path.join(user_home(), ".claude.json")

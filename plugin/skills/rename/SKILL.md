@@ -7,9 +7,10 @@ description: Rename or move a project folder and everything orch keeps about it 
 
 1. **Preview**, which changes nothing: `orch rename <old folder> <new name or path>`. A folder already renamed by
    hand takes the same line.
-2. **Tell the user in plain words** what changes, and what stays for them to do (the "Do by hand" and "Note" lines).
-3. **Apply** with `--apply` added, when they asked for the rename and nothing is refused. Report the "Checked" lines.
-   If it stops, run the same command again.
+2. **Before `--apply`, write the user a short summary**, every time: what changes, and what stays for them to do (the
+   "Do by hand" and "Note" lines). It is a message, not a question; never apply without having written it.
+3. **Then apply** with `--apply` added, without waiting, when they asked for the rename and nothing is refused.
+   Report the "Checked" lines. If it stops, run the same command again.
 4. **On a refusal**, pass on the reason and stop. Never work around it with `mv`, git or edits of orch's files.
 5. Add `--keep-sessions` only when the user says the named session is idle.
 6. **Undo:** `orch rename <new folder> <old folder> --apply`. A link left at the old path for a running session goes
