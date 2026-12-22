@@ -143,7 +143,7 @@ def cmd_diff(ns, extra):
     if wd is None:
         raise OrchError("no worktree or repo to diff in (worktree: %s, repo: %s)" % (c.wt_value, c.repo_path), 1)
     if ns.range is not None:
-        left, op, _, sha = brief.check_range(c.repo_path, ns.range)
+        left, op, _, sha = brief.check_range(wd, ns.range)
         rng = "%s%s%s" % (left, op, sha)
     else:
         for label, value in (("base_branch", c.base), ("task_branch", c.branch)):
@@ -187,6 +187,7 @@ def register(add):
     g = sp.add_mutually_exclusive_group()
     g.add_argument("--stat", action="store_true")
     g.add_argument("--name-only", action="store_true")
-    sp.add_argument("--range", default=None, metavar="A..B", help="the range, checked as `orch brief review --range` checks it")
+    sp.add_argument("--range", default=None, metavar="A..B",
+                    help="the range, its names read as `orch brief review --range` reads them (HEAD is the worktree's)")
     sp.add_argument("--step", action="append", default=None, metavar="ID", help="the step's files (repeatable)")
     sp.add_argument("paths", nargs="*", metavar="PATH", help="pathspecs (after --)")
