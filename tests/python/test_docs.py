@@ -64,7 +64,7 @@ class Base(unittest.TestCase):
         return res.stdout
 
     def repo(self, name, origin=None, files=None, commit=True):
-        d = os.path.join(self.tmp, name)
+        d = os.path.normpath(os.path.join(self.tmp, name))
         os.makedirs(d)
         self.git(d, "init", "-q", "-b", "main")
         if origin:
@@ -469,7 +469,7 @@ class TestIdentity(Base):
         os.makedirs(os.path.join(r, "bare"))
         rc, out, err = self.docs(os.path.join(r, "bare"), "adopt", "CLAUDE.md")
         self.assertEqual(rc, 1)
-        self.assertIn("orch docs -C %s adopt CLAUDE.md" % shq(r), err.replace("\\", "/") if os.name == "nt" else err)
+        self.assertIn("orch docs -C %s adopt CLAUDE.md" % shlex.quote(r), err)
         self.assertFalse(os.path.islink(os.path.join(r, "CLAUDE.md")))
         self.ok(os.path.join(r, "pkg"), "adopt", "CLAUDE.md")
         self.assertEqual(shexec.readlink(os.path.join(r, "pkg", "CLAUDE.md")), "../.agent/pkg/CLAUDE.md")
@@ -493,6 +493,12 @@ class TestIdentity(Base):
             os.makedirs(os.path.join(r, "docs"), exist_ok=True)
             self.write(r, "docs/b.md", "b\n")
             self.ok(r, "adopt", "docs\\b.md")
+
+    def test_windows_separators_are_read_as_folder_separators(self):
+        r = self.repo("win")
+        with mock.patch.object(os, "sep", "\\"):
+            self.assertEqual(docs.clean_path(r, "docs\\b.md", "pkg/"), "pkg/docs/b.md")
+            self.assertEqual(docs.clean_path(r, "..\\b.md", "pkg/"), "b.md")
 
     def test_add_reads_a_path_from_the_callers_folder(self):
         r = self.repo("adds")
