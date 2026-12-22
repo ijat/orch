@@ -44,7 +44,8 @@ def plan_text(ids, summary="- goal: add a login form\n"):
 
 
 def run_cli(root, *argv):
-    env = {"ORCH_DIR": root, "ORCH_NO_INDEX": "1", "ORCH_NOW": NOW_ENV}
+    env = {"ORCH_DIR": root, "ORCH_NO_INDEX": "1", "ORCH_NOW": NOW_ENV,
+           "CLAUDE_CODE_SESSION_ID": ""}   # a test session's own id must not leak into the fixtures
     out, err = io.StringIO(), io.StringIO()
     with mock.patch.dict(os.environ, env, clear=False), contextlib.redirect_stdout(out), \
             contextlib.redirect_stderr(err):
