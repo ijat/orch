@@ -110,6 +110,10 @@ export function sortByAttention(tasks: readonly StatusTask[], now: number | null
 // an older orch, then only the folder counts).
 export const isMine = (t: StatusTask) => t.in_cwd === true || t.this_session === true
 
+// Whether what is saved here is this session's to act on (wake, compact, auto-answer): it drives the task, or the task is
+// of this folder and no live session drives it (`driver_live`; absent on an older orch, then the folder counts).
+export const wakesHere = (t: StatusTask) => t.this_session === true || (t.in_cwd === true && t.driver_live !== true)
+
 // The tasks to show: this session's first (most recently updated first), then the rest by attention. With `all` off the
 // rest is this folder's tasks; a task of this session is never in both.
 export function splitScope(tasks: readonly StatusTask[], all: boolean, now: number | null): { session: StatusTask[]; rest: StatusTask[] } {

@@ -3087,6 +3087,40 @@ test('a Send for another folder\'s task records the answers, says so, and neithe
   await ui.unmount()
 })
 
+// Two sessions in one folder see the same task; the status each reads differs only in `this_session`. `driver_live` is
+// what `orch status` says of the driving session; a key left out is an older orch.
+const DRIVEN: [string, Partial<StatusTask>, boolean][] = [
+  ['the driving session', { this_session: true, driver_live: true }, true],
+  ['another session while the driver is live', { this_session: false, driver_live: true }, false],
+  ['a session in the folder once the driver is gone', { this_session: false, driver_live: false }, true],
+  ['a task nobody is known to drive', { this_session: false, driver_live: null }, true],
+  ['an orch without the key', { this_session: false }, true],
+]
+for (const [who, flags, woken] of DRIVEN) {
+  test(`a Send by ${who}: the answers are written, ${woken ? 'it is woken' : 'nobody is woken or compacted'}`, async ($, on) => {
+    const { ui, w } = await pane($, on, [withQs({ ...IDLE_PROGRAM, ...flags }, [mkq(1)])])   // idle: a compaction can run
+    await ui.press({ key: 'tab:more' })
+    await ui.press({ key: 'opt-compact-send' })
+    expect((await allText(ui)).includes("saved for that task's session")).toBe(!woken)
+    await ui.press({ key: 'send:app/build' })
+    expect(w.answers).toEqual([[ORCH, 'answers', '-t', 'app/build', '--via', 'pane', '--', 'Q1', 'Keep']])
+    expect(w.wakes).toEqual(woken ? [WAKE_TEXT] : [])
+    expect(w.compacts).toHaveLength(woken ? 1 : 0)
+    expect(w.toasts.join(' ').includes('next checkpoint')).toBe(!woken)
+    await ui.unmount()
+  })
+
+  test(`Auto-answer in ${who}: ${woken ? 'answers and wakes' : 'takes nothing and wakes nobody'}`, async ($, on) => {
+    const { ui, w, clock } = await pane($, on, [withQs({ ...PROGRAM, ...flags }, [mkq(1)])])
+    await ui.press({ key: 'tab:more' })
+    await ui.press({ key: 'opt-auto' })
+    await clock.advance(16000)
+    expect(w.answers.length > 0).toBe(woken)
+    expect(w.wakes.length > 0).toBe(woken)
+    await ui.unmount()
+  })
+}
+
 test('the Needs you section folds to its divider', async ($, on) => {
   const { ui } = await pane($, on, [withQs(PROGRAM, [mkq(1)])])
   expect(await buttonText(ui, 'needs-fold:app/build')).toMatch(/^── Needs you · 1 ready to send ─+$/)

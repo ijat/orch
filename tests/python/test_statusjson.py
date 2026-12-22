@@ -72,6 +72,10 @@ class Base(unittest.TestCase):
         self.wt = os.path.join(self.tmp, "wt")
         for d in (self.root, os.path.join(self.repo, "src"), self.wt, os.path.join(self.tmp, "proj2")):
             os.makedirs(d)
+        # `driver_live` reads the live-session registry: an empty one here, never this machine's
+        registry = mock.patch.dict(os.environ, {"ORCH_USAGE_HOME": os.path.join(self.tmp, "claude")})
+        registry.start()
+        self.addCleanup(registry.stop)
 
     def task(self, slug, rows="| implementer | in_progress | 2026-03-01T12:00Z | | |", state="implementing",
              mode="lite", shape="single", milestone="n/a", files=None, journal=None, repo_name="app",
@@ -990,6 +994,63 @@ class TestDriver(Base):                                          # M5 step 1: th
     def test_absent_is_null(self):
         self.task("none")   # an old status.md without the field
         self.assertIsNone(self.driver("none"))
+
+
+class TestDriverLive(Base):
+    """`driver_live`: whether the task's driver is a session the live registry names (a made-up registry here)."""
+    SID = "9f2c1a6e-3b7d-4c58-8a10-5d2e7b4f6a01"
+    OTHER = "11111111-2222-3333-4444-555555555555"
+
+    def setUp(self):
+        Base.setUp(self)
+        self.claude = os.path.join(self.tmp, "claude")
+        os.makedirs(os.path.join(self.claude, "sessions"))
+
+    def register(self, sid, entrypoint="cli"):
+        with open(os.path.join(self.claude, "sessions", "%d.json" % os.getpid()), "w", encoding="utf-8", newline="\n") as fh:
+            json.dump({"pid": os.getpid(), "sessionId": sid, "cwd": self.repo, "kind": "interactive",
+                       "entrypoint": entrypoint}, fh)
+
+    def drive(self, slug, sid):
+        d = self.task(slug)
+        path = os.path.join(d, "status.md")
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text.replace("- repo:", "- driver_session: %s\n- repo:" % sid, 1))
+
+    def live(self):
+        return {t["slug"]: t["driver_live"] for t in self.data()["tasks"]}
+
+    def test_live_dead_and_no_driver(self):
+        self.drive("mine", self.SID)
+        self.drive("gone", self.OTHER)
+        self.task("none")   # an old status.md without the field
+        self.register(self.SID)
+        self.assertEqual(self.live(), {"mine": True, "gone": False, "none": None})
+        self.assertEqual(self.data()["schema"], 1)
+
+    def test_a_headless_driver_is_live_too(self):
+        self.drive("mine", self.SID)
+        self.register(self.SID, entrypoint="sdk-cli")
+        self.assertEqual(self.live(), {"mine": True})
+
+    def test_an_unknown_registry_says_nothing(self):
+        self.drive("mine", self.SID)
+        self.assertEqual(self.live(), {"mine": None})          # no usable entry at all
+        with open(os.path.join(self.claude, "sessions", "7.json"), "w", encoding="utf-8") as fh:
+            fh.write("{broken")
+        self.assertEqual(self.live(), {"mine": None})
+
+    def test_the_registry_is_read_once_per_call(self):
+        self.drive("one", self.SID)
+        self.drive("two", self.OTHER)
+        self.register(self.SID)
+        from orchlib import sessionfacts
+        with mock.patch.object(sessionfacts, "read", wraps=sessionfacts.read) as read, \
+                mock.patch.object(sj.ss, "load_all", return_value=[{"id": self.SID, "cwd": self.repo, "repo": self.repo}]):
+            self.data()
+        self.assertEqual(read.call_count, 1)
 
 
 class TestSessionsList(Base):

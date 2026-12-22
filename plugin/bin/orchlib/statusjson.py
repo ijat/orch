@@ -574,14 +574,33 @@ def driver_of(status):
     return v if v and pa_store.UUID_RE.fullmatch(v) else None
 
 
+def live_reader():
+    """The live sessions (sessionfacts.Entry tuples), or None when the registry is unknown: read on the first call, and
+    the same answer after it, so one status call reads the registry once. Nothing here ever fails the call."""
+    seen = []
+
+    def read():
+        if not seen:
+            try:
+                from . import sessionfacts
+                facts = sessionfacts.read()
+                seen.append(facts.live if facts.state == sessionfacts.OK else None)
+            except Exception:
+                seen.append(None)
+        return seen[0]
+    return read
+
+
 # -- the data ----------------------------------------------------------------------------------------
 
-KEYS = ("id", "repo", "slug", "task_dir", "repo_path", "worktree", "in_cwd", "this_session", "driver", "state", "state_words",
+KEYS = ("id", "repo", "slug", "task_dir", "repo_path", "worktree", "in_cwd", "this_session", "driver",
+        "driver_live", "state", "state_words",
         "mode", "shape", "program", "milestone", "milestone_no", "summary", "updated", "last_log", "questions_open", "questions",
         "running", "steps", "milestones", "overall", "error")
 
 
-def build(repo, slug, d, text, state, cwd, question_group=None, question_skip=0, session=None, question_ids=None):
+def build(repo, slug, d, text, state, cwd, question_group=None, question_skip=0, session=None, question_ids=None,
+          live=None):
     jtext = db.read_text(os.path.join(d, "journal.jsonl"))
     journal = db.Journal(jtext, "%s/%s" % (repo, slug))
     base, _ = db.build_task(repo, slug, d, text, state, journal)
@@ -603,6 +622,8 @@ def build(repo, slug, d, text, state, cwd, question_group=None, question_skip=0,
         t["in_cwd"] = in_cwd(cwd, status)
         t["this_session"] = this_session(session, status)
         t["driver"] = driver_of(status)
+        entries = live() if t["driver"] and live else None
+        t["driver_live"] = None if entries is None else any(e.session_id == t["driver"] for e in entries)
         try:
             rows = status.roles()
         except OrchError:
@@ -629,7 +650,7 @@ def build(repo, slug, d, text, state, cwd, question_group=None, question_skip=0,
     return t
 
 
-def sessions_list(drivers, cwd, session):
+def sessions_list(drivers, cwd, session, live):
     """The terminal sessions that are not orch tasks (the session store, `orch sessions`): recorded in the last week, not
     hidden, not replaced by a newer session of the same process, with no `task` and not the `driver_session` of any task
     (finished ones too). Newest first. [] with tracking off, no store or a registry that cannot be read; a corrupt
@@ -638,9 +659,7 @@ def sessions_list(drivers, cwd, session):
         records = ss.load_all(SESSION_DAYS)
         if not records:
             return []
-        from . import sessionfacts
-        facts = sessionfacts.read()
-        rows = ss.view(records, facts.live if facts.state == sessionfacts.OK else None, drivers, session, cwd)
+        rows = ss.view(records, live(), drivers, session, cwd)
         out = []
         for r in rows:
             if r.get("hidden") or r["replaced"] or r["orchestrated"]:
@@ -656,7 +675,7 @@ def sessions_list(drivers, cwd, session):
 
 def compute(root, cwd=None, question_group=None, question_skip=0, session=None, question_ids=None):
     cwd = os.path.realpath(cwd) if cwd else None
-    found, drivers = [], set()
+    found, drivers, live = [], set(), live_reader()
     for repo, slug, d in db.task_dirs(root):
         text = db.read_text(os.path.join(d, "status.md"))
         if text is None:
@@ -669,10 +688,10 @@ def compute(root, cwd=None, question_group=None, question_skip=0, session=None, 
             continue
         mtimes = [i.st_mtime for i in (db.stat_regular(os.path.join(d, n)) for n in ("status.md", "log.md")) if i]
         found.append((-(max(mtimes) if mtimes else 0), "%s/%s" % (repo, slug),
-                      build(repo, slug, d, text, state, cwd, question_group, question_skip, session, question_ids)))
+                      build(repo, slug, d, text, state, cwd, question_group, question_skip, session, question_ids, live)))
     found.sort(key=lambda f: (f[0], f[1]))
     return {"schema": SCHEMA, "generated": now(), "cwd": cwd, "tasks": [f[2] for f in found],
-            "sessions": sessions_list(drivers, cwd, session)}
+            "sessions": sessions_list(drivers, cwd, session, live)}
 
 
 def parse_question_ids(raw):

@@ -7,7 +7,7 @@ import {
   ago, askContext, barCells, barLayout, clip, dividerLine, elapsed, fold, headingLine, goalLine, hhmm, idleMinutes, indexCandidates, indexDetails, indexHeadline, indexTarget,
   doctorAutoCount, doctorCouldNot, doctorProblems, doctorUnfixed, parseDoctor,
   indexLook, indexNeedsAnswerWarning, isRunning, isStale, lastActivity, mdLite, overallTail, parseIndex, placeText, plainInput,
-  isMine, scopeLabel, splitScope, spawnOf, stateColor, stepsTail, stripMarks, textKey,
+  isMine, wakesHere, scopeLabel, splitScope, spawnOf, stateColor, stepsTail, stripMarks, textKey,
   HISTORY_PAGE, MEMORY_PROMPT, NO_DRAFT, WAKE_TEXT, memoryStateOf, acceptable, activeGroupOf, answerOf, answersArgv, autoPairs, confirmedOf, groupKey, hasOptions,
   historyRows, isChosen, isCritical, isMulti, togglePick, metaText, needsHoldRow, nextInQueue, openListOf, optionNote, pageCount, pickCurrent, pickedLabel,
   recommendedOf, skipFor, staleQuestion, UNGROUPED, HOLD_LABEL, HOLD_NOTE,
@@ -1320,8 +1320,8 @@ async function autoPass($: EngineInterface) {
     const q = await readQ($)
     let landed = false
     for (const t of data.tasks) {
-      // Only this folder's and this session's tasks: another repo's decisions are not taken here, and this session is not woken for them.
-      if (!t.questions || !isMine(t)) continue
+      // Only the tasks this session acts for: another repo's or another live session's decisions are not taken here.
+      if (!t.questions || !wakesHere(t)) continue
       const pairs = autoPairs(openListOf(t, q.group[t.id] ?? null, q.fetched, q.full), ds[t.id]).filter(([id]) => !autoDone.get(t.id)?.has(id) && !typing.get(ownKey(t.id, id))?.text.trim())
       const sig = pairs.map(p => p.join('=')).join('|')
       if (pairs.length === 0 || autoFailed.get(t.id) === sig) continue
@@ -2303,10 +2303,10 @@ async function acceptGroup($: EngineInterface, t: StatusTask) {
   await reconcile($)
 }
 
-// What follows answers that are on disk. Another folder's task belongs to another session, which is neither compacted
-// nor woken for them; else Compact, then send (a refusal skips the compaction and still wakes) and one wake with `text`.
+// What follows answers that are on disk. A task another folder's or another live session drives is that session's: this
+// one is neither compacted nor woken for them; else Compact, then send (a refusal skips the compaction and still wakes) and one wake with `text`.
 async function afterWrite($: EngineInterface, t: StatusTask, text: string, saved: string, notWoken: string, done: string) {
-  if (!isMine(t)) {
+  if (!wakesHere(t)) {
     await fetchStatus($)
     $.ui.toast(saved)
     return
@@ -2422,8 +2422,8 @@ const stepState = (s: StatusStep): ItemState => (s.done ? 'done' : s.current ? '
 
 const percentText = (t: StatusTask) => (t.overall.percent === null ? '' : `${t.overall.percent}%`)
 
-// What a Send does next: only a task of this folder has its agent woken here.
-const afterSend = (t: StatusTask) => (!isMine(t) ? 'saved for that task\'s session' : isRunning(t) ? 'agent keeps working' : 'wakes the agent')
+// What a Send does next: only the session that acts for the task (`wakesHere`) has its agent woken here.
+const afterSend = (t: StatusTask) => (!wakesHere(t) ? 'saved for that task\'s session' : isRunning(t) ? 'agent keeps working' : 'wakes the agent')
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
 

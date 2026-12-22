@@ -93,6 +93,8 @@ export type StatusTask = {
   this_session?: boolean | null
   // Absent on an orch older than project agents; the driving session's UUID (lowercase) when the task has one, else null.
   driver?: string | null
+  // Whether that session is live in Claude Code's registry: null with no driver or an unknown registry; absent on an older orch.
+  driver_live?: boolean | null
   state: string
   state_words: string | null
   mode: string | null
