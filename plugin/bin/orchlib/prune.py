@@ -350,11 +350,17 @@ def _take_lock(path, now):
 
 
 def auto_run(now=None, mounts=None, out=print):
-    """`orch prune --auto`: erase the artifacts of every merged task whose end is over 30 days old. 0 always."""
+    """`orch prune --auto`, the daily run: remove the links earlier renames left (`rename.clean`), then erase the
+    artifacts of every merged task whose end is over 30 days old, unless that is switched off. 0 always."""
     now = time.time() if now is None else now
     if not writes_allowed():
         out("prune --auto: a development copy told nowhere to write (set ORCH_DIR)")
         return 0
+    try:
+        from . import rename        # not at the top: the session hook loads this module
+        rename.clean(out)
+    except Exception as exc:
+        out("prune --auto: the links of earlier renames were not looked at: %s" % exc)
     if not enabled():
         out("prune --auto: the setting artifact_autoprune is off")
         return 0
@@ -381,16 +387,24 @@ def auto_run(now=None, mounts=None, out=print):
     return 0
 
 
+def _links_left():
+    try:
+        from . import rename
+        return rename.may_clean()
+    except Exception:
+        return False
+
+
 def auto_trigger(payload, env=None, spawn=None, now=None):
-    """From the SessionStart hook: start `orch prune --auto` detached when the setting is on, writes are allowed and the
-    stamp is over 24 hours old (the stamp is rewritten first, so two session starts launch one run). Returns whether a run was
+    """From the SessionStart hook: start `orch prune --auto` detached when writes are allowed, the setting is on or a
+    rename left a link, and the stamp is over 24 hours old (the stamp is rewritten first, so two session starts launch one run). Returns whether a run was
     started. Never raises, prints nothing, never waits."""
     try:
         if not isinstance(payload, dict) or payload.get("hook_event_name") != "SessionStart":
             return False
         if payload.get("agent_id") or payload.get("agent_type"):
             return False
-        if not writes_allowed() or not enabled():
+        if not writes_allowed() or not (enabled() or _links_left()):
             return False
         if not (sys.platform == "darwin" or sys.platform.startswith("linux")):
             return False        # no mount table to read here (read_mounts): the run would only log refusals

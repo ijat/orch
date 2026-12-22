@@ -414,5 +414,33 @@ class TestStatus(MemoryBase):
         self.assertIn("live check: not yet verified", out)
 
 
+
+class RenamedProject(MemoryBase):
+    def moved(self):
+        """A project at store/ whose chat folder was renamed with it; its chats started in shop/."""
+        store = os.path.join(self.tmp, "store")
+        os.makedirs(store)
+        folder = os.path.join(self.ch, "projects", memory.encode(store))
+        self.transcript("22222222-2222-4222-8222-222222222222", "2026-11-14T10:00:00.000Z", True, folder=folder,
+                        cwd=os.path.join(self.tmp, "shop"))
+        return store, folder
+
+    def found(self, project):
+        with mock.patch.dict(os.environ, self.env):
+            return memory.project_folders(project)
+
+    def test_found_by_its_name_when_the_folder_its_chats_started_in_is_gone(self):
+        store, folder = self.moved()
+        self.write(os.path.join(folder, "memory", "complete.md"), COMPLETE)
+        self.assertEqual(self.found(store), [folder])
+        rc, out, err = self.run_orch("memory", "audit", "--project", store, "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertIn('"complete', out)
+
+    def test_a_namesake_whose_folder_still_exists_is_not_returned(self):
+        store, _ = self.moved()
+        os.makedirs(os.path.join(self.tmp, "shop"))
+        self.assertEqual(self.found(store), [])
+
 if __name__ == "__main__":
     unittest.main()

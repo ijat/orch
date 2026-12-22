@@ -264,6 +264,14 @@ The plugin's own CLI does the bookkeeping, one call per change:
   every other file goes. Before it deletes anything it checks the path, links and mount points, and it refuses on any
   doubt. Once a day, at a session start, orch also erases the artifacts of tasks merged more than 30 days ago in the same
   way (`orch setting set artifact_autoprune off` stops that).
+- **Renaming a project:** `orch rename <old folder> <new name or path>` shows what would change and changes nothing;
+  the same line with `--apply` does it. It moves the folder, repairs git worktrees and the agent-docs links, renames the
+  task and docs folders, corrects the old path and task names in orch's records, and takes Claude's chat history along.
+  It saves a backup first. If you already renamed the folder by hand, the same command does the rest, and if it stops
+  halfway, run it again. Swapping the two names gives the old state back; the preview names what would not come back
+  exactly. A link stays at the old path while a session that was open there still runs, and orch removes it later
+  (`orch rename --clean`). Still yours: answer Claude's "trust this folder" question once, and fix the mentions in your
+  own notes and settings, which the command lists. Not on Windows. The `/orch:rename` skill does this when you ask.
 - **Older tasks:** `orch map files <paths>` lists the bugs and decisions earlier tasks had on those files. `orch map
   search <words>` searches the tasks and lessons of every project, and `orch map show <project>/<task>` prints one (for
   example `orch map search teapot lid`, then `orch map show teapot/add-lid`). `orch map build [--all]` writes the

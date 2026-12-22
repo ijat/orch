@@ -80,17 +80,30 @@ def folder_project(folder):
     return None
 
 
+def encode(path):
+    """Claude Code's name for the folder of a project path under `projects/`."""
+    return re.sub(r"[^A-Za-z0-9]", "-", path)
+
+
 def project_folders(project):
-    """Every `projects/*/` folder one of whose transcripts started in `project` (realpath on both sides)."""
+    """Every `projects/*/` folder one of whose transcripts started in `project` (realpath on both sides), and the one
+    with the project's own encoded name when every folder its chats started in is gone (a renamed project)."""
     want = os.path.realpath(project)
+    own = encode(want)
     out = []
     for folder in sorted(glob.glob(os.path.join(projects_dir(), "*", ""))):
         folder = folder.rstrip(os.sep)
+        cwds = []
         for t in transcripts(folder):
             cwd, _ = transcript_head(t)
             if cwd and os.path.realpath(cwd) == want:
                 out.append(folder)
                 break
+            if cwd:
+                cwds.append(cwd)
+        else:
+            if os.path.basename(folder) == own and cwds and not any(os.path.isdir(c) for c in cwds):
+                out.append(folder)
     return out
 
 
