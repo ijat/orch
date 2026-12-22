@@ -46,6 +46,8 @@ class LiveBase(tf.FlowBase):
                 pass
             p.wait()
         for pid in self.pids:
+            if os.name == "nt":            # Git's sh prints its own ids: os.kill would end whatever Windows process has that number
+                continue
             try:
                 os.kill(pid, 9)
             except OSError:
