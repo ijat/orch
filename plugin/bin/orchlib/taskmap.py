@@ -21,6 +21,9 @@ SUMMARY_CHARS = 150
 FEW_FILES = 3                                        # a step this narrow ties the decisions it cites to its files
 RENAME_HOPS = 10
 MILESTONE_RE = re.compile(r"^m(\d+)-")
+FOLDER_HEX_RE = re.compile(r"-[0-9a-f]{4}$")          # a second folder of one repo name: `<name>-<4 hex>`
+MAP_ID_RE = re.compile(r"^map/([A-Za-z0-9][A-Za-z0-9._\-]*)/([A-Za-z0-9][A-Za-z0-9._\-]*)(?:/(m\d+(?:-[\w.\-]+)?))?"
+                       r"(?:/([FSD]\d+))?$")
 RANK = {"critical": 4, "blocker": 3, "high": 3, "should-fix": 2, "medium": 2, "nit": 1, "low": 1}
 MINOR = ("nit", "low")
 REVIEW_FILES = (("review.md", False), ("security-review.md", True))
@@ -288,7 +291,69 @@ def names_file(text, rel):
     return False
 
 
+def decision_title(entry, did):
+    """The title of a `- **D<n> Title** — …` or `### D<n> — Title` entry; with none, its first sentence."""
+    lead = r"^(?:-|###)\s+(?:\*\*\s*)?%s(?!\d)\s*(?:\([^)]*\))?\s*[\u2014\u2013:.\-]*\s*" % did
+    flat = " ".join(entry.split())
+    bold = re.match(r"^-\s+\*\*(.*?)\*\*", flat)
+    title = ""
+    if bold:
+        title = re.sub(lead, "", "- " + bold.group(1), flags=re.I)
+    elif entry.startswith("###"):
+        title = re.sub(lead, "", entry.split("\n", 1)[0], flags=re.I)
+    if not title.strip():
+        rest = re.sub(lead, "", flat, flags=re.I).replace("**", "")
+        rest = re.sub(r"^[\s\u2014\u2013:.\-]+", "", rest)
+        title = re.split(r"(?<=\w)\.\s| \u2014 ", rest, maxsplit=1)[0]
+    return one_line(title.rstrip(" .:"))
+
+
+# -- citing --------------------------------------------------------------------------------------
+
+def _in_folder(folder, ident):
+    """True when the plan (a `D<n>`) or the review file (`F<n>`, security `S<n>`) of `folder` has `ident`."""
+    from . import views  # here: views imports brief, which imports this module
+    if ident.startswith("D"):
+        path = os.path.join(folder, "plan.md")
+        return os.path.isfile(path) and any(d == ident for _, d, _ in views.decision_entries(pl.parse_file(path)))
+    name, security = REVIEW_FILES[1] if ident.startswith("S") else REVIEW_FILES[0]
+    path = os.path.join(folder, name)
+    return os.path.isfile(path) and fd.parse(path, security, lenient_heads=True).get(ident) is not None
+
+
+def map_ref(ref, root):
+    """`map/<project>/<slug>[/<mNN-name>][/<id>]` checked against the files, in its full form. A task that is not in
+    `<project>` is looked for in the other folders of that name. Raises for anything that does not exist."""
+    m = MAP_ID_RE.match(ref or "")
+    if not m:
+        raise OrchError("a map id is map/<project>/<slug>[/<mNN-name>][/<id>] (id: F<n>, S<n> or D<n>), got %r" % ref, 1)
+    project, slug, milestone, ident = m.groups()
+    others = [p for p in family(root, project) if p != project]
+    for folder_name in [project] + others:
+        task_dir = os.path.join(root, folder_name, slug)
+        if not os.path.isfile(os.path.join(task_dir, "status.md")):
+            continue
+        folder, name = task_dir, None
+        if milestone:
+            hits = [d for d in dashboard.real_dirs(task_dir) if MILESTONE_RE.match(d)
+                    and (d == milestone or d.split("-", 1)[0] == milestone)]
+            if len(hits) != 1:
+                continue
+            name = hits[0]
+            folder = os.path.join(task_dir, name)
+        if ident and not _in_folder(folder, ident):
+            continue
+        return "/".join(p for p in ("map", folder_name, slug, name, ident) if p)
+    raise OrchError("%s: no such task or finding in the record" % ref, 1)
+
+
 # -- the record ----------------------------------------------------------------------------------
+
+def family(root, *names):
+    """The tasks folders under `root` that go by one of `names`, with or without the 4-hex suffix."""
+    bases = set(FOLDER_HEX_RE.sub("", n) for n in names if n)
+    return [d for d in dashboard.real_dirs(root) if FOLDER_HEX_RE.sub("", d) in bases]
+
 
 def status_repo(task_dir):
     """The existing folder a status.md `repo:` line names, or None. Old files add `, main at …` after the path."""
@@ -325,9 +390,11 @@ class Source(object):
 
 
 class Reader(object):
-    """The record of one project: `repo_dir` is its tasks folder, `repo_path` its checkout (or None)."""
+    """The record of one project: `repo_dir` is its tasks folder, `repo_path` its checkout (or None). `near` looks
+    for other folders of the same checkout only among those of the same name, so no other project is read."""
 
-    def __init__(self, repo_dir, repo_path):
+    def __init__(self, repo_dir, repo_path, near=False):
+        self.near = near
         self.repo_dir = os.path.normpath(repo_dir)
         self.repo_path = repo_path if repo_path and repo_path != "unknown" else None
         self._moved = None
@@ -353,7 +420,7 @@ class Reader(object):
             self._tasks = []
             here = _key(self.repo_dir)
             want = _key(self.repo_path) if self.repo_path else None
-            for _, slug, task_dir in dashboard.task_dirs(os.path.dirname(self.repo_dir)):
+            for slug, task_dir in self._candidates():
                 try:
                     own_folder = _key(os.path.dirname(task_dir)) == here
                     repo = status_repo(task_dir)
@@ -367,6 +434,20 @@ class Reader(object):
                     continue
                 self._tasks.append((slug, task_dir, own_folder, repo, worktree))
         return self._tasks
+
+    def _candidates(self):
+        """[(slug, dir)] of the tasks that may belong to this project."""
+        root = os.path.dirname(self.repo_dir)
+        if not self.near:
+            return [(slug, task_dir) for _, slug, task_dir in dashboard.task_dirs(root)]
+        base = os.path.basename(self.repo_path.rstrip("/\\")) if self.repo_path else None
+        out = []
+        for folder in family(root, os.path.basename(self.repo_dir), base):
+            for slug in dashboard.real_dirs(os.path.join(root, folder)):
+                task_dir = os.path.join(root, folder, slug)
+                if dashboard.stat_regular(os.path.join(task_dir, "status.md")):
+                    out.append((slug, task_dir))
+        return out
 
     def sources(self, before=None, own_slug=None, own_ms=None):
         """The folders D3 allows: finished, not abandoned tasks that ended before `before` (epoch; None: all), and, of
@@ -413,7 +494,8 @@ class Reader(object):
                 return now
         return None
 
-    def bugs(self, files, before=None, own_slug=None, own_ms=None, cap=BUG_CAP, per_file=PER_FILE):
+    def bugs(self, files, before=None, own_slug=None, own_ms=None, cap=BUG_CAP, per_file=PER_FILE, skip=None):
+        """`skip(bug)` drops one before the caps count it."""
         files = list(files)
         found = []
         if not files:
@@ -444,7 +526,7 @@ class Reader(object):
         for _, bug in sorted(found, key=lambda x: x[0]):
             if len(out) >= cap:
                 break
-            if used.get(bug["file"], 0) >= per_file:
+            if used.get(bug["file"], 0) >= per_file or (skip and skip(bug)):
                 continue
             used[bug["file"]] = used.get(bug["file"], 0) + 1
             out.append(bug)
@@ -470,9 +552,9 @@ class Reader(object):
                 out.extend(p for p in repo_paths(line, src.repos, src.worktrees) if p not in out)
         return out
 
-    def decisions(self, files, before=None, own_slug=None, own_ms=None, cap=DECISION_CAP):
+    def decisions(self, files, before=None, own_slug=None, own_ms=None, cap=DECISION_CAP, skip=None):
         """Decisions of earlier plans whose text names one of `files`, or that a step with at most FEW_FILES files, one
-        of them among `files`, cites. The named ones first, then newest task first."""
+        of them among `files`, cites. The named ones first, then newest task first. `skip(decision)` drops one."""
         from . import views  # here: views imports brief, which may import this module
         files = list(files)
         found = []
@@ -509,10 +591,10 @@ class Reader(object):
                     number = int(did[1:])
                     found.append(((0 if named else 1,) + src.order + (-src.ms, -number, src.slug), {
                         "file": file, "id": did, "slug": src.slug, "milestone": src.label, "ref": src.ref,
-                        "text": one_line(text)}))
+                        "title": decision_title(entries[-1], did), "text": one_line(text)}))
             except Exception:
                 continue
-        return [d for _, d in sorted(found, key=lambda x: x[0])][:cap]
+        return [d for _, d in sorted(found, key=lambda x: x[0]) if not (skip and skip(d))][:cap]
 
     def tasks_naming(self, files, before=None, own_slug=None, cap=CMD_TASKS):
         """[(slug, end)] of the newest finished tasks whose plan names one of `files` (a step's `files:` or `context:`,

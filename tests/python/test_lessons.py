@@ -698,6 +698,56 @@ Rules only. The incident behind each is in the archive.
 SUMMARY_MAX_FOR_TEST = ls.SUMMARY_MAX
 
 
+class TestCiteMap(LessonBase):
+    """`orch cite map/…` names a task, a finding or a decision of the record and writes the same `cite` line."""
+
+    def setUp(self):
+        LessonBase.setUp(self)
+        self.task = self.init()
+        self.old = self.init("myapp", "kettle")
+        finding = "### %s \u2014 lid\n- severity: nit\n- file: src/a.py\n"
+        self.write(os.path.join(self.old, "review.md"), finding % "F1")
+        self.write(os.path.join(self.old, "security-review.md"), finding % "S1")
+        self.write(os.path.join(self.old, "m02-handle", "review.md"), finding % "F3")
+        self.write(os.path.join(self.old, "plan.md"), "# Plan\n\n## Decisions\n\n- **D4 Spout** \u2014 short. Status: decided\n")
+
+    def cite(self, ref):
+        return self.run_orch("cite", ref, "--for", "kept the lid on", "--as", "implementer", "-t", "myapp/add-login")
+
+    def test_a_task_a_finding_and_a_decision_are_cited(self):
+        for given, written in (("map/myapp/kettle", None), ("map/myapp/kettle/F1", None), ("map/myapp/kettle/S1", None),
+                               ("map/myapp/kettle/D4", None), ("map/myapp/kettle/m02-handle/F3", None),
+                               ("map/myapp/kettle/m02/F3", "map/myapp/kettle/m02-handle/F3")):
+            rc, out, err = self.cite(given)
+            self.assertEqual(rc, 0, err)
+            rec = self.journal_lines(self.task)[-1]
+            self.assertEqual((rec["kind"], rec["ref"], rec["for"], rec["role"]),
+                             ("cite", written or given, "kept the lid on", "implementer"))
+            self.assertIn("cited " + (written or given), out)
+
+    def test_a_task_of_the_other_folder_of_that_name_is_found(self):
+        other = self.init("myapp-0a1b", "mug")
+        self.write(os.path.join(other, "review.md"), "### F1 \u2014 x\n- severity: nit\n- file: a.py\n")
+        rc, _, err = self.cite("map/myapp/mug/F1")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.journal_lines(self.task)[-1]["ref"], "map/myapp-0a1b/mug/F1")
+
+    def test_what_does_not_exist_is_refused_and_nothing_is_written(self):
+        before = core.tree_hash(self.root)
+        for ref in ("map/myapp/teacup", "map/nowhere/kettle", "map/myapp/kettle/F9", "map/myapp/kettle/S9",
+                    "map/myapp/kettle/D9", "map/myapp/kettle/F3", "map/myapp/kettle/m07/F3", "map/myapp/../kettle",
+                    "map/myapp/kettle/notes"):
+            rc, _, err = self.cite(ref)
+            self.assertEqual(rc, 1, (ref, err))
+            self.assertEqual(core.tree_hash(self.root), before, ref)
+
+    def test_lessons_usage_does_not_change(self):
+        self.add()
+        before = self.ok("lessons", "usage")[0]
+        self.assertEqual(self.cite("map/myapp/kettle/F1")[0], 0)
+        self.assertEqual(self.ok("lessons", "usage")[0], before)
+
+
 class TestCiteAndUsage(LessonBase):
     """`orch cite` writes a `cite` journal line; `orch lessons usage` counts citations and reports loads and reads
     beside them, never as use."""

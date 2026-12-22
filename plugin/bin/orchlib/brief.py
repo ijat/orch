@@ -16,11 +16,14 @@ from . import lessons as ls
 from . import merge
 from . import plan as pl
 from . import policy as pol
+from . import prune
 from . import questions as qs
 from . import status as st
+from . import taskmap as tm
 from . import tiers
 from .paths import exec_path_dirs, expanduser, native, user_home, which
-from .paths import BIN_DIR, OrchError, TaskLock, decode_text, orch_root, require_write_allowed, task_names, write_atomic
+from .paths import BIN_DIR, OrchError, TaskLock, decode_text, now, orch_root, require_write_allowed, task_names, write_atomic
+from .paths import warn_stderr
 
 SUPERSEDE_RE = re.compile(r"restat|replaces|replaced|supersed|\bnew block\b", re.I)
 NO_WORKTREE = ("not yet created", "unknown", "removed after merge")
@@ -168,14 +171,16 @@ def orch_head(c):
     """`<orch>` or `<orch> -t '<repo>/<slug>'`: the task is named only when a bare call from the role's shell would not
     land on it. The resolver is the one `orch role` uses, run on this session and ORCH_TASK with a cwd that is in no
     worktree: the role's shell starts in the session's original cwd, not wherever this process has `cd`ed to, so a cwd match
-    here must not decide for it. Never the absolute dir."""
+    here must not decide for it. Never the absolute dir. The last answer is kept in `c.head`."""
     try:
         found, _ = infer.resolve(os.sep, st.driver_session_id(), (os.environ.get("ORCH_TASK") or "").strip(), orch_root())
         if current.same_dir(found, c.task_dir):
-            return orch_cli()
+            c.head = orch_cli()
+            return c.head
     except OrchError:
         pass
-    return "%s -t %s" % (orch_cli(), sq("%s/%s" % task_names(c.task_dir)))
+    c.head = "%s -t %s" % (orch_cli(), sq("%s/%s" % task_names(c.task_dir)))
+    return c.head
 
 
 def sq(text):
@@ -653,6 +658,56 @@ def lessons_text(c, role, keys, repo_full=True):
     return ls.lessons_section(c.task_dir, orch_root(), c.repo_name, role, keys, repo_full)
 
 
+def task_start(c):
+    """When the task started (epoch), from its journal; None when it has no such line."""
+    for rec in flow.read_journal(c.task_dir):
+        if flow.kind_of(rec) == "task_start":
+            return prune._epoch(rec.get("ts"))
+    return None
+
+
+def mentions(text, item):
+    """True when some line of `text` holds both the task slug and the id of this bug or decision."""
+    slug, ident = [re.compile(r"(?<![\w\-])%s(?![\w\-])" % re.escape(item[k])) for k in ("slug", "id")]
+    return any(slug.search(line) and ident.search(line) for line in text.split("\n"))
+
+
+def earlier_work(c, steps, role, head, elsewhere, decisions):
+    """The section `Earlier work on your files`: what earlier tasks of this project ran into on the steps' `files:`,
+    less what `elsewhere` (the rest of the brief) already says. `head` is the brief's own orch_head (another call would
+    scan every task again). None when there is nothing, or on any error: a brief is never stopped by it."""
+    try:
+        repo = c.repo_path if c.repo_path != "unknown" else None
+        roots = [repo, os.path.realpath(repo)] if repo else []
+        trees = [c.wt, os.path.realpath(c.wt)] if c.wt else []
+        files = []
+        for step in steps:
+            for line in (step.field_text("files") or "").split("\n"):
+                files.extend(p for p in tm.repo_paths(line, roots, trees) if p not in files)
+        if not files:
+            return None
+        before = task_start(c)
+        if before is None:
+            before = prune._epoch(now())
+        repo_dir = os.path.dirname(c.task_dir)
+        reader = tm.Reader(repo_dir, repo, near=True)
+        own_ms = c.ms if c.program else None
+        skip = lambda item: mentions(elsewhere, item)
+        bugs = reader.bugs(files, before, c.slug, own_ms, skip=skip)
+        decided = reader.decisions(files, before, c.slug, own_ms, skip=skip) if decisions else []
+        if not bugs and not decided:
+            return None
+        intro = ("From older tasks of this project. The plan above wins. Check that your change does not bring one of these "
+                 "back; if a line changes what you do, run `%s cite map/%s/<slug>[/<mNN-name>]/<id> --for \"<what>\" --as %s`."
+                 % (head, os.path.basename(repo_dir), role))
+        lines = [tm.bug_line(b) for b in bugs]
+        lines += ["- %s %s (%s)" % (d["id"], d["title"], d["ref"]) for d in decided]
+        return section("Earlier work on your files", intro + "\n\n" + "\n".join(lines))
+    except Exception as exc:
+        warn_stderr("brief: earlier work left out: %s: %s" % (type(exc).__name__, exc))
+        return None
+
+
 def legacy_note(c):
     return ("WARNING: %s has no `### Step <id> — <title>` blocks (legacy format). This brief carries the whole "
             "Steps section instead of per-step blocks; nothing below is filtered by step." % c.plan_path)
@@ -777,11 +832,15 @@ def build_work_brief(c, ns, ids, role, kind):
                        omitted_or(plan, rsec, lambda s: pl.filter_section(plan, s, keys)) if rsec else ""))
     out.append(section("Verification for your steps", verification_text(plan, keys, set(ids))))
     out.append(section("Context files", context_text(c, steps) if steps else ""))
+    earlier_at = len(out)
+    out.append(None)       # Earlier work: last, so it can leave out what the rest of the brief already says
     out.append(section("Lessons", lessons_text(c, "director" if kind == "director" else "implementer", keys)))
     out.append(section("Prior work", prior_text(c)))
     out.append(section("From the orchestrator", read_extra(ns.extra)))
     out.append(section("If this brief is not enough", fallback_text(c)))
-    return "\n\n".join(out)
+    if kind == "implement":
+        out[earlier_at] = earlier_work(c, steps, role, c.head, "\n\n".join(x for x in out if x), True)
+    return "\n\n".join(x for x in out if x is not None)
 
 
 def cmd_brief_work(ns, c, kind):
@@ -1266,10 +1325,14 @@ def build_review_brief(c, ns, reviewer, rnd, rng, sha, check=False, cycle=1, fre
     body.append(section("Revisions (all, verbatim; later ones win)",
                         "\n\n".join(plan.block(r.start, r.end) for r in revs)))
     body.append(section("Diff stat (%s)" % rng, "```\n%s\n```" % diff_stat(c, rng)))
+    earlier_at = len(body)
+    body.append(None)      # Earlier work: last, so it can leave out what the rest of the brief already says
     body.append(section("Lessons", lessons_text(c, role, keys)))
     body.append(section("From the orchestrator", read_extra(ns.extra)))
     out.append(section("Checkpoint commands", review_checkpoint_text(c, role)))
-    out.append(guard("\n\n".join(body)))
+    if reviewer == "code":
+        body[earlier_at] = earlier_work(c, steps, role, cli_head, "\n\n".join(out + [x for x in body if x]), False)
+    out.append(guard("\n\n".join(x for x in body if x is not None)))
     return "\n\n".join(out)
 
 

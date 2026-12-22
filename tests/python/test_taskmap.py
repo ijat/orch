@@ -231,12 +231,19 @@ class TestSelection(MapBase):
     def test_another_folder_with_the_same_repo_counts_and_another_repo_does_not(self):
         self.task("kettle", repo_name="teapot-0a1b")
         self.review("kettle", ("F1", "blocker", "src/a.py"), repo_name="teapot-0a1b")
-        other = self.task("mug", repo_name="mugtree")
-        self.review("mug", ("F1", "blocker", "src/a.py"), repo_name="mugtree")
+        other = self.task("mug", repo_name="teapot-9f9f")
+        self.review("mug", ("F1", "blocker", "src/a.py"), repo_name="teapot-9f9f")
         with open(os.path.join(other, "status.md"), encoding="utf-8") as fh:
             text = fh.read()
         self.put(other, "status.md", text.replace(self.repo, os.path.join(self.projects, "mugtree")))
         self.assertEqual(self.ids(self.bugs()), [("kettle", "F1")])
+        # a brief's reader looks only at folders of this name; the command also finds one under any other name
+        self.task("jug", repo_name="jugtree")
+        self.review("jug", ("F1", "blocker", "src/a.py"), repo_name="jugtree")
+        with mock.patch.dict(os.environ, self.env):
+            near = tm.Reader(os.path.join(self.root, "teapot"), self.repo, near=True).bugs(["src/a.py"])
+        self.assertEqual(self.ids(near), [("kettle", "F1")])
+        self.assertEqual(self.ids(self.bugs()), [("jug", "F1"), ("kettle", "F1")])
 
     def test_a_renamed_file_shows_the_bugs_of_its_old_path(self):
         self.task("kettle")
@@ -303,6 +310,16 @@ class TestDecisions(MapBase):
         got = self.decisions()
         self.assertEqual([(x["slug"], x["id"]) for x in got], [("newer", "D1"), ("older", "D1")])
         self.assertIn("holds two", got[0]["text"])
+
+
+class TestDecisionTitle(unittest.TestCase):
+    def test_the_title_only(self):
+        for did, entry, title in (("D1", "- **D1 Pot shape** \u2014 one class. Status: decided", "Pot shape"),
+                                  ("D12", "- **D12** Overlap: build now, merge later. Then more.",
+                                   "Overlap: build now, merge later"),
+                                  ("D2", "### D2 \u2014 Task inference\nOnly the verbs.", "Task inference"),
+                                  ("D3", "- **D3 (amended) Lid** \u2014 new.", "Lid")):
+            self.assertEqual(tm.decision_title(entry, did), title)
 
 
 class TestMapFiles(MapBase):
