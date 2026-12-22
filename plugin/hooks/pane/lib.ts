@@ -848,14 +848,19 @@ export const paneVisibility = (q: StatusQuestion, list: readonly StatusQuestion[
   paneStates(list.some(x => x.id === q.id) ? list : [...list, q], drafts, currentId, sent).get(q.id) ?? visibilityOf(q)
 
 // An open list as orch will print it once `answers` are on disk: their questions are gone, and a follow-up they show is
-// shown. One they rule out is left to orch to say (it may match a loosely typed label), so no draft of it is dropped yet.
+// shown. One they rule out is left to orch to say (it may match a loosely typed label), so no draft of it is dropped on
+// this list's word. `drawn`: the list is only drawn and sent from, never kept; there such a follow-up counts as not
+// needed until orch has spoken, or the drafts of its other parents would offer it once its parent has left the list.
 export function afterAnswers(list: readonly StatusQuestion[], answers: Record<string, string> | undefined,
-  sent: readonly StatusQuestion[] = []): StatusQuestion[] {
+  sent: readonly StatusQuestion[] = [], drawn = false): StatusQuestion[] {
   const isIn = (q: StatusQuestion) => answers?.[q.id] !== undefined
   if (!list.some(isIn)) return [...list]
   const taken = Object.fromEntries(Object.entries(answers ?? {}).map(([id, answer]) => [id, { ...NO_DRAFT, confirmed: true, answer }]))
   const states = paneStates(list, taken, null, sent)
-  return list.filter(q => !isIn(q)).map(q => (states.get(q.id) === 'shown' ? { ...q, visibility: 'shown' } : q))
+  return list.filter(q => !isIn(q)).map(q => {
+    const state = states.get(q.id)
+    return state === 'shown' || (drawn && state === 'not_needed') ? { ...q, visibility: state } : q
+  })
 }
 
 // The written answers a status read that began with `seen` has not covered.

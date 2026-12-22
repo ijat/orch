@@ -3565,11 +3565,252 @@ test('afterAnswers, withoutWritten and sameAnswer', () => {
   // A follow-up the answer rules out stays hidden: only orch says that it is not needed.
   expect(after({ Q7: 'Add a limit' })).toEqual(['Q8 shown', 'Q9 hidden', 'Q10 shown'])
   expect(after({ Q7: '' })).toEqual(['Q8 hidden', 'Q9 hidden', 'Q10 shown'])
+  // For the rows only, until orch has spoken: what the answers rule out, or cannot be known to show, is kept out.
+  const drawn = (answers: Record<string, string>) => afterAnswers(list, answers, [], true).map(q => `${q.id} ${q.visibility ?? 'shown'}`)
+  expect(drawn({ Q7: 'Add a limit' })).toEqual(['Q8 shown', 'Q9 not_needed', 'Q10 shown'])
+  expect(drawn({ Q7: '' })).toEqual(['Q8 not_needed', 'Q9 not_needed', 'Q10 shown'])
+  expect(drawn({})).toEqual(['Q7 shown', 'Q8 hidden', 'Q9 hidden', 'Q10 shown'])
   expect(withoutWritten({ a: { Q1: 'x', Q2: 'y' }, b: { Q1: 'z' } }, { a: { Q1: 'x', Q2: 'older' }, b: { Q1: 'z' } })).toEqual({ a: { Q2: 'y' } })
   expect(sameAnswer('Keep', ' keep. ')).toBe(true)
   expect(sameAnswer('a long ans…', 'a long  answer')).toBe(true)
   expect(sameAnswer('Keep', 'Keep it')).toBe(false)
   expect(sameAnswer(null, 'x')).toBe(false)
+})
+
+// -- another session's drafts: one is deleted here only on evidence that its question closed ---------------
+// The store is shared, and any draft write here takes the other session's drafts in. A list this pane read before it
+// held a draft says nothing about that draft's question by leaving it out.
+
+// What a second session on the same store drafts for a question of app/build.
+const theirDraft = (store: Map<string, unknown>, n: number, group: string = UNG) => {
+  const stored = (store.get('drafts') ?? {}) as Record<string, Record<string, Draft>>
+  const theirs = draft({ custom: 'their words', confirmed: true, answer: 'their words', group })
+  store.set('drafts', { ...stored, 'app/build': { ...stored['app/build'], [`Q${n}`]: theirs } })
+}
+const status = (...tasks: object[]): Ran => ({ exitCode: 0, stdout: output(...tasks), stderr: '' })
+
+test('a draft another session stored for a question asked in a group out of view survives the polls here', async ($, on) => {
+  const open = [mkq(1, { group: 'look' }), mkq(2, { group: 'look' }), mkq(3, { group: 'api' })]
+  const inApi = (list: StatusQuestion[]) =>
+    output({ ...withQs(PROGRAM, list), questions: { ...qblock(list), open_group: 'api', open: list.filter(q => q.group === 'api') } })
+  const { ui, w, clock, store } = await pane($, on, [withQs(PROGRAM, open)])
+  w.groups.api = inApi(open)
+  await ui.press({ key: 'group:app/build:api' })   // its list is loaded here once
+  await ui.press({ key: 'group:app/build:look' })
+  // Question 9 is asked in `api`, and another session drafts an answer to it.
+  const more = [...open, mkq(9, { group: 'api' })]
+  w.result = status(withQs(PROGRAM, more))
+  w.groups.api = inApi(more)
+  theirDraft(store, 9, 'api')
+  await ui.press({ key: 'app/build:Q1:o1' })   // a draft write here takes theirs in
+  await clock.advance(8000)
+  await clock.advance(8000)
+  expect(draftsKept(store).Q9?.answer).toBe('their words')
+  expect(unusedToasts(w)).toEqual([])
+  // Sent there: the history has it, and the draft goes without a word about unused text.
+  w.result = status(withQs(PROGRAM, open, [gone(9, { group: 'api', answer: 'their words' })], 1))
+  await clock.advance(8000)
+  expect(draftsKept(store).Q9).toBeUndefined()
+  expect(draftsKept(store).Q1?.answer).toBe('Change')
+  expect(unusedToasts(w)).toEqual([])
+  await ui.unmount()
+})
+
+test('a Send leaves a draft another session stored for a question asked since the last poll', async ($, on) => {
+  const { ui, w, clock, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2)])])
+  await ui.press({ key: 'app/build:Q1:o1' })
+  theirDraft(store, 9)
+  writes(w, [mkq(2), mkq(9)], [gone(1)])
+  await ui.press({ key: 'send:app/build' })
+  expect(sentArgs(w)).toEqual(['Q1', 'Change'])
+  expect(draftsKept(store).Q9?.answer).toBe('their words')
+  expect(unusedToasts(w)).toEqual([])
+  await clock.advance(8000)
+  expect(draftsKept(store).Q9?.answer).toBe('their words')
+  // Withdrawn: a read that began with the draft held here no longer lists its question.
+  w.result = status(withQs(PROGRAM, [mkq(2)], [gone(1)], 1))
+  await clock.advance(8000)
+  expect(draftsKept(store).Q9).toBeUndefined()
+  expect(unusedToasts(w)).toHaveLength(1)
+  expect(unusedToasts(w)[0]).toContain('Question 9 is no longer open')
+  await ui.unmount()
+})
+
+test('a Send leaves a draft another session stored for a question in a group this pane has never seen', async ($, on) => {
+  const { ui, w, clock, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2)])])
+  await ui.press({ key: 'app/build:Q1:o1' })
+  theirDraft(store, 9, 'api')
+  writes(w, [mkq(2), mkq(9, { group: 'api' })], [gone(1)])
+  await ui.press({ key: 'send:app/build' })
+  expect(sentArgs(w)).toEqual(['Q1', 'Change'])
+  expect(draftsKept(store).Q9?.answer).toBe('their words')
+  await clock.advance(8000)   // the group is known now, and its list was never loaded here
+  await clock.advance(8000)
+  expect(draftsKept(store).Q9?.answer).toBe('their words')
+  expect(unusedToasts(w)).toEqual([])
+  await ui.unmount()
+})
+
+test('Accept recommended leaves a draft another session stored for a question asked since the last poll', async ($, on) => {
+  const { ui, w, clock, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2)])])
+  theirDraft(store, 9)
+  await ui.press({ key: 'accept:app/build' })
+  expect(Object.keys(draftsKept(store)).sort()).toEqual(['Q1', 'Q2', 'Q9'])
+  expect(unusedToasts(w)).toEqual([])
+  w.result = status(withQs(PROGRAM, [mkq(1), mkq(2), mkq(9)]))
+  await clock.advance(8000)
+  expect(draftsKept(store).Q9?.answer).toBe('their words')
+  expect(unusedToasts(w)).toEqual([])
+  await ui.unmount()
+})
+
+test('a poll that began before another session\'s draft was taken in here does not delete it', async ($, on) => {
+  const { ui, w, clock, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2)])])
+  let answer = () => {}
+  w.statusHang = new Promise<void>(done => { answer = done })
+  await clock.advance(8000)   // the poll starts and reads the file as it is now
+  w.statusHang = undefined
+  w.result = status(withQs(PROGRAM, [mkq(1), mkq(2), mkq(9)]))
+  theirDraft(store, 9)
+  await ui.press({ key: 'app/build:Q1:o1' })
+  answer()
+  await clock.settle()
+  expect(draftsKept(store).Q9?.answer).toBe('their words')
+  expect(unusedToasts(w)).toEqual([])
+  await clock.advance(8000)
+  expect(draftsKept(store).Q9?.answer).toBe('their words')
+  expect(unusedToasts(w)).toEqual([])
+  await ui.unmount()
+})
+
+test('Auto-answer does not take a question the person sent while it wrote another task\'s answers', async ($, on) => {
+  const other = (open: StatusQuestion[], sent: StatusQuestion[] = []) => withQs({ ...OTHER, in_cwd: true }, open, sent, sent.length)
+  const { ui, w, clock } = await pane($, on, [withQs(PROGRAM, [mkq(1)]), other([mkq(1), mkq(2)])])
+  let release = () => {}
+  w.writeHang = new Promise<void>(done => { release = done })
+  await ui.press({ key: 'tab:more' })
+  const auto = ui.press({ key: 'opt-auto' })
+  await clock.settle()   // Auto-answer is writing app/build's answer
+  w.writeHang = undefined
+  await ui.press({ key: 'tab:more' })   // and back
+  await ui.press({ key: 'other/fix:Q1:o1' })
+  w.onAnswers = () => { w.result = status(withQs(PROGRAM, [mkq(1)]), other([mkq(2)], [gone(1)])) }
+  await ui.press({ key: 'send:other/fix' })   // written and read back
+  w.onAnswers = () => {}
+  release()
+  await auto
+  await clock.settle()
+  expect(w.answers.map(a => [a[a.indexOf('-t') + 1], ...a.slice(a.indexOf('--') + 1)]))
+    .toEqual([['app/build', 'Q1', 'Keep'], ['other/fix', 'Q1', 'Change'], ['other/fix', 'Q2', 'Keep']])
+  await ui.unmount()
+})
+
+test('with no read back, a question sent from a group the status block does not print is not counted as open', async ($, on) => {
+  const open = [mkq(1, { group: 'look' }), mkq(3, { group: 'api' }), mkq(4, { group: 'api' })]
+  const { ui, w } = await pane($, on, [withQs(PROGRAM, open)])
+  w.groups.api = output({ ...withQs(PROGRAM, open), questions: { ...qblock(open), open_group: 'api', open: open.slice(1) } })
+  await ui.press({ key: 'group:app/build:api' })
+  await ui.press({ key: 'app/build:Q3:o1' })
+  w.onAnswers = () => {
+    w.groups = {}
+    w.result = { exitCode: 1, stdout: '', stderr: 'orch: boom' }
+  }
+  await ui.press({ key: 'send:app/build' })
+  expect(sentArgs(w)).toEqual(['Q3', 'Change'])
+  // Question 4 is the last one to ask in its group, so its preselection counts; question 1 is the other one left.
+  expect(await buttonText(ui, 'needs-fold:app/build')).toContain('· 1 ready to send, 1 open ')
+  expect(await allText(ui)).toContain('Should item 4 change?')
+  await ui.unmount()
+})
+
+test('a question the status already counts as sent is not taken off the count again while an older list of its group lasts', async ($, on) => {
+  const open = [mkq(1, { group: 'look' }), mkq(3, { group: 'api' }), mkq(4, { group: 'api' })]
+  const { ui, w, clock } = await pane($, on, [withQs(PROGRAM, open)])
+  w.groups.api = output({ ...withQs(PROGRAM, open), questions: { ...qblock(open), open_group: 'api', open: open.slice(1) } })
+  await ui.press({ key: 'group:app/build:api' })
+  await ui.press({ key: 'app/build:Q3:o1' })
+  const release = holdWrite(w)
+  const send = ui.press({ key: 'send:app/build' })
+  await clock.settle()
+  // On disk, and seen by a poll, before `orch answers` returns; the group cannot be read again, and no read follows.
+  w.groups = {}
+  w.result = status(withQs(PROGRAM, [open[0]!, open[2]!], [gone(3, { group: 'api' })], 1))
+  await clock.advance(8000)
+  w.onAnswers = () => { w.result = { exitCode: 1, stdout: '', stderr: 'orch: boom' } }
+  release()
+  await send
+  expect(await ui.find({ type: 'Button', key: 'app/build:Q3:o0' })).toBeUndefined()
+  expect(await buttonText(ui, 'needs-fold:app/build')).toContain('· 1 ready to send, 1 open ')
+  await ui.unmount()
+})
+
+test('a held draft goes when a list of its group read since no longer has its question, or its group has none left', async ($, on) => {
+  const open = [mkq(1, { group: 'look' }), mkq(2, { group: 'look' }), mkq(3, { group: 'api' }), mkq(4, { group: 'api' })]
+  const inApi = (list: StatusQuestion[]) =>
+    output({ ...withQs(PROGRAM, list), questions: { ...qblock(list), open_group: 'api', open: list.filter(q => q.group === 'api') } })
+  const { ui, w, clock, store } = await pane($, on, [withQs(PROGRAM, open)])
+  w.groups.api = inApi(open)
+  await ui.press({ key: 'group:app/build:api' })
+  await ui.press({ key: 'app/build:Q3:o1' })
+  await ui.press({ key: 'row:app/build:Q4' })
+  await ui.press({ key: 'app/build:Q4:o1' })
+  // Question 3 is withdrawn (no history entry): the list of `api`, read again while it is in view, has left it out.
+  const less = open.filter(q => q.id !== 'Q3')
+  w.result = status(withQs(PROGRAM, less))
+  w.groups.api = inApi(less)
+  await clock.advance(8000)
+  expect(Object.keys(draftsKept(store))).toEqual(['Q4'])
+  // Question 4 is withdrawn while `look` is in view: the list kept for `api` is old, and its counts say none is left.
+  await ui.press({ key: 'group:app/build:look' })
+  const look = withQs(PROGRAM, open.slice(0, 2))
+  w.result = status({ ...look, questions: { ...look.questions, groups: [...look.questions.groups, { group: 'api', label: 'api', counts: counts(0) }] } })
+  await clock.advance(8000)
+  expect(draftsKept(store)).toEqual({})
+  await ui.unmount()
+})
+
+test('a draft goes when orch lists its question as not needed in the group in view', async ($, on) => {
+  const q8 = follow(8, 7, ['Add a limit'], { group: 'api' })
+  const open = [mkq(1, { group: 'look' }), mkq(4, { group: 'api' }), limit({ group: 'api' }), q8]
+  const inApi = (list: StatusQuestion[], sent: StatusQuestion[] = []) =>
+    output({ ...withQs(PROGRAM, list, sent, sent.length), questions: { ...qblock(list, sent, sent.length), open_group: 'api', open: list.filter(q => q.group === 'api') } })
+  const { ui, w, clock, store } = await pane($, on, [withQs(PROGRAM, open)])
+  w.groups.api = inApi(open)
+  await ui.press({ key: 'group:app/build:api' })
+  await ui.press({ key: 'row:app/build:Q7' })
+  await ui.press({ key: 'app/build:Q7:o0' })
+  await ui.press({ key: 'row:app/build:Q8' })
+  await ui.press({ key: 'app/build:Q8:o1' })
+  expect(Object.keys(draftsKept(store)).sort()).toEqual(['Q7', 'Q8'])
+  // Question 7 is answered elsewhere with the other option.
+  const left = [open[0]!, open[1]!, { ...q8, visibility: 'not_needed' as const }]
+  const sent = [gone(7, { group: 'api', answer: 'No limit' })]
+  w.result = status(withQs(PROGRAM, left, sent, 1))
+  w.groups.api = inApi(left, sent)
+  await clock.advance(8000)
+  expect(draftsKept(store)).toEqual({})
+  expect(await allText(ui)).toContain('Should item 4 change?')
+  await ui.unmount()
+})
+
+test('a follow-up of two questions that the one just sent rules out is not offered when the other one fits, and its draft waits for orch', async ($, on) => {
+  const q9 = mkq(9, { show_if: [{ id: 'Q7', any: ['Add a limit'] }, { id: 'Q8', any: ['Change'] }], visibility: 'hidden' })
+  const seed = { drafts: { 'app/build': { Q9: draft({ pick: 'Keep', confirmed: true, answer: 'Keep', group: UNG }) } } }
+  const { ui, w, clock, store } = await pane($, on, [withQs(PROGRAM, [limit(), mkq(8), q9])], seed)
+  await ui.press({ key: 'app/build:Q7:o1' })
+  w.onAnswers = () => { w.result = { exitCode: 1, stdout: '', stderr: 'orch: boom' } }   // no read back
+  await ui.press({ key: 'send:app/build' })
+  expect(sentArgs(w)).toEqual(['Q7', 'No limit'])
+  await ui.press({ key: 'app/build:Q8:o1' })
+  expect(await listed(ui)).toEqual(['Q8'])
+  expect(await buttonText(ui, 'send:app/build')).toBe('Send 1 answer')
+  expect(draftsKept(store).Q9?.answer).toBe('Keep')
+  // orch has spoken: not needed.
+  w.result = status(withQs(PROGRAM, [mkq(8), { ...q9, visibility: 'not_needed' }], [gone(7, { answer: 'No limit' })], 1))
+  await clock.advance(8000)
+  expect(await listed(ui)).toContain('Q8')
+  expect(draftsKept(store).Q9).toBeUndefined()
+  await ui.unmount()
 })
 
 test('drafts another session stored for other questions and tasks survive this session\'s writes', async ($, on) => {

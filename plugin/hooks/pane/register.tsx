@@ -261,12 +261,18 @@ async function runStatus($: EngineInterface, argv: (session: string[]) => string
   return ran
 }
 
+// A status read with the drafts this pane held when it began. Only for those can a list read from then on say, by
+// leaving a question out, that it closed: a draft taken in later (another session's, through the store) may be for a
+// question asked after the read.
+type StatusRead = { data: StatusJson; held: Drafts }
+
 // Runs `orch status --json` once; the last good data stays when it fails. One run at a time.
-async function fetchStatusOnce($: EngineInterface): Promise<StatusJson | null> {
+async function fetchStatusOnce($: EngineInterface): Promise<StatusRead | null> {
   if (inFlight) return null
   inFlight = true
   try {
     const { written } = await readQ($)
+    const held = await draftsOf($)
     const windows = (await $.env.get('OS')) === 'Windows_NT'
     const homeVar = windows ? 'USERPROFILE' : 'HOME'
     const home = windows ? await $.env.get('USERPROFILE') : await $.env.get('HOME')
@@ -301,15 +307,27 @@ async function fetchStatusOnce($: EngineInterface): Promise<StatusJson | null> {
     noteDrove(data)
     const fetchedAt = await $.clock.now()
     await update($, snapshot, s => ({ ...(s ?? EMPTY), data, error: null, fetchedAt, okAt: fetchedAt }))
-    // This read began after those answers were written: it says itself what became of their questions.
-    if (Object.keys(written).length > 0) await patchQ($, q => ({ ...q, written: withoutWritten(q.written, written) }))
+    // This read began after those answers were written: it says itself what became of their questions. The lists of
+    // the other groups are not read again here, so those questions leave them now: none comes back while its group loads.
+    if (Object.keys(written).length > 0) {
+      await patchQ($, q => {
+        const left = withoutWritten(q.written, written)
+        const ended = Object.entries(q.written).map(([taskId, answers]): [string, Record<string, string>] =>
+          [taskId, Object.fromEntries(Object.entries(answers).filter(([id]) => left[taskId]?.[id] === undefined))])
+        const fetched = Object.fromEntries(Object.entries(q.fetched).map(([key, list]) => {
+          const answers = ended.find(([taskId]) => key.startsWith(`${taskId}\n`))?.[1]
+          return [key, answers && Object.keys(answers).length > 0 ? afterAnswers(list, answers) : list]
+        }))
+        return { ...q, written: left, fetched }
+      })
+    }
     await fetchIndex($, home, windows, cwd)
     // Versions change only on an install: read them once per session (and again after /orch:pane).
     if (!(await read($, snapshot))?.about) {
       const about = await fetchAbout($, home, windows)
       await update($, snapshot, s => ({ ...(s ?? EMPTY), about }))
     }
-    return data
+    return { data, held }
   } finally {
     inFlight = false
   }
@@ -439,12 +457,13 @@ function runGroup($: EngineInterface, label: string, skip: number) {
   return runQuestions($, ['--question-group', label, ...(skip > 0 ? ['--question-skip', String(skip)] : [])])
 }
 
-// Another group's open questions, kept by task and group.
-async function loadGroup($: EngineInterface, label: string) {
+// Another group's open questions, kept by task and group. Gives the keys of the lists it loaded: none when the read failed.
+async function loadGroup($: EngineInterface, label: string): Promise<string[]> {
   const data = await runGroup($, label, 0)
-  if (!data) return
+  if (!data) return []
   const got = Object.fromEntries(data.tasks.map(t => [groupKey(t.id, label), t.questions?.open ?? []]))
   await patchQ($, q => ({ ...q, fetched: { ...q.fetched, ...got } }))
+  return Object.keys(got)
 }
 
 const fullBusy = new Set<string>()
@@ -1255,17 +1274,22 @@ function viewOf(t: StatusTask, q: QState, ds: Drafts) {
   const written = q.written[t.id]
   const history = qq?.history ?? []
   const listed = openListOf(t, picked, q.fetched, q.full, pinned?.group ?? null)   // as last read
-  const list = afterAnswers(listed, written, history)
-  const byId = new Map(list.map(x => [x.id, x]))
+  const list = afterAnswers(listed, written, history, true)
   const sent = history.map(h => sentEntry(h, q.full[groupKey(t.id, h.id)]))
   // Every open question a loaded list holds, whatever its group: what a Send and the follow-ups are checked against.
   const loaded = Object.entries(q.fetched).flatMap(([key, entries]) => (key.startsWith(`${t.id}\n`) ? entries : []))
   const lastRead = [...new Map([...loaded, ...(qq?.open ?? []), ...listed].map(x => [x.id, x])).values()]
-  const known = afterAnswers(lastRead, written, history)
-  // The CLI's count of shown open questions, and how many it has not yet seen answered.
+  const known = afterAnswers(lastRead, written, history, true)
+  // The CLI's count of shown open questions, less the written ones it has not seen answered yet (`gone`). A read whose
+  // history has the answer counts without that question already, while its `written` entry and an older list of its
+  // group may last a moment longer: such a question is taken out of neither count.
+  const covered = new Set(history.flatMap(h => (written?.[h.id] !== undefined ? [h.id] : [])))
+  const counted = lastRead.filter(x => !covered.has(x.id))
+  const pending = Object.fromEntries(Object.entries(written ?? {}).filter(([id]) => !covered.has(id)))
+  const settled = afterAnswers(counted, pending, history)
   const shownIn = (entries: readonly StatusQuestion[]) => entries.filter(x => visibilityOf(x) === 'shown').length
-  const openCount = Math.max(0, (qq?.counts.open ?? 0) + shownIn(known) - shownIn(lastRead))
-  const gone = lastRead.length - known.length
+  const openCount = Math.max(0, (qq?.counts.open ?? 0) + shownIn(settled) - shownIn(counted))
+  const gone = counted.length - settled.length
   const mine = ds[t.id] ?? {}
   const viewing = q.viewing[t.id] ?? null
   const wanted = q.current[t.id] ?? null
@@ -1276,15 +1300,24 @@ function viewOf(t: StatusTask, q: QState, ds: Drafts) {
   const openOf = (listed: readonly StatusQuestion[]) => listed.filter(x => !isSent(x)).map(x => x.id)
   // `askable`: the open rows with nothing in view, so no preselection brings a follow-up with it (a skip moves over these).
   const askable = () => openOf(rows(null))
-  return { qq, label, list, byId, sent, known, openCount, gone, mine, pinned, nav, openIds: openOf(nav), askable, current: nav.find(x => x.id === id) ?? null }
+  return { qq, label, list, sent, known, openCount, gone, mine, pinned, nav, openIds: openOf(nav), askable, current: nav.find(x => x.id === id) ?? null }
 }
 
-// Keeps each task's question in view across polls, and drops drafts of questions that are no longer open or needed.
-async function reconcile($: EngineInterface) {
+// What the reconcile after a status read may take a missing question for: the drafts held when the read began, and the
+// keys of the group lists loaded since.
+type Seen = { held: Drafts; fresh: ReadonlySet<string> }
+
+// Keeps each task's question in view across polls, and drops the drafts and field text of questions that closed. A
+// draft is deleted only on evidence that its question closed: the drafts are shared through the store, and one of
+// another session may be for a question this pane has not read yet. Without `seen` (after a press or a write, on the
+// snapshot as it was) nothing was read since, so only `isClosed` counts and the rest is left to the next read.
+async function reconcile($: EngineInterface, seen?: Seen) {
+  // The state before the snapshot: a read stores the snapshot first and ends the `written` entries it covers after
+  // it, so this order never pairs an older list with an entry that has ended.
+  const q = await readQ($)
   const data = (await read($, snapshot))?.data
   if (!data) return
   const ds = await draftsOf($)
-  const q = await readQ($)
   const current = { ...q.current }
   const viewing = { ...q.viewing }
   const pinned = { ...q.pinned }
@@ -1305,10 +1338,12 @@ async function reconcile($: EngineInterface) {
       pinned[t.id] = v.pinned?.id ?? null
       reopened.push(...v.list.map(x => groupKey(t.id, x.id)))
     }
+    const gone = (id: string, group: string | null) => seen !== undefined && isGone(t, q, id, group, seen.fresh)
     const closed = [
-      ...Object.entries(ds[t.id] ?? {}).filter(([id, d]) => !canAnswer(t, q, id, d.group)
-        || (loaded && d.group !== null && d.group === v.label && !v.byId.has(id))).map(([id]) => id),
-      ...[...typing.values()].filter(x => x.kind === 'own' && x.taskId === t.id && !canAnswer(t, q, x.qid, x.group)).map(x => x.qid),
+      ...Object.entries(ds[t.id] ?? {}).filter(([id, d]) => isClosed(t, q, id, v.label)
+        || (seen?.held[t.id]?.[id] !== undefined && gone(id, d.group))).map(([id]) => id),
+      // Text in a field is for a question this pane drew, so it was known here before any read that follows.
+      ...[...typing.values()].filter(x => x.kind === 'own' && x.taskId === t.id && (isClosed(t, q, x.qid, v.label) || gone(x.qid, x.group))).map(x => x.qid),
     ]
     if (closed.length > 0) dropped.push([t.id, [...new Set(closed)]])
   }
@@ -1359,12 +1394,14 @@ async function autoPass($: EngineInterface) {
     const data = (await read($, snapshot))?.data
     if (!data) return
     let landed = false
-    for (const t of data.tasks) {
-      // Only the tasks this session acts for: another repo's or another live session's decisions are not taken here.
-      if (!t.questions || !wakesHere(t)) continue
-      // Read for each task: the person goes on answering while an earlier task's answers are written.
+    for (const { id: taskId } of data.tasks) {
+      // Read for each task, the task itself too: the person goes on answering, and sending, while an earlier task's
+      // answers are written. The state before the snapshot, as in `reconcile`.
       const ds = await draftsOf($)
       const q = await readQ($)
+      const t = (await read($, snapshot))?.data?.tasks.find(x => x.id === taskId)
+      // Only the tasks this session acts for: another repo's or another live session's decisions are not taken here.
+      if (!t?.questions || !wakesHere(t)) continue
       const pairs = autoPairs(openListOf(t, q.group[t.id] ?? null, q.fetched, q.full), ds[t.id])
         .filter(([id]) => !autoDone.get(t.id)?.has(id) && q.written[t.id]?.[id] === undefined && !typing.get(ownKey(t.id, id))?.text.trim())
       const sig = pairs.map(p => p.join('=')).join('|')
@@ -1391,7 +1428,7 @@ async function autoPass($: EngineInterface) {
   }
 }
 
-async function afterFetch($: EngineInterface, data: StatusJson, answering = true) {
+async function afterFetch($: EngineInterface, { data, held }: StatusRead, answering = true) {
   try {
     await loadDrafts($)
     const q = await readQ($)
@@ -1400,8 +1437,9 @@ async function afterFetch($: EngineInterface, data: StatusJson, answering = true
       const label = t.questions ? activeGroupOf(t, q.group[t.id] ?? null, pinnedIn(t, q)?.group ?? null) : null
       if (t.questions && label !== null && label !== t.questions.open_group) wanted.add(label)
     }
-    for (const label of wanted) await loadGroup($, label)
-    await reconcile($)
+    const fresh = new Set<string>()
+    for (const label of wanted) for (const key of await loadGroup($, label)) fresh.add(key)
+    await reconcile($, { held, fresh })
     for (const t of data.tasks) await ensureFull($, t.id)
     await notifyNew($, data)
     if (answering) await autoPass($)
@@ -1411,9 +1449,9 @@ async function afterFetch($: EngineInterface, data: StatusJson, answering = true
 }
 
 async function fetchStatus($: EngineInterface): Promise<StatusJson | null> {
-  const data = await fetchStatusOnce($)
-  if (data) await afterFetch($, data)
-  return data
+  const got = await fetchStatusOnce($)
+  if (got) await afterFetch($, got)
+  return got?.data ?? null
 }
 
 // The read a writer of answers does before it wakes or frees its lock, so the pane knows what it has just written. A
@@ -1424,15 +1462,17 @@ const READ_WAIT_STEPS = 20
 async function readAfterWrite($: EngineInterface) {
   try {
     for (let i = 0; i < READ_WAIT_STEPS && inFlight; i++) await $.clock.sleep(READ_WAIT_MS)
-    const data = await fetchStatusOnce($)
-    if (data) await afterFetch($, data, false)
+    const got = await fetchStatusOnce($)
+    if (got) await afterFetch($, got, false)
   } catch {
     // The answers are written either way.
   }
 }
 
 // Whether an answer to a question can still count, by what the pane knows now. `group`: the one it was drawn in. A
-// question no loaded list speaks for counts as open: `orch answers` has the last word.
+// question no loaded list speaks for counts as open: `orch answers` has the last word. This is the test for input
+// here, whose question this pane drew, so a list that lacks it speaks. It is not the test for deleting a draft: that
+// one may be another session's, for a question no list here has seen (`isClosed`, `isGone`).
 function canAnswer(t: StatusTask, q: QState, qid: string, group: string | null): boolean {
   const qq = t.questions
   if (q.written[t.id]?.[qid] !== undefined) return false
@@ -1447,6 +1487,34 @@ function canAnswer(t: StatusTask, q: QState, qid: string, group: string | null):
   if (group === qq.open_group || q.fetched[groupKey(t.id, group)] !== undefined) return false   // its group's list is here, without it
   const c = qq.groups.find(g => g.label === group)?.counts
   return c !== undefined && c.open + (c.waiting ?? 0) + (c.not_needed ?? 0) > 0
+}
+
+// Evidence, whatever the age of what the pane holds, that a question closed: this session wrote its answer, the history
+// has it, or orch lists it as not needed (in the status block's own list, or the list of the group in view, `label`;
+// a list kept from a group out of view may be older than the question's last turn).
+function isClosed(t: StatusTask, q: QState, qid: string, label: string | null): boolean {
+  if (q.written[t.id]?.[qid] !== undefined) return true
+  const qq = t.questions
+  if (!qq) return false
+  const notNeeded = (x: StatusQuestion | undefined) => x !== undefined && visibilityOf(x) === 'not_needed'
+  const own = qq.open.find(x => x.id === qid)
+  if (own) return notNeeded(own)
+  if (qq.history.some(x => x.id === qid)) return true
+  return label !== null && label !== qq.open_group && notNeeded(q.fetched[groupKey(t.id, label)]?.find(x => x.id === qid))
+}
+
+// Whether a list read in this pass leaves the question out: its group's own list (the status block's, or one in
+// `fresh`), or the counts of this read when the group has no open question left. Evidence only for a draft that was
+// held before the pass began. A list loaded earlier, and a group the status does not name, say nothing.
+function isGone(t: StatusTask, q: QState, qid: string, group: string | null, fresh: ReadonlySet<string>): boolean {
+  const qq = t.questions
+  if (!qq || group === null) return false
+  const key = groupKey(t.id, group)
+  if (qq.open.some(x => x.id === qid)) return false   // listed, whatever group the draft was made in
+  if (group === qq.open_group) return true
+  if (fresh.has(key)) return !(q.fetched[key] ?? []).some(x => x.id === qid)
+  const c = qq.groups.find(g => g.label === group)?.counts
+  return c !== undefined && c.open + (c.waiting ?? 0) + (c.not_needed ?? 0) === 0
 }
 
 // Typed text that did not become an answer because its question closed first is never lost without a word.
@@ -1482,7 +1550,9 @@ async function dropAnswers($: EngineInterface, taskId: string, ids: readonly str
 
 // Answers that are on disk: from here on their questions are closed for this pane, whether or not a read lands. The pane
 // stayed live while they were written, so what was typed for them meanwhile goes too, and the view moves only if the
-// question in view is one of them (or none was); the next open one then comes into view and is held there.
+// question in view is one of them (or none was); the next open one then comes into view and is held there. The lists
+// stay as read (`viewOf` lays `written` over them, and counts from both); nothing was read since the write, so the
+// reconcile here deletes no draft for being absent from a list.
 async function noteWritten($: EngineInterface, taskId: string, pairs: readonly [string, string][]) {
   const answers = Object.fromEntries(pairs)
   await patchQ($, q => {
@@ -1492,7 +1562,6 @@ async function noteWritten($: EngineInterface, taskId: string, pairs: readonly [
     return {
       ...q,
       written: { ...q.written, [taskId]: { ...q.written[taskId], ...answers } },
-      fetched: Object.fromEntries(Object.entries(q.fetched).map(([key, list]) => [key, key.startsWith(`${taskId}\n`) ? afterAnswers(list, answers) : list])),
       current: { ...q.current, [taskId]: stays(current) },
       viewing: { ...q.viewing, [taskId]: stays(q.viewing[taskId]) },
       // The question from History keeps its place only while it is the one in view.
@@ -2293,8 +2362,9 @@ const draftOf = (all: Drafts, taskId: string, qid: string): Draft | undefined =>
 
 // The task as last read: the one a button was drawn with may be older than a read that landed since.
 async function viewNow($: EngineInterface, t: StatusTask) {
+  const q = await readQ($)   // before the snapshot, as in `reconcile`
   const now = (await read($, snapshot))?.data?.tasks.find(x => x.id === t.id) ?? t
-  return viewOf(now, await readQ($), await draftsOf($))
+  return viewOf(now, q, await draftsOf($))
 }
 
 // The group a draft belongs to is the one open when it is made, so a group switch before Next never mistakes a
@@ -2316,8 +2386,8 @@ const changeKey = (taskId: string, qid: string) => `chg:${taskId}:${qid}:own`
 async function draftOpen($: EngineInterface, taskId: string, ids: readonly string[], patchOf: (had: Draft | undefined, id: string) => Partial<Draft>) {
   let refused: string[] = []
   await writeDrafts($, async all => {
+    const q = await readQ($)   // before the snapshot, as in `reconcile`
     const t = (await read($, snapshot))?.data?.tasks.find(x => x.id === taskId)
-    const q = await readQ($)
     const patches = ids.map((id): [string, Partial<Draft>] => [id, patchOf(draftOf(all, taskId, id), id)])
     refused = t ? patches.filter(([id, p]) => !canAnswer(t, q, id, p.group ?? null)).map(([id]) => id) : []
     return patches.reduce((acc, [id, p]) => (refused.includes(id) ? acc : withDraft(acc, taskId, id, p)), all)
