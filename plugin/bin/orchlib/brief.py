@@ -667,10 +667,18 @@ def task_start(c):
     return None
 
 
-def mentions(text, item):
-    """True when some line of `text` holds both the task slug and the id of this bug or decision."""
-    slug, ident = [re.compile(r"(?<![\w\-])%s(?![\w\-])" % re.escape(item[k])) for k in ("slug", "id")]
-    return any(slug.search(line) and ident.search(line) for line in text.split("\n"))
+def mentions(text, item, own=False):
+    """True when some line of `text` holds both the task and the id of this bug or decision. A task is named by its
+    slug; an earlier milestone of the brief's own program (`own`) only by its label (`m01`, `M1`), because the brief's
+    commands carry that slug beside ids."""
+    whole = r"(?<![\w\-])%s(?![\w\-])"
+    ident = re.compile(whole % re.escape(item["id"]))
+    if own:
+        number, letter = tm.MILESTONE_LABEL_RE.match(item["milestone"]).groups()
+        task = re.compile(r"(?<![\w\-])[mM]0*%d%s(?![A-Za-z0-9])" % (int(number), letter))
+    else:
+        task = re.compile(whole % re.escape(item["slug"]))
+    return any(task.search(line) and ident.search(line) for line in text.split("\n"))
 
 
 def earlier_work(c, steps, role, head, elsewhere, decisions):
@@ -693,7 +701,7 @@ def earlier_work(c, steps, role, head, elsewhere, decisions):
         repo_dir = os.path.dirname(c.task_dir)
         reader = tm.Reader(repo_dir, repo, near=True)
         own_ms = c.ms if c.program else None
-        skip = lambda item: mentions(elsewhere, item)
+        skip = lambda item: mentions(elsewhere, item, own=bool(c.program and item["slug"] == c.slug and item["milestone"]))
         bugs = reader.bugs(files, before, c.slug, own_ms, skip=skip)
         decided = reader.decisions(files, before, c.slug, own_ms, skip=skip) if decisions else []
         if not bugs and not decided:

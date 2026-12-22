@@ -1288,6 +1288,24 @@ class TestEarlierWork(BriefBase):
         self.assertNotIn("D4 One hasher", section)
         self.assertIn("(kettle F5)", section)          # the dropped one made room
 
+    def test_an_earlier_milestone_is_not_taken_for_a_repeat_of_the_commands(self):
+        self.set_field(shape="roadmap", milestone="M2 \u2014 implementing")
+        wr(os.path.join(self.d, "m02-sessions", "plan.md"), self.fixture_plan("program_m02.md"))
+        session = self.repo + "/src/session.py"
+        wr(os.path.join(self.d, "m01-login", "review.md"),
+           "".join("### F%d \u2014 bug %d\n- severity: should-fix\n- file: %s\n\n" % (n, n, session) for n in (1, 2)))
+        for args in (("implement", "1"), ("review",)):
+            text = self.brief(*args)[1]
+            self.assertIn("-t 'myapp/add-login'", text)              # the program's slug stands beside ids in commands
+            section = sec(text, self.TITLE)
+            self.assertIn("(add-login/m01 F1)", section, args)
+            self.assertIn("(add-login/m01 F2)", section, args)
+        extra = os.path.join(self.tmp, "extra.md")
+        wr(extra, "M1 F2 is the one to watch.\n")                       # said already, by the milestone's label
+        section = sec(self.brief("implement", "1", "--extra", extra)[1], self.TITLE)
+        self.assertIn("(add-login/m01 F1)", section)
+        self.assertNotIn("(add-login/m01 F2)", section)
+
     def size(self, text):
         return len(("## %s\n\n%s" % (self.TITLE, sec(text, self.TITLE))).encode("utf-8"))
 
