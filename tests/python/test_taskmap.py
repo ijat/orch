@@ -113,7 +113,7 @@ class MapBase(core.Base):
     def commit_file(self, rel, body="one\ntwo\nthree\n"):
         path = os.path.join(self.repo, rel)
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as fh:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(body)
         self.git("add", rel)
         self.git("commit", "-q", "-m", "add " + rel)
@@ -458,7 +458,7 @@ class TestShow(MapBase):
     def test_the_page_of_a_single_plan_task(self):
         d = self.task("kettle", ended=4)
         self.plan(d, "Plan: kettle", steps=[("lid", "src/a.py, src/b.py")])
-        with open(os.path.join(d, "plan.md"), "a", encoding="utf-8") as fh:
+        with open(os.path.join(d, "plan.md"), "a", encoding="utf-8", newline="\n") as fh:
             fh.write("\n## Decisions\n\n- **D1 Pot shape** \u2014 round. Status: decided\n")
         self.review("kettle", ("F1", "nit", "src/b.py:2", "small"), ("F2", "blocker", "src/a.py:2", "lid falls off"))
         for slug in ("spout", "other1", "other2", "other3", "other4", "other5", "other6", "other7"):
