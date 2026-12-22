@@ -421,11 +421,10 @@ def _key(path):
 
 
 def milestone_order(value):
-    """The sort key of a milestone number, folder name or label: by number, the one without a letter first."""
-    if isinstance(value, int):
-        return value * 27
-    number, letter = MILESTONE_LABEL_RE.match(value).groups()
-    return int(number) * 27 + (ord(letter) - ord("a") + 1 if letter else 0)
+    """The sort key of a milestone number, folder name or label. The finished parts of a split milestone carry a letter
+    and the current part keeps the bare number, so the order is m9, m10a, m10b, m10, m11."""
+    number, letter = (value, "") if isinstance(value, int) else MILESTONE_LABEL_RE.match(value).groups()
+    return int(number) * 27 + (ord(letter) - ord("a") if letter else 26)
 
 
 class Source(object):
@@ -786,9 +785,8 @@ class Task(object):
         """[(label, folder)]: the task folder itself (label ""), then its milestones in order."""
         def make():
             out = [("", self.path)]
-            for name in dashboard.real_dirs(self.path):
-                if MILESTONE_RE.match(name):
-                    out.append((name.split("-", 1)[0], os.path.join(self.path, name)))
+            for name in sorted((n for n in dashboard.real_dirs(self.path) if MILESTONE_RE.match(n)), key=milestone_order):
+                out.append((name.split("-", 1)[0], os.path.join(self.path, name)))
             return out
         return self._once("folders", make)
 

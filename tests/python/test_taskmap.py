@@ -713,11 +713,13 @@ class TestIds(MapBase):
         reader = tm.Reader(os.path.join(self.root, "tea pot"), self.repo)
         with mock.patch.dict(os.environ, self.env):
             later = lambda ms: [b["milestone"] for b in reader.bugs(["src/a.py"], None, "urn", ms) if b["slug"] == "urn"]
-            self.assertEqual(later(11), ["m10a", "m10"])                       # newest first
-            self.assertEqual(later("m10a"), ["m10"])                          # the one without a letter comes first
-            self.assertEqual(later(10), [])
+            self.assertEqual(later(11), ["m10", "m10a"])                       # newest first
+            self.assertEqual(later(10), ["m10a"])                             # a finished part is earlier work
+            self.assertEqual(later("m10a"), [])                               # and the bare number comes after it
             self.assertEqual([label for label, _ in tm.Index(self.root).by_name[("tea pot", "urn")].folders()],
-                             ["", "m10", "m10a"])
+                             ["", "m10a", "m10"])
+        names = ["m11-e", "m10-d", "m10b-c", "m9-a", "m10a-b"]
+        self.assertEqual(sorted(names, key=tm.milestone_order), ["m9-a", "m10a-b", "m10b-c", "m10-d", "m11-e"])
         self.assertIn("- should-fix, not confirmed fixed (m10a F3): lid of m10a-lid",
                       self.ok("map", "show", "tea pot/urn")[0].splitlines())
 
