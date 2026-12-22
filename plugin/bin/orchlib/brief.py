@@ -969,7 +969,41 @@ def refuse_foreign_commit(c, right, sha, tip):
                     % (right, sha[:9], c.branch, tip[:9], " and is not the worktree HEAD" if c.wt else ""), 2)
 
 
-def refuse_empty_range(c, rng, check=False):
+def previous_range(c, tip):
+    """`<sha>..<tip>` over what the last journaled code review line read, from its brief's `- range:`; None if unknown."""
+    lines = code_lines(c)
+    if not lines:
+        return None
+    last = lines[-1]
+    path = merge.brief_path(c.task_dir, "code", last.get("round"), c.program, c.ms, is_check(last), cycle_of(last))
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            head = [next(fh, "") for _ in range(60)]
+    except (OSError, TypeError):
+        return None
+    m = next((m for m in (re.match(r"^- range: (\S+)\s*$", l) for l in head) if m), None)
+    parts = RANGE_RE.match(m.group(1)) if m else None
+    if not parts or merge.bad_ref(parts.group(1)):
+        return None
+    left, op, _ = parts.groups()
+    if op == "...":
+        r = merge.git(c.repo_path, "merge-base", left, tip)
+        sha = r.text if r.ok else None
+    else:
+        sha = merge.commit_of(c.repo_path, left)
+    return "%s..%s" % (sha, tip) if sha and sha != tip else None
+
+
+def disputed_hint(c, tip, rnd, check):
+    """A batch that disputed every finding changed nothing: the way on is to read the findings' range again."""
+    again = previous_range(c, tip)
+    if not again:
+        return ""
+    return (" If findings were disputed and nothing was changed, name the range to read again: `%s brief review%s "
+            "--range %s`." % (orch_head(c), " --check" if check else " --round %d" % rnd, again))
+
+
+def refuse_empty_range(c, rng, reviewer="code", rnd=1, check=False):
     """A review of no commit passes anything. The whole-repository range (the empty tree on the left) is exempt."""
     left, op, right = RANGE_RE.match(rng).groups()
     if op == ".." and left.lower() == merge.empty_tree(c.repo_path):
@@ -979,9 +1013,11 @@ def refuse_empty_range(c, rng, check=False):
         raise OrchError("cannot list the commits of %s: %s" % (rng, merge.first_lines(r, 1)), 2)
     if r.text != "0":
         return
-    why = ("empty: both sides are %s" % right[:9] if merge.commit_of(c.repo_path, left) == right
-           else "reversed: %s is already in %s" % (right[:9], left))
+    empty = merge.commit_of(c.repo_path, left) == right
+    why = "empty: both sides are %s" % right[:9] if empty else "reversed: %s is already in %s" % (right[:9], left)
     note = " The fixes are not committed yet: commit them, then brief the check." if check else ""
+    if empty and reviewer == "code" and (check or rnd >= 2):
+        note += disputed_hint(c, right, rnd, check)
     raise OrchError("the range %s holds no commit (%s); nothing was written.%s" % (rng, why, note), 2)
 
 
@@ -1282,7 +1318,7 @@ def cmd_brief_review(ns, c, reviewer):
     if not ns.range:
         refuse_moved_head(c, tip)
     rng, sha = review_range(c, ns, tip, reviewer, rnd, check, start)
-    refuse_empty_range(c, rng, check)
+    refuse_empty_range(c, rng, reviewer, rnd, check)
     text = build_review_brief(c, ns, reviewer, rnd, rng, sha, check, cycle, start is not None and not ns.range, docs)
     path = merge.brief_path(c.task_dir, reviewer, rnd, c.program, c.ms, check, cycle)
     with TaskLock(c.task_dir):

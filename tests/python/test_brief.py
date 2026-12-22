@@ -1057,6 +1057,20 @@ class TestReviewRanges(BriefBase):
         self.commit(self.wt, "fix.txt", "x\n")
         self.brief("review", "--check")
 
+    def test_a_batch_that_disputed_every_finding_is_told_the_way_on(self):
+        self.brief("review")                                        # round 1 read main...tip; nothing changes after it
+        self.cmd_ok("journal", "review_round", "reviewer=code", "round:=1", "blockers:=0", "should_fix:=1", "nits:=0",
+                    "verdict=findings")
+        for args, name in ((("--check",), "review-code-r1-check.md"), ((), "review-code-r2.md")):
+            err = self.refused(2, "review", *args)
+            self.assertIn("disputed", err)
+            argv = shlex.split(re.search(r"`([^`]*brief review[^`]*)`", err).group(1))
+            self.assertIn("%s..%s" % (self.base_sha, self.tip()), argv)
+            out, _ = self.ok(*argv[1:])
+            path = out.splitlines()[0]
+            self.assertEqual(os.path.basename(path), name)
+            self.assertIn("- range: %s..%s\n" % (self.base_sha, self.tip()), rd(path))
+
 
 class TestAnswersInBriefs(BriefBase):
     FLAGS = ("--tier", "opus/high", "--escalation", "none", "--tradeoff", "t")
