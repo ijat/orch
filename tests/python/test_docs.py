@@ -416,7 +416,14 @@ class TestIdentity(Base):
             self.assertIn("work/api", out)
         self.assertTrue(os.path.islink(os.path.join(a, "CLAUDE.md")))
         self.write(a, "notes.md", "n\n")
-        self.ok(a, "adopt", "notes.md")
+        out = self.ok(a, "adopt", "notes.md")                 # a verb that writes into the entry says it too
+        self.assertEqual(out.count("warning:"), 1, out)
+        self.assertIn("work/api", out)
+        os.unlink(os.path.join(a, "notes.md"))
+        out = self.ok(a, "add", "notes.md")
+        self.assertEqual(out.count("warning:"), 1, out)
+        self.assertIn("work/api", out)
+        self.assertTrue(os.path.islink(os.path.join(a, "notes.md")))
         self.assertEqual(slurp(os.path.join(self.entry("api"), ".origin")), "git@example.com:work/api.git\n")
         self.assertFalse(os.path.exists(os.path.join(self.entry("api"), ".home")))
 

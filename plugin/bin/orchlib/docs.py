@@ -383,6 +383,7 @@ def cmd_adopt(ctx):
     root = repo_root(ctx.cwd)
     paths = arg_paths(ctx, root, "adopt", lambda p: os.path.lexists(os.path.join(root, p)))
     entry = ensure_entry(ctx, root)
+    warn_other_origin(entry, ctx.cwd)
     for p in paths:
         full = os.path.join(root, p)
         if p == ".agent" or p.startswith(".agent/"):
@@ -416,6 +417,7 @@ def cmd_add(ctx):
         raise OrchError("usage: orch docs add <path>...", 1)
     root = repo_root(ctx.cwd)
     entry = ensure_entry(ctx, root)
+    warn_other_origin(entry, ctx.cwd)
     rc = 0
     for p in arg_paths(ctx, root, "add", lambda p: os.path.lexists(os.path.join(entry, p))):
         full = os.path.join(root, p)
