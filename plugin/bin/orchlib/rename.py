@@ -22,6 +22,7 @@ import re
 import subprocess
 import tarfile
 import types
+import unicodedata
 
 from . import deps, docs, lessons, memory, pa_store, sessionfacts, sessions, taskmap, usage
 from . import status as st
@@ -46,15 +47,14 @@ def under(path, root):
     return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
 
 
+def first_parts(path, like):
+    """As many leading parts of `path` as `like` has."""
+    return os.sep.join(path.split(os.sep)[:like.count(os.sep) + 1])
+
+
 def swap(path, old, new):
     """`path` with its `old` prefix replaced by `new`."""
     return new + path[len(old):] if under(path, old) else path
-
-
-def canonical(arg):
-    """An absolute path with its parents' links resolved; the last part is left as it is (it may be a link)."""
-    parent, name = os.path.split(os.path.abspath(expanduser(arg)))
-    return os.path.join(os.path.realpath(parent), name)
 
 
 def listdir(folder):
@@ -62,6 +62,42 @@ def listdir(folder):
         return sorted(os.listdir(folder))
     except OSError:
         return []
+
+
+def same_entry(a, b):
+    """Both paths name one entry of the disk; a link is itself, not what it points to."""
+    try:
+        return os.path.samestat(os.lstat(a), os.lstat(b))
+    except OSError:
+        return False
+
+
+def fold(text):
+    """`text` without what a disk may ignore in a name: the letters' case and the way accents are encoded."""
+    return unicodedata.normalize("NFD", unicodedata.normalize("NFD", text).casefold())
+
+
+def spelled(path, listings=None):
+    """The absolute `path` with every part as its folder lists it: macOS also finds a folder under another case or
+    accent encoding, but every comparison here is by text. Parts that are not there stay as given; no link is
+    followed. `listings` keeps what was read, for many calls in a row."""
+    listings = {} if listings is None else listings
+    parent, name = os.path.split(path)
+    if parent == path or not name:
+        return path
+    parent = spelled(parent, listings)
+    if parent not in listings:
+        listings[parent] = listdir(parent)
+    here = os.path.join(parent, name)
+    if name in listings[parent] or not os.path.lexists(here):
+        return here
+    return next((p for p in (os.path.join(parent, n) for n in listings[parent]) if same_entry(p, here)), here)
+
+
+def canonical(arg):
+    """An absolute path with its parents' links resolved and in the disk's spelling; the last part is as given."""
+    parent, name = os.path.split(os.path.abspath(expanduser(arg)))
+    return os.path.join(spelled(os.path.realpath(parent)), name)
 
 
 def real_dir(path):
@@ -380,8 +416,10 @@ class FolderMove(object):
 
 
 class Survey(object):
-    def __init__(self, old, new):
+    def __init__(self, old, new, typed=None):
         self.old, self.new = old, new
+        self.typed = typed or old   # OLD before the disk's spelling replaced it
+        self.listings = {}          # for spelled()
         self.old_name, self.new_name = os.path.basename(old), os.path.basename(new)
         self.disk = None            # where the folder stands now
         self.by_hand = self.undo = False
@@ -412,6 +450,18 @@ class Survey(object):
     def refuse(self, text):
         if text not in self.refusals:
             self.refusals.append(text)
+
+    def place(self, path):
+        """A path that a record, git or Claude wrote, spelled as OLD and NEW are here. Of a folder that is gone (or a
+        link), only the spelling given for OLD or NEW is known."""
+        if not os.path.isabs(path):
+            return path
+        path = spelled(os.path.normpath(path), self.listings)
+        for root in (self.old, self.new):
+            head = first_parts(path, root)
+            if head != root and fold(head) == fold(root) and not real_dir(root) and not real_dir(head):
+                return root + path[len(head):]
+        return path
 
     def recorded(self, back=True):
         """The earlier runs between these two folders; `back`: those of the other direction too."""
@@ -489,13 +539,16 @@ def check_paths(s):
         s.refuse("The root folder cannot be renamed.")
         return
     if old == new:
-        s.refuse("The old and the new folder are the same.")
+        if s.typed != old:
+            s.refuse("%s is already called %s. %s" % (tilde(s.typed), s.old_name, third_name(s, s.typed)))
+        else:
+            s.refuse("The old and the new folder are the same.")
         return
-    if old.casefold() == new.casefold():
-        s.refuse("Only the case of the name differs; rename twice, through another name.")
+    case_only = fold(old) == fold(new)
+    if case_only:
+        s.refuse("Only the case or the accent encoding of the name differs; rename twice, through another name.")
     elif under(new, old) or under(old, new):
         s.refuse("One of the folders lies inside the other.")
-    case_only = old.casefold() == new.casefold()
     old_state, new_state = state_of(old, new), state_of(new, old)
     recorded_link = any(k.get("path") == new and k.get("target") == old for r in s.records for k in r["links"])
     if old_state == "real" and new_state == "absent":
@@ -522,16 +575,70 @@ def check_paths(s):
         s.refuse("The folder that would hold the new one does not exist: %s." % tilde(parent))
     elif s.disk == old and device(parent) != device(old):
         s.refuse("The new place is on another disk.")
-    if old == os.path.realpath(user_home()):
+    for name, root in (("orch's tasks", orch_root()), ("orch's docs store", docs_store()), ("orch's data", data_root()),
+                       ("Claude's chat folders", os.path.join(claude_home(), "projects"))):
+        inside = [p for p in (old, new) if under(spelled(os.path.realpath(p)), spelled(os.path.realpath(root)))
+                  or under(p, spelled(os.path.realpath(root)))]
+        if inside:
+            s.refuse("%s lies in %s (%s); name the project folder itself, its records follow it."
+                     % (tilde(inside[0]), name, tilde(root)))
+            s.disk = None
+            break
+    if old == spelled(os.path.realpath(user_home())):
         s.refuse("%s is your home folder." % tilde(old))
         s.disk = None                                   # nothing in it is worth surveying
     for name, root in (("orch's data", data_root()), ("Claude's folder", claude_home()), ("orch's tasks", orch_root()),
                        ("orch's docs store", docs_store())):
-        if under(os.path.realpath(root), os.path.realpath(old)):
+        if under(spelled(os.path.realpath(root)), spelled(os.path.realpath(old))):
             s.refuse("%s holds %s (%s)." % (tilde(old), name, tilde(root)))
             s.disk = None
     if _reserved(s.new_name):
         s.refuse("The name %r is reserved by orch." % s.new_name)
+
+
+def third_name(s, recorded):
+    """How to go on when the folder's name was changed by hand to the same name in other letters."""
+    return ("To change records that still say %s: move the folder to a third name by hand, then run orch rename %s "
+            "THIRD, and from there to the name you want." % (tilde(recorded), quote(tilde(recorded))))
+
+
+def check_spelling(s):
+    """Refuse when the records know the folder only under another case or accent encoding: by text they would not
+    match, and what they protect (a working agent) and hold (the tasks) would be missed."""
+    exact, others, tasks = False, set(), []
+    paths = [docs.entry_home(os.path.join(docs_store(), n)) for n in listdir(docs_store())]
+    for name in listdir(orch_root()):
+        folder = os.path.join(orch_root(), name)
+        if name.startswith(".") or not real_dir(folder):
+            continue
+        paths += recorded_paths(folder)
+        twin = os.path.join(orch_root(), s.old_name + name[len(s.old_name):])
+        if folder != twin and same_entry(folder, twin) and read_repo_json(folder)[1] in s.roots:
+            tasks.append(name)
+    if s.by_hand:
+        paths += [p for r in s.records for p in (r["old"], r.get("new")) if isinstance(p, str)]
+    for path in paths:
+        path = os.path.normpath(expanduser(path)) if path else ""
+        if under(path, s.old):
+            exact = True
+        elif under(s.place(path), s.old):
+            head = first_parts(path, s.old)
+            if fold(head) == fold(s.old):
+                others.add(head)
+    if others and not exact:
+        known = sorted(others)[0]
+        if s.by_hand:
+            s.refuse("The records spell the old folder %s; use that spelling." % tilde(known))
+        else:
+            s.refuse("The records spell this folder %s, the disk %s. %s" % (tilde(known), tilde(s.old),
+                                                                             third_name(s, known)))
+        return
+    if others:
+        s.notes.append("Some records spell the folder %s; the text of these stays as it is."
+                       % ", ".join(map(tilde, sorted(others))))
+    if tasks:
+        s.refuse("The task folder is called %s, the project folder %s; move the task folder to that spelling first "
+                 "(through a third name)." % (", ".join(tasks), s.old_name))
 
 
 def device(path):
@@ -545,12 +652,12 @@ def survey_repos(s):
     for folder, gitdir in linked:
         common = os.path.dirname(os.path.dirname(gitdir))
         if s.by_hand:
-            common = swap(common, s.old, s.new)
+            common = swap(s.place(common), s.old, s.new)
         elif s.recorded():                      # the undo of a run that stopped before it repaired the worktrees
             common = swap(common, s.new, s.old)
         if folder == s.disk:
             s.refuse("%s is a linked worktree; rename its repository instead." % tilde(s.old))
-        elif not under(os.path.realpath(common), real_disk):
+        elif not under(s.place(os.path.realpath(common)), real_disk):
             s.refuse("%s holds a worktree of a repository outside it: %s."
                      % (tilde(s.old), tilde(swap(folder, s.disk, s.old))))
     s.repos = repos
@@ -559,7 +666,7 @@ def survey_repos(s):
         s.all_roots.extend(roots)
         if repo == s.disk:
             s.roots = roots
-        for path in worktree_paths(repo):
+        for path in map(s.place, worktree_paths(repo)):
             rel_from = next((p for p in (s.old, s.new, s.disk, real_disk) if under(path, p)), None)
             if rel_from is None:
                 wt = {"old": path, "new": path, "disk": path, "inside": False}
@@ -595,8 +702,9 @@ def recorded_paths(folder):
     return out
 
 
-def records_path(folder, *wanted):
-    return any(os.path.realpath(p) == os.path.realpath(w) or p == w for p in recorded_paths(folder) for w in wanted)
+def records_path(s, folder, *wanted):
+    return any(s.place(p) == w or os.path.realpath(p) == os.path.realpath(w) for p in recorded_paths(folder)
+               for w in wanted)
 
 
 def is_folder_of(name, base):
@@ -638,7 +746,7 @@ def survey_tasks(s):
         return commit
 
     def ours(name, commit):
-        return commit in s.roots or records_path(os.path.join(root, name), s.old, s.new)
+        return commit in s.roots or records_path(s, os.path.join(root, name), s.old, s.new)
 
     taken = set()
     for name in names:
@@ -682,6 +790,7 @@ def survey_tasks(s):
 
     if base == new_base:
         return
+    refuse_other_checkouts(s)
     handled = set(m.new_name for m in s.tasks)
     for name in names:
         if name in handled or not is_folder_of(name, new_base):
@@ -692,8 +801,52 @@ def survey_tasks(s):
         if os.path.lexists(os.path.join(root, old_name)):
             continue
         if ((before and (ours(name, commit) or not task_dirs(os.path.join(root, name))))
-                or (s.by_hand and commit in s.roots and records_path(os.path.join(root, name), s.old))):
+                or (s.by_hand and commit in s.roots and records_path(s, os.path.join(root, name), s.old))):
             s.tasks.append(FolderMove(old_name, name, root, done=True))
+    if not s.tasks:
+        note_unnamed_folder(s, names)
+
+
+def git_dir_of(folder):
+    """The shared git dir of the checkout `folder` lies in, or None."""
+    common = git_output(folder, "rev-parse", "--git-common-dir")
+    return os.path.realpath(os.path.join(folder, common.rstrip("\n"))) if common else None
+
+
+def other_checkout(s, path):
+    """The main folder of the repository at `path` when that is another one than this project's, else None (also when
+    nothing is there any more). A worktree of this project is no other repository."""
+    if not os.path.isabs(path) or not os.path.isdir(path):
+        return None
+    theirs, mine = git_dir_of(path), git_dir_of(s.disk)
+    if theirs is None or mine is None or same_file(theirs, mine):
+        return None
+    return os.path.dirname(theirs) if os.path.basename(theirs) == ".git" else os.path.realpath(path)
+
+
+def refuse_other_checkouts(s):
+    """Two clones with one folder name share a task folder: orch finds it by name and first commit. Renaming one must
+    not take the other one's tasks along."""
+    wanted = (fold(s.old_name), fold(s.new_name))
+    for m in s.tasks:
+        for folder in m.existing():
+            for path in dict.fromkeys(recorded_paths(folder)):
+                other = other_checkout(s, path)
+                if other and fold(os.path.basename(other)) in wanted and set(root_commits(other)) & set(s.roots):
+                    s.refuse("Task folder %s also holds tasks of another clone of this project, %s, which would no "
+                             "longer find them." % (os.path.basename(folder), tilde(other)))
+
+
+def note_unnamed_folder(s, names):
+    """No task folder has the project's name: say so when one with its history does not belong to another checkout."""
+    for name in names:
+        folder = os.path.join(orch_root(), name)
+        if s.roots and read_repo_json(folder)[1] in s.roots:
+            paths = recorded_paths(folder)
+            if paths and not any(other_checkout(s, p) for p in paths):
+                s.notes.append("No task folder is called %s, but %s holds tasks of a project with the same history. It "
+                               "keeps its name; if it is this project's, orch will not find it by the new name."
+                               % (s.old_name, name))
 
 
 def project_tasks(s):
@@ -711,7 +864,8 @@ def project_tasks(s):
             here = folder in owned
             for field in ("repo", "worktree"):
                 path = expanduser(status_field(text, field))
-                if os.path.isabs(path) and (under(os.path.normpath(path), s.old) or under(os.path.normpath(path), s.new)):
+                if os.path.isabs(path) and any(under(s.place(p), root) for p in (path, os.path.realpath(path))
+                                               for root in (s.old, s.new)):
                     here = True
             if here:
                 out.append(("%s/%s" % (name, os.path.basename(task)), task))
@@ -735,7 +889,7 @@ def check_same_project(s):
             continue
         if is_folder_of(name, s.old_name) or is_folder_of(name, s.new_name):
             return
-        if any(under(p, s.old) or under(p, s.new) for p in recorded_paths(folder)):
+        if any(under(s.place(p), s.old) or under(s.place(p), s.new) for p in recorded_paths(folder)):
             return
     link = os.path.join(s.new, ".agent")
     if is_link(link) and os.path.basename(readlink(link).rstrip("/\\")) == s.old_name:
@@ -772,6 +926,9 @@ def survey_docs(s):
                 s.refuse("The docs store already has an entry named %s." % s.new_name)
             elif name == s.old_name and how not in ("new", "foreign") and os.path.isdir(old_entry):
                 s.docs = (old_entry, new_entry, False)
+                other = other_checkout(s, expanduser(docs.entry_home(old_entry)))
+                if other:
+                    s.refuse("Docs entry %s belongs to another checkout, %s." % (name, tilde(other)))
         if how not in ("new", "foreign"):
             entries.append(os.path.join(store, name))
     s.docs_entries = [e for e in dict.fromkeys(entries) if real_dir(e)]
@@ -791,12 +948,12 @@ def chat_name(s, folder_name, cwds):
     """(new name of a Claude data folder, whether it has moved already); (None, False) when its name fits none of the
     folders `cwds` that its chats started in."""
     for cwd in cwds:
-        if under(cwd, s.old) and folder_name == encode(cwd):
-            return encode(swap(cwd, s.old, s.new)), False
+        if under(s.place(cwd), s.old) and folder_name == encode(cwd):
+            return encode(swap(s.place(cwd), s.old, s.new)), False
         if under(cwd, s.new) and folder_name == encode(cwd):
             return folder_name, True
     old_name = encode(s.old)
-    if under(cwds[0], s.old) and (folder_name == old_name or folder_name.startswith(old_name + "-")):
+    if under(s.place(cwds[0]), s.old) and (folder_name == old_name or folder_name.startswith(old_name + "-")):
         return encode(s.new) + folder_name[len(old_name):], False
     return None, False
 
@@ -804,6 +961,17 @@ def chat_name(s, folder_name, cwds):
 def movable(src, dst):
     """The entries of a Claude data folder that can go to `dst`: all, or those it lacks when it is there."""
     return [n for n in listdir(src) if is_link(dst) or not os.path.lexists(os.path.join(dst, n))]
+
+
+def other_chats(s, folder):
+    """Another folder that is still there and whose chats lie in this Claude data folder too (`a-b` and `a/b` get one
+    name), or None."""
+    for transcript in memory.transcripts(folder):
+        cwd = memory.transcript_head(transcript)[0]
+        if (cwd and encode(cwd) == os.path.basename(folder) and os.path.isdir(cwd)
+                and not any(under(s.place(os.path.realpath(cwd)), root) for root in (s.old, s.new, s.disk))):
+            return cwd
+    return None
 
 
 def survey_chats(s):
@@ -829,7 +997,7 @@ def survey_chats(s):
         cwds = list(dict.fromkeys(cwds))
         target, moved = chat_name(s, name, cwds)
         if target is None:
-            if under(cwd, s.old):
+            if under(s.place(cwd), s.old) or name == encode(s.old):
                 s.left_chats.append((folder, "its name does not fit the folder it records"))
             continue
         new_folder = os.path.join(projects, target)
@@ -847,7 +1015,11 @@ def survey_chats(s):
             if listdir(folder):
                 s.left_chats.append((folder, "the new folder has entries of the same names"))
         else:
-            s.chats.append((folder, new_folder, real_dir(new_folder), False))
+            theirs = other_chats(s, folder)
+            if theirs:
+                s.left_chats.append((folder, "it also holds chats of %s" % tilde(theirs)))
+            else:
+                s.chats.append((folder, new_folder, real_dir(new_folder), False))
     for r in s.recorded():
         for m in r["moves"]:
             if m.get("kind") == "claude" and isinstance(m.get("from"), str) and isinstance(m.get("to"), str):
@@ -867,8 +1039,8 @@ def survey_home_links(s):
         target = os.path.normpath(target)
         parent, leaf = os.path.split(target)
         for form in (target, os.path.join(os.path.realpath(parent), leaf)):
-            if under(form, s.old):
-                s.home_links.append((path, readlink(path), swap(form, s.old, s.new)))
+            if under(s.place(form), s.old):
+                s.home_links.append((path, readlink(path), swap(s.place(form), s.old, s.new)))
                 return
 
     for name in listdir(home):
@@ -932,7 +1104,7 @@ def survey_sessions(s, keep_sessions):
                            % (label, who))
     seen = set()
     for e in facts.live:
-        cwds = [e.cwd, os.path.realpath(e.cwd)]
+        cwds = [s.place(e.cwd), s.place(os.path.realpath(e.cwd))]
         inside = any(under(c, r) for c in cwds for r in roots)
         if not (inside or e.session_id in drivers) or (e.session_id, e.cwd) in seen:
             continue
@@ -941,7 +1113,7 @@ def survey_sessions(s, keep_sessions):
         if e.session_id != caller and not keep_sessions:
             s.refuse("Another Claude session is open here: %s (%s) in %s; close it, or add --keep-sessions if it is "
                      "idle." % (e.session_id[:8], e.name or "unnamed", tilde(e.cwd)))
-    in_old = [e for e in s.live if any(under(c, s.old) for c in (e.cwd, os.path.realpath(e.cwd)))]
+    in_old = [e for e in s.live if any(under(s.place(c), s.old) for c in (e.cwd, os.path.realpath(e.cwd)))]
     if in_old:
         s.keep_links.append((s.old, s.new, sorted(set(e.session_id for e in in_old))))
     chats = []
@@ -958,7 +1130,7 @@ def survey_sessions(s, keep_sessions):
             s.keep_links.append((old_folder, new_folder, sorted(set(used))))
     s.chats = chats
     for old_folder, new_folder in s.done_chats:     # moved by a run that stopped before it left the link
-        used = [e.session_id for e in s.live if under(e.cwd, s.old) and not real_dir(old_folder)
+        used = [e.session_id for e in s.live if under(s.place(e.cwd), s.old) and not real_dir(old_folder)
                 and (encode(e.cwd) == os.path.basename(old_folder)
                      or os.path.isfile(os.path.join(new_folder, e.session_id + ".jsonl")))]
         if used:
@@ -1186,7 +1358,7 @@ def survey_yours(s):
         hooks = os.path.join(repo, ".git", "hooks")
         for name in listdir(hooks):
             path = os.path.join(hooks, name)
-            if is_link(path) and under(os.path.normpath(readlink(path)), s.old):
+            if is_link(path) and under(s.place(readlink(path)), s.old):
                 found.append(tilde(path) + " (a link)")
     if found:
         s.yours.append("Change the old path yourself in: %s." % ", ".join(found))
@@ -1200,7 +1372,7 @@ def survey_yours(s):
     try:
         with open(config, encoding="utf-8") as fh:
             projects = json.load(fh).get("projects") or {}
-        kept = [p for p, v in projects.items() if under(p, s.old) and isinstance(v, dict)
+        kept = [p for p, v in projects.items() if under(s.place(p), s.old) and isinstance(v, dict)
                 and (v.get("mcpServers") or v.get("allowedTools"))]
     except (OSError, ValueError, AttributeError):
         kept = []
@@ -1223,12 +1395,15 @@ def survey_yours(s):
 
 def survey(old_arg, new_arg, keep_sessions=False, want_lines=False):
     """Everything a rename of `old_arg` to `new_arg` (a name or a path) would do, and every reason to refuse."""
-    old = canonical(old_arg)
+    typed = canonical(old_arg)
+    old = typed if is_link(typed) else spelled(typed)       # a link at OLD does not say how the folder was spelled
     if not (os.sep in new_arg or new_arg.startswith("~") or new_arg in (".", "..")):
         new = os.path.join(os.path.dirname(old), new_arg)
     else:
         new = canonical(new_arg)
-    s = Survey(old, new)
+    if not same_entry(new, old):                            # else only the case differs, which check_paths refuses
+        new = spelled(new)
+    s = Survey(old, new, typed)
     s.records = records()
     if ON_WINDOWS:
         s.refuse("orch rename does not run on Windows yet; rename by hand.")
@@ -1238,6 +1413,7 @@ def survey(old_arg, new_arg, keep_sessions=False, want_lines=False):
         if s.disk is None or not s.new_name or old == new:
             return s
         survey_repos(s)
+        check_spelling(s)
         survey_tasks(s)
         if s.by_hand:
             check_same_project(s)
@@ -1817,7 +1993,7 @@ def clean(out=print):
                 out("Claude's session files cannot be read; the links of earlier renames stay.")
             return
         for (path, target), (folders, ids) in sorted(links.items()):
-            if any(e.session_id in ids or any(under(e.cwd, f) for f in folders) for e in live):
+            if any(e.session_id in ids or any(under(fold(e.cwd), fold(f)) for f in folders) for e in live):
                 continue
             remove_link(path)
             out("Removed the link %s -> %s; no session needs it." % (tilde(path), tilde(target)))

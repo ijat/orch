@@ -280,6 +280,24 @@ class Refusals(Base):
         os.makedirs(os.environ["ORCH_CLAUDE_HOME"])
         self.refused(os.path.join(self.projects, "box"), "crate", "holds Claude's folder")
 
+    def test_a_folder_inside_orchs_data_or_claudes_chats(self):
+        shop = self.project()
+        folder = self.chat(shop)
+        write(os.path.join(self.data, "docs", "shop", ".home"), shop + "\n")
+        os.makedirs(os.path.join(self.data, "other"))
+        for old, new, where in (
+                (os.path.join(self.tasks, "shop"), "store", "orch's tasks"),
+                (os.path.join(self.tasks, "shop", "login"), "logout", "orch's tasks"),
+                (os.path.join(self.data, "docs", "shop"), "store", "docs store"),
+                (os.path.join(self.data, "other"), "store", "orch's data"),
+                (folder, "store", "chat folders"),
+                (shop, os.path.join(self.tasks, "store"), "orch's tasks"),
+                (shop, os.path.join(self.claude, "projects", "store"), "chat folders")):
+            with self.subTest(old=old, new=new):
+                self.refused(old, new, where, "name the project folder itself")
+        own = self.repo("..", ".claude", "helper", message="helper")        # a real project in Claude's folder
+        self.assertEqual(self.survey(own, "store").refusals, [])
+
     def test_reserved_name(self):
         shop = self.project()
         self.refused(shop, "lessons", "reserved")
@@ -380,6 +398,108 @@ class Refusals(Base):
         self.assertNotIn("--apply", out)
 
 
+class Spelling(Base):
+    """The disk finds a folder also under another case or accent encoding; the text of the records does not."""
+
+    def setUp(self):
+        super().setUp()
+        if not os.path.exists(self.projects.replace("Projects", "projects")):
+            self.skipTest("this disk tells upper and lower case apart")
+        self.store = os.path.join(self.projects, "store")
+
+    def test_a_wrong_case_name_or_parent_does_what_the_right_one_does(self):
+        for old, new in (("Projects/Shop", "store"), ("projects/shop", "store"), ("PROJECTS/SHOP", "projects/store")):
+            with self.subTest(old=old, new=new):
+                self.doCleanups()
+                self.setUp()
+                shop = self.project(notes="see ~/Projects/shop/src\n")
+                chat = self.chat(shop)
+                new = os.path.join(self.home, new) if "/" in new else new
+                code, out, _ = self.run_cli(os.path.join(self.home, old), new, "--apply")
+                self.assertEqual(code, 0, out)
+                self.assertIn("Tasks: 1 in store", out)
+                self.assertIn("- repo: %s\n" % self.store, read(os.path.join(self.tasks, "store", "login", "status.md")))
+                self.assertEqual(read(os.path.join(self.tasks, "store", "login", "notes.md")), "see ~/Projects/store/src\n")
+                self.assertFalse(os.path.lexists(chat))
+                self.assertIn("store", os.listdir(self.projects))
+                self.assertIn("Nothing left to do.", self.run_cli(shop, "store")[1])
+                self.assertEqual(self.run_cli(os.path.join(self.projects, "Store"), "shop", "--apply")[0], 0)
+                self.assertEqual(os.listdir(self.projects), ["shop"])
+
+    def test_a_working_role_and_a_live_session_refuse_in_every_spelling(self):
+        shop = self.project(state="implementing", row="in_progress", driver=OTHER)
+        self.session(os.getpid(), OTHER, shop)
+        for old in (shop, os.path.join(self.projects, "Shop"), os.path.join(self.home, "projects", "SHOP")):
+            self.refused(old, "store", "working on shop/login", "Another Claude session")
+        # the record and the registry in other letters than the disk
+        self.task("shop", "login", os.path.join(self.projects, "Shop"), state="implementing", row="in_progress",
+                  driver=OTHER)
+        self.session(os.getpid(), OTHER, os.path.join(self.projects, "SHOP", "src"))
+        self.refused(shop, "store", "working on shop/login", "Another Claude session")
+
+    def test_only_the_case_stays_refused(self):
+        shop = self.project()
+        self.refused(shop, "Shop", "Only the case")
+        self.refused(os.path.join(self.projects, "SHOP"), "Shop", "Only the case")
+        self.refused(os.path.join(self.home, "projects", "shop"), shop, "the same")
+
+    def test_the_case_changed_by_hand_goes_on_through_a_third_name(self):
+        shop, big = self.project(), os.path.join(self.projects, "Shop")
+        os.rename(shop, big)
+        self.refused(shop, "Shop", "already called Shop", "third name")
+        self.refused(big, "store", "records spell this folder ~/Projects/shop")
+        third = os.path.join(self.projects, "third")
+        os.rename(big, third)
+        for old, new in ((shop, "third"), (third, "Shop")):
+            code, out, _ = self.run_cli(old, new, "--apply")
+            self.assertEqual(code, 0, out)
+        self.assertEqual([n for n in os.listdir(self.tasks) if n != "ACTIVE.md"], ["Shop"])
+
+    def test_by_hand_the_recorded_spelling_counts(self):
+        shop = self.project()
+        os.rename(shop, self.store)
+        self.refused(os.path.join(self.projects, "Shop"), "store", "spell the old folder ~/Projects/shop;")
+        os.symlink(self.store, os.path.join(self.projects, "Shop"))
+        self.refused(os.path.join(self.projects, "Shop"), "store", "spell the old folder ~/Projects/shop;")
+        self.assertEqual(self.survey(shop, "store").refusals, [])
+
+    def test_a_stopped_run_is_not_called_finished_in_another_spelling(self):
+        shop = self.repo("shop")
+        steps = [rename.STEPS[0], ("stop", mock.Mock(side_effect=Stop))]
+        with mock.patch.object(rename, "STEPS", steps), self.assertRaises(Stop):
+            self.run_cli(shop, "store", "--apply")
+        self.refused(os.path.join(self.projects, "Shop"), "store", "use that spelling")
+        self.assertEqual(self.run_cli(shop, "Store", "--apply")[0], 0)
+        self.assertEqual(os.listdir(self.projects), ["store"])
+
+    def test_a_task_folder_that_differs_only_in_case(self):
+        shop = self.repo("Shop")
+        self.folder("shop", self.root_of(shop))
+        self.task("shop", "login", shop)
+        self.refused(shop, "store", "task folder is called shop")
+
+    def test_an_accent_typed_in_its_other_encoding(self):
+        self.project("caf\u00e9")
+        if not os.path.exists(os.path.join(self.projects, "cafe\u0301")):
+            self.skipTest("this disk tells the encodings apart")
+        s = self.survey(os.path.join(self.projects, "cafe\u0301"), "store")
+        self.assertEqual((s.old_name, s.refusals, len(s.tasks)), ("caf\u00e9", [], 1))
+        self.refused(os.path.join(self.projects, "caf\u00e9"), "cafe\u0301", "Only the case or the accent")
+
+    def test_a_worktree_git_recorded_in_other_letters(self):
+        shop = self.project()
+        git(shop, "worktree", "add", "-q", os.path.join(self.home, "projects", "SHOP", "wt"))
+        code, out, _ = self.run_cli(shop, "store", "--apply")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Worktrees: 1 of 1 work", out)
+
+    def test_a_link_is_not_followed_and_a_link_beside_it_not_taken(self):
+        shop = self.project()
+        os.symlink(shop, os.path.join(self.projects, "a-link"))
+        self.assertEqual(self.survey(os.path.join(self.projects, "SHOP"), "store").old, shop)
+        self.refused(os.path.join(self.projects, "A-link"), "store", "is a link to")
+
+
 class Folders(Base):
     def test_namesake_elsewhere_is_left(self):
         shop = self.project()
@@ -390,6 +510,69 @@ class Folders(Base):
         self.task(name, "pay", other)
         s = self.survey(shop, "store")
         self.assertEqual([m.old_name for m in s.tasks], ["shop"])
+
+    def test_a_clone_that_shares_the_task_folder_refuses_with_its_path(self):
+        shop = self.project()
+        clone = os.path.join(self.projects, "old", "shop")
+        git(self.projects, "clone", "-q", shop, clone)
+        self.refused(clone, "store", "another clone", "~/Projects/shop,")
+        self.assertEqual(self.survey(shop, "store").refusals, [])       # all tasks are its own
+        self.task("shop", "pay", clone)
+        self.refused(shop, "store", "another clone", "~/Projects/old/shop,")
+        wt = os.path.join(self.tmp, "wt")
+        git(clone, "worktree", "add", "-q", wt)
+        self.task("shop", "pay", wt)                                    # recorded by its worktree
+        self.refused(shop, "store", "another clone", "~/Projects/old/shop,")
+        os.makedirs(os.path.join(self.tmp, "else"))                     # the task folder keeps its name: no harm
+        self.assertEqual(self.survey(shop, os.path.join(self.tmp, "else", "shop")).refusals, [])
+
+    def test_a_merge_into_another_clones_task_folder_refuses(self):
+        shop = self.project()
+        clone = os.path.join(self.projects, "old", "store")
+        git(self.projects, "clone", "-q", shop, clone)
+        self.folder("store", self.root_of(shop))
+        self.task("store", "pay", clone)
+        self.refused(shop, "store", "Task folder store", "~/Projects/old/store,")
+
+    def test_other_recorded_paths_do_not_refuse(self):
+        shop = self.project()
+        self.task("shop", "gone", os.path.join(self.tmp, "gone", "shop"))
+        self.task("shop", "cart", self.repo("cart", message="cart"))
+        self.task("shop", "namesake", self.repo("else", "shop", message="other"))
+        fork = os.path.join(self.projects, "fork")
+        git(self.projects, "clone", "-q", shop, fork)
+        self.task("shop", "fork", fork)
+        tree = os.path.join(self.tmp, "trees", "shop")
+        git(shop, "worktree", "add", "-q", tree)
+        self.task("shop", "tree", tree)
+        self.assertEqual(self.survey(shop, "store").refusals, [])
+
+    def test_a_docs_entry_of_another_clone_refuses(self):
+        shop = self.repo("shop")
+        clone = os.path.join(self.projects, "old", "shop")
+        git(self.projects, "clone", "-q", shop, clone)
+        write(os.path.join(self.data, "docs", "shop", ".home"), shop + "\n")
+        for repo in (shop, clone):
+            os.symlink(os.path.join(self.data, "docs", "shop"), os.path.join(repo, ".agent"))
+        self.refused(clone, "store", "Docs entry shop belongs to another checkout, ~/Projects/shop.")
+        self.assertEqual(self.survey(shop, "store").refusals, [])
+
+    def test_a_chat_folder_two_projects_share_stays(self):
+        self.project()
+        flat, deep = self.repo("a-b"), self.repo("a", "b", message="deep")
+        folder = self.chat(flat)
+        write(os.path.join(folder, CALLER + ".jsonl"), json.dumps({"cwd": deep}) + "\n")
+        for repo in (flat, deep):
+            s = self.survey(repo, "store")
+            self.assertEqual((s.refusals, s.chats, [c[0] for c in s.left_chats]), ([], [], [folder]))
+
+    def test_a_task_folder_under_another_name_is_said(self):
+        shop = self.project()
+        os.rename(os.path.join(self.tasks, "shop"), os.path.join(self.tasks, "till"))
+        self.assertIn("till holds tasks", "\n".join(self.survey(shop, "store").notes))
+        clone = os.path.join(self.projects, "fork")                     # it never had tasks; those are shop's
+        git(self.projects, "clone", "-q", shop, clone)
+        self.assertEqual(self.survey(clone, "store").notes, [])
 
     def test_three_folders_with_one_path_keep_their_endings(self):
         shop = self.project()
