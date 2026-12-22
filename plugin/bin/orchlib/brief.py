@@ -698,9 +698,12 @@ def earlier_work(c, steps, role, head, elsewhere, decisions):
         decided = reader.decisions(files, before, c.slug, own_ms, skip=skip) if decisions else []
         if not bugs and not decided:
             return None
+        project = os.path.basename(repo_dir)
+        ref = "map/%s/<slug>[/<mNN-name>]/<id>" % project
+        if shlex.quote(project) != project:     # a space in the folder name: the role's shell needs the id as one word
+            ref = sq(ref)
         intro = ("From older tasks of this project. The plan above wins. Check that your change does not bring one of these "
-                 "back; if a line changes what you do, run `%s cite map/%s/<slug>[/<mNN-name>]/<id> --for \"<what>\" --as %s`."
-                 % (head, os.path.basename(repo_dir), role))
+                 "back; if a line changes what you do, run `%s cite %s --for \"<what>\" --as %s`." % (head, ref, role))
         lines = [tm.bug_line(b) for b in bugs]
         lines += ["- %s %s (%s)" % (d["id"], d["title"], d["ref"]) for d in decided]
         while lines:                # over the limit, lines go from the end: decisions first, then the last bugs

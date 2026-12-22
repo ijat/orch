@@ -10,6 +10,7 @@ import math
 import os
 import posixpath
 import re
+import shlex
 import statistics
 import time
 from collections import Counter
@@ -32,10 +33,11 @@ CMD_BUG_CAP, CMD_DECISION_CAP, CMD_TASKS = 12, 6, 5  # `orch map files`
 SUMMARY_CHARS = 150
 FEW_FILES = 3                                        # a step this narrow ties the decisions it cites to its files
 RENAME_HOPS = 10
-MILESTONE_RE = re.compile(r"^m(\d+)-")
+MILESTONE_RE = re.compile(r"^m(\d+)([a-z]?)-")           # `m02-x`, or a part of a split one, `m10a-x`
+MILESTONE_LABEL_RE = re.compile(r"^m(\d+)([a-z]?)(?:-|$)")  # that folder name, or its short label `m10a`
 FOLDER_HEX_RE = re.compile(r"-[0-9a-f]{4}$")          # a second folder of one repo name: `<name>-<4 hex>`
-MAP_ID_RE = re.compile(r"^map/([A-Za-z0-9][A-Za-z0-9._\-]*)/([A-Za-z0-9][A-Za-z0-9._\-]*)(?:/(m\d+(?:-[\w.\-]+)?))?"
-                       r"(?:/([FSD]\d+))?$")
+MAP_ID_RE = re.compile(r"^map/([^./\\\x00-\x20][^/\\\x00-\x1f]*)/([A-Za-z0-9][A-Za-z0-9._\-]*)"   # a project may hold a space
+                       r"(?:/(m\d+[a-z]?(?:-[\w.\-]+)?))?(?:/([FSD]\d+))?$")
 RANK = {"critical": 4, "blocker": 3, "high": 3, "should-fix": 2, "medium": 2, "nit": 1, "low": 1}
 MINOR = ("nit", "low")
 REVIEW_FILES = (("review.md", False), ("security-review.md", True))
@@ -345,29 +347,52 @@ def _in_folder(folder, ident):
     return os.path.isfile(path) and fd.parse(path, security, lenient_heads=True).get(ident) is not None
 
 
+def _ref_in(root, folder_name, slug, milestone, ident):
+    """The full id when `folder_name` has that task (and milestone, and finding), else None."""
+    task_dir = os.path.join(root, folder_name, slug)
+    if not os.path.isfile(os.path.join(task_dir, "status.md")):
+        return None
+    folder, name = task_dir, None
+    if milestone:
+        hits = [d for d in dashboard.real_dirs(task_dir) if MILESTONE_RE.match(d)
+                and (d == milestone or d.split("-", 1)[0] == milestone)]
+        if len(hits) != 1:
+            return None
+        name = hits[0]
+        folder = os.path.join(task_dir, name)
+    if ident and not _in_folder(folder, ident):
+        return None
+    return "/".join(p for p in ("map", folder_name, slug, name, ident) if p)
+
+
+def _same_checkout(root, project):
+    """The other tasks folders with a task on a checkout that a task of `project` uses too."""
+    keys = {}
+    for folder_name, _, task_dir in dashboard.task_dirs(root):
+        repo = status_repo(task_dir)
+        if repo and os.path.isabs(repo):
+            keys.setdefault(folder_name, set()).add(_key(repo))
+    mine = keys.get(project, set())
+    return sorted(name for name, found in keys.items() if name != project and found & mine)
+
+
 def map_ref(ref, root):
     """`map/<project>/<slug>[/<mNN-name>][/<id>]` checked against the files, in its full form. A task that is not in
-    `<project>` is looked for in the other folders of that name. Raises for anything that does not exist."""
+    `<project>` is looked for in the other folders of that name, then of that checkout: a brief lists those under its
+    own project. Raises for anything that does not exist."""
     m = MAP_ID_RE.match(ref or "")
     if not m:
         raise OrchError("a map id is map/<project>/<slug>[/<mNN-name>][/<id>] (id: F<n>, S<n> or D<n>), got %r" % ref, 1)
     project, slug, milestone, ident = m.groups()
-    others = [p for p in family(root, project) if p != project]
-    for folder_name in [project] + others:
-        task_dir = os.path.join(root, folder_name, slug)
-        if not os.path.isfile(os.path.join(task_dir, "status.md")):
-            continue
-        folder, name = task_dir, None
-        if milestone:
-            hits = [d for d in dashboard.real_dirs(task_dir) if MILESTONE_RE.match(d)
-                    and (d == milestone or d.split("-", 1)[0] == milestone)]
-            if len(hits) != 1:
-                continue
-            name = hits[0]
-            folder = os.path.join(task_dir, name)
-        if ident and not _in_folder(folder, ident):
-            continue
-        return "/".join(p for p in ("map", folder_name, slug, name, ident) if p)
+    names = [project] + [p for p in family(root, project) if p != project]
+    for folder_name in names:
+        full = _ref_in(root, folder_name, slug, milestone, ident)
+        if full:
+            return full
+    for folder_name in _same_checkout(root, project):
+        full = _ref_in(root, folder_name, slug, milestone, ident)
+        if full:
+            return full
     raise OrchError("%s: no such task or finding in the record" % ref, 1)
 
 
@@ -393,6 +418,14 @@ def status_repo(task_dir):
 
 def _key(path):
     return os.path.normcase(os.path.realpath(path))
+
+
+def milestone_order(value):
+    """The sort key of a milestone number, folder name or label: by number, the one without a letter first."""
+    if isinstance(value, int):
+        return value * 27
+    number, letter = MILESTONE_LABEL_RE.match(value).groups()
+    return int(number) * 27 + (ord(letter) - ord("a") + 1 if letter else 0)
 
 
 class Source(object):
@@ -476,7 +509,7 @@ class Reader(object):
 
     def sources(self, before=None, own_slug=None, own_ms=None):
         """The folders D3 allows: finished, not abandoned tasks that ended before `before` (epoch; None: all), and, of
-        the asker's own program (`own_slug` in this tasks folder), the milestones below `own_ms`."""
+        the asker's own program (`own_slug` in this tasks folder), the milestones before `own_ms` (a number or a label)."""
         out = []
         for slug, task_dir, own_folder, repo, worktree in self.tasks():
             own = own_folder and slug == own_slug
@@ -501,10 +534,10 @@ class Reader(object):
                     out.append(Source(slug, task_dir, "", 0, end, repos, worktrees))
                 for name in dashboard.real_dirs(task_dir):
                     m = MILESTONE_RE.match(name)
-                    if not m or (own and int(m.group(1)) >= own_ms):
+                    if not m or (own and milestone_order(name) >= milestone_order(own_ms)):
                         continue
-                    out.append(Source(slug, os.path.join(task_dir, name), name.split("-", 1)[0], int(m.group(1)), end,
-                                      repos, worktrees))
+                    out.append(Source(slug, os.path.join(task_dir, name), name.split("-", 1)[0], milestone_order(name),
+                                      end, repos, worktrees))
             except Exception:
                 continue
         return out
@@ -680,15 +713,38 @@ def day(end):
     return time.strftime("%Y-%m-%d", time.gmtime(end)) if end else "date unknown"
 
 
-MENTION_RE = re.compile(r"(?:(?<![\w/.\-])|(?<=orch-data/tasks/)|(?<=orchestrations/))([A-Za-z0-9._\-]+)/"
-                        r"([A-Za-z0-9._\-]*[A-Za-z0-9_\-])")
+MENTION_START = r"(?:(?<![\w/.\-])(?:map/)?|(?<=orch-data/tasks/)|(?<=orchestrations/))"
+SLUG_PART = r"([A-Za-z0-9._\-]*[A-Za-z0-9_\-])"
+MENTION_RE = re.compile(MENTION_START + r"([A-Za-z0-9._\-]+)/" + SLUG_PART)
+PLAIN_NAME_RE = re.compile(r"[A-Za-z0-9._\-]+")
+
+
+class Names(object):
+    """How a text may write the tasks of `dirs` (dashboard.task_dirs): `<project>/<slug>`, with or without `map/` before
+    it; a folder with a 4-hex suffix also by its name without it. A project folder that MENTION_RE cannot read (a space
+    in it) is searched for letter by letter."""
+
+    def __init__(self, dirs):
+        self.known = dict(((p, s), (p, s)) for p, s, _ in dirs)
+        for p, s, _ in dirs:
+            self.known.setdefault((FOLDER_HEX_RE.sub("", p), s), (p, s))
+        odd = set(p for p, _ in self.known if not PLAIN_NAME_RE.fullmatch(p))
+        self.odd = [(p, re.compile(MENTION_START + "(" + re.escape(p) + ")/" + SLUG_PART)) for p in sorted(odd)]
+
+    def mentioned(self, text):
+        """{(project folder, slug)} of the tasks `text` writes."""
+        hits = [m.groups() for m in MENTION_RE.finditer(text)]
+        for project, pattern in self.odd:
+            if project in text:
+                hits.extend(m.groups() for m in pattern.finditer(text))
+        return set(self.known[h] for h in hits if h in self.known)
 
 
 class Task(object):
     """One task folder of any project, with what search and its page need. Each part is read once, when first asked."""
 
-    def __init__(self, project, slug, path):
-        self.project, self.slug, self.path = project, slug, path
+    def __init__(self, project, slug, path, names):
+        self.project, self.slug, self.path, self.names = project, slug, path, names
         self._memo = {}
 
     @property
@@ -826,11 +882,11 @@ class Task(object):
         return self._once("steps", make)
 
     def mentions(self):
-        """{(project, slug)} this task's plans, roadmap and notes write as `<project>/<slug>`."""
+        """{(project, slug)} of the tasks this task's plans, roadmap and notes write."""
         def make():
             texts = [self.roadmap()] + [plan.text for _, _, plan in self.plans()]
             texts += [_read(os.path.join(folder, "notes.md")) for _, folder in self.folders()]
-            return set(m.groups() for text in texts for m in MENTION_RE.finditer(text))
+            return set(name for text in texts for name in self.names.mentioned(text))
         return self._once("mentions", make)
 
 
@@ -839,7 +895,9 @@ class Index(object):
 
     def __init__(self, root):
         self.root = root
-        self.tasks = [Task(p, slug, path) for p, slug, path in dashboard.task_dirs(root)]
+        dirs = dashboard.task_dirs(root)
+        self.names = Names(dirs)
+        self.tasks = [Task(p, slug, path, self.names) for p, slug, path in dirs]
         self.by_name = dict(((t.project, t.slug), t) for t in self.tasks)
         self.writing = set()                            # the pages a running build writes
         self._moved = {}
@@ -1158,7 +1216,7 @@ def private_names(task_dir):
             if not (item.startswith("lesson:") and parts[0] == "global"):
                 found.add(parts[0])
     dirs = dashboard.task_dirs(orch_root())
-    known = set((project, slug) for project, slug, _ in dirs)
+    names = Names(dirs)
     folders = [task_dir] + [os.path.join(task_dir, n) for n in dashboard.real_dirs(task_dir) if MILESTONE_RE.match(n)]
     for folder in folders:
         briefs = os.path.join(folder, "briefs")
@@ -1166,7 +1224,7 @@ def private_names(task_dir):
         if os.path.isdir(briefs):
             paths += [os.path.join(briefs, n) for n in sorted(os.listdir(briefs)) if n.endswith(".md")]
         for path in paths:
-            found.update(m.group(1) for m in MENTION_RE.finditer(_read_all(path)) if m.groups() in known)
+            found.update(project for project, _ in names.mentioned(_read_all(path)))
     repo = status_repo(task_dir)
     mine = set([own])
     if repo and os.path.isabs(repo):
@@ -1306,7 +1364,7 @@ def cmd_search(ns):
         titles = [t for n, t in sorted(titles, key=lambda x: -x[0]) if n][:2]
         if titles:
             print("  decisions: %s" % "; ".join(titles))
-        print("  open: orch map show %s" % task.name)
+        print("  open: orch map show %s" % shlex.quote(task.name))
         shown.append(task.name)
     for _, (lid, lesson), _ in lessons:
         print("lesson %s: %s" % (lid, one_line(lesson.title)))
@@ -1320,11 +1378,26 @@ def cmd_search(ns):
     return 0
 
 
+def _named_task(index, root, name):
+    """The task `name` means: `<project>/<slug>`, or any map id (`map/<project>/<slug>[/<mNN>][/<id>]`, or without
+    `map/`), read as `orch cite` reads it. None when there is none."""
+    parts = name.split("/")
+    if len(parts) == 2 and tuple(parts) in index.by_name:
+        return index.by_name[tuple(parts)]
+    for ref in ([name] if name.startswith("map/") else []) + ["map/" + name]:
+        try:
+            full = map_ref(ref, root).split("/")
+        except OrchError:
+            continue
+        return index.by_name.get((full[1], full[2]))
+    return None
+
+
 def cmd_show(ns):
     mine = current_task(ns)
-    parts = ns.name.split("/")
-    index = Index(orch_root())
-    task = index.by_name.get(tuple(parts)) if len(parts) == 2 else None
+    root = orch_root()
+    index = Index(root)
+    task = _named_task(index, root, ns.name)
     if task is None:
         raise OrchError("no task %r: `orch map show` takes <project>/<slug>, as `orch map search` prints it" % ns.name, 1)
     print(page(index, task))
@@ -1476,7 +1549,7 @@ def _repeats(index, hinted):
                 continue
             out["later"] += 1
             matches = [(src.ref, other.id)
-                       for src in reader.sources(_started(task), task.slug, int(label[1:]) if label else None)
+                       for src in reader.sources(_started(task), task.slug, label or None)
                        for other in older(src)
                        if other.cls == f.cls and any(present_path(p, reader.moved) in paths
                                                      for p in repo_paths(other.file, src.repos, src.worktrees))]
@@ -1512,7 +1585,7 @@ def usage_report(index, since):
         task = index.by_name.get(tuple(name.split("/", 1)))
         if task is None:
             continue
-        named = set("%s/%s" % m.groups() for _, _, plan in task.plans() for m in MENTION_RE.finditer(plan.text))
+        named = set("%s/%s" % n for _, _, plan in task.plans() for n in index.names.mentioned(plan.text))
         if named & tasks - {name}:
             used.append({"task": name, "names": sorted(named & tasks - {name})})
     cites = []
@@ -1549,10 +1622,11 @@ def cmd_usage(ns):
     print("searches: %d, by %d tasks" % (s["count"], s["tasks"]))
     print("plans that name a task their search showed: %d" % len(r["plans_using_a_search"]))
     for row in r["plans_using_a_search"]:
-        print("  %s: %s" % (row["task"], ", ".join(row["names"])))
+        print("  %s names %s" % (shlex.quote(row["task"]), " ".join(shlex.quote(n) for n in row["names"])))
     print("citations of older work: %d" % len(r["citations"]))
     for c in r["citations"]:
-        print("  %s %s %s %s: %s" % (c["date"], c["task"], c["role"] or "no role", c["ref"], one_line(c["for"], 200)))
+        print("  %s %s %s %s \u2014 %s" % (c["date"], shlex.quote(c["task"]), c["role"] or "no role", shlex.quote(c["ref"]),
+                                          one_line(c["for"], 200)))
     print("findings with a class in tasks that had hints: %d; same class and file as an older one: %d "
           "(shown in the task's briefs: %d, not shown: %d)" % (p["later"], p["shown"] + p["not_shown"], p["shown"], p["not_shown"]))
     print("limits: %s" % r["limits"])

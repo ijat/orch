@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -611,6 +612,111 @@ class TestBuild(MapBase):
             tm.build_project(d, self.fail)
         self.assertEqual(self.pages(), {})
 
+
+class TestIds(MapBase):
+    """Every id orch prints, pasted into a shell, is read back by `orch cite` and `orch map show`, and counts when a plan
+    writes it: a project with a space, one with a 4-hex ending, a part of a split milestone."""
+
+    def record_of_ids(self):
+        self.task("asker", ended=None, repo_name="tea pot")
+        self.task("kettle", ended=2, repo_name="tea pot")
+        self.review("kettle", ("F1", "blocker", "src/a.py", "lid falls off"), repo_name="tea pot")
+        self.task("mug", ended=3, repo_name="mugtree-0e2f")                        # the same checkout, another name
+        self.review("mug", ("F1", "nit", "src/a.py", "lid is loose"), repo_name="mugtree-0e2f")
+        urn = self.task("urn", ended=4, repo_name="tea pot")
+        for name, fid in (("m10-handle", "F2"), ("m10a-lid", "F3")):
+            self.put(os.path.join(urn, name), "plan.md", "# Plan: %s\n\n## Summary\n\nsteamer\n" % name)
+            self.put(os.path.join(urn, name), "review.md",
+                     "### %s \u2014 lid of %s\n- severity: should-fix\n- file: src/a.py\n" % (fid, name))
+        self.plan(self.tdir("tea pot", "asker"), "Plan: asker", steps=[("pour", "src/a.py")])
+        return urn
+
+    def show(self, name):
+        return self.ok("map", "show", name)[0].splitlines()[0]
+
+    def cite(self, ref):
+        self.ok("cite", ref, "--for", "kept", "--as", "implementer", "-t", "tea pot/asker")
+
+    def test_what_a_brief_and_a_search_print_can_be_pasted(self):
+        self.record_of_ids()
+        self.ok("set", "worktree=none", "-t", "tea pot/asker")
+        self.ok("brief", "implement", "1", "-t", "tea pot/asker")
+        briefs = os.path.join(self.tdir("tea pot", "asker"), "briefs")
+        name, = os.listdir(briefs)
+        section = tm.HINT_SECTION_RE.search(self.read(briefs, name).decode("utf-8")).group(0)
+        command = re.search(r"`([^`]* cite [^`]*)`", section).group(1)
+        words = shlex.split(command)
+        template = words[words.index("cite") + 1]
+        self.assertTrue(template.startswith("map/tea pot/"), command)
+        printed = [m.group(1, 2) for m in re.finditer(r"\((\S+) ([FS]\d+)\): ", section)]
+        self.assertEqual(sorted(printed), [("kettle", "F1"), ("urn/m10", "F2"), ("urn/m10a", "F3")])
+        for ref, ident in printed:
+            slug, _, milestone = ref.partition("/")
+            full = (template.replace("<slug>", slug).replace("[/<mNN-name>]", "/" + milestone if milestone else "")
+                    .replace("<id>", ident))
+            self.cite(full)
+            self.assertIn("/" + slug + " ", self.show(full))
+            self.assertIn("/" + slug + " ", self.show(full[len("map/"):]))
+        listed = self.ok("map", "files", "src/a.py", "-t", "tea pot/asker")[0]     # also reads the same checkout
+        self.assertIn("(mug F1)", listed)
+        self.cite("map/tea pot/mug/F1")                                            # a brief names its own project
+        self.assertIn("mugtree-0e2f/mug", self.show("map/tea pot/mug/F1"))
+        out = self.search("lid")
+        opens = [shlex.split(l.split("open: ", 1)[1]) for l in out.splitlines() if "open: orch" in l]
+        self.assertEqual(len(opens), 3, out)
+        for argv in opens:
+            self.assertEqual(argv[:3], ["orch", "map", "show"])
+            self.show(argv[3])
+        for ref in re.findall(r"cited (.*)", self.ok("cite", "map/tea pot/urn/m10a/F3", "--for", "x", "-t", "tea pot/asker")[0]):
+            self.assertEqual(ref, "map/tea pot/urn/m10a-lid/F3")
+            self.cite(ref)
+            self.assertIn("urn", self.show(ref))
+        text = self.ok("map", "usage")[0]
+        refs = [w for l in text.splitlines() if " map/" in l or " 'map/" in l
+                for w in shlex.split(l.split(" \u2014 ")[0]) if w.startswith("map/")]
+        self.assertTrue(len(refs) >= 5, text)
+        for ref in refs:
+            self.cite(ref)
+            self.show(ref)
+
+    def test_every_written_form_counts_as_a_mention(self):
+        self.record_of_ids()
+        names = tm.Names(tm.dashboard.task_dirs(self.root))
+        kettle, mug, urn = ("tea pot", "kettle"), ("mugtree-0e2f", "mug"), ("tea pot", "urn")
+        for text, want in (("like tea pot/kettle.", kettle), ("`map/tea pot/kettle/F1`", kettle),
+                           ("map/tea pot/urn/m10a-lid/F3", urn), ("see mugtree-0e2f/mug", mug), ("map/mugtree-0e2f/mug/F1", mug),
+                           ("as mugtree/mug did", mug), ("(map/mugtree/mug)", mug),
+                           ("~/.claude/orch-data/tasks/tea pot/kettle/plan.md", kettle)):
+            self.assertEqual(names.mentioned(text), {want}, text)
+        for text in ("tea pot/kettles", "xtea pot/kettle", "teapot/kettle", "map/mugtree/mug.md", "src/mugtree/mug"):
+            self.assertEqual(names.mentioned(text), set(), text)
+        self.task("jug", ended=5, repo_name="tea pot-1a2b")                        # a space and a 4-hex ending
+        names = tm.Names(tm.dashboard.task_dirs(self.root))
+        for text in ("map/tea pot-1a2b/jug", "tea pot-1a2b/jug", "as tea pot/jug did"):
+            self.assertEqual(names.mentioned(text), {("tea pot-1a2b", "jug")}, text)
+        for ref in ("map/tea pot-1a2b/jug", "map/tea pot/jug"):
+            self.cite(ref)
+            self.assertIn("tea pot-1a2b/jug", self.show(ref))
+        other = os.path.join(self.projects, "birch")                              # a project on its own checkout
+        os.makedirs(other)
+        self.ok("init", "birch", "asker", "--repo-path", other, "--base", "main", "--mode", "standard", "--request", "x")
+        asker = self.tdir("birch", "asker")
+        self.plan(asker, "Plan: asker, like map/tea pot/kettle and map/mugtree/mug/F1")
+        with mock.patch.dict(os.environ, self.env):
+            self.assertEqual(tm.private_names(asker), ["mugtree", "mugtree-0e2f", "tea pot"])
+
+    def test_a_part_of_a_split_milestone_is_read_in_its_order(self):
+        self.record_of_ids()
+        reader = tm.Reader(os.path.join(self.root, "tea pot"), self.repo)
+        with mock.patch.dict(os.environ, self.env):
+            later = lambda ms: [b["milestone"] for b in reader.bugs(["src/a.py"], None, "urn", ms) if b["slug"] == "urn"]
+            self.assertEqual(later(11), ["m10a", "m10"])                       # newest first
+            self.assertEqual(later("m10a"), ["m10"])                          # the one without a letter comes first
+            self.assertEqual(later(10), [])
+            self.assertEqual([label for label, _ in tm.Index(self.root).by_name[("tea pot", "urn")].folders()],
+                             ["", "m10", "m10a"])
+        self.assertIn("- should-fix, not confirmed fixed (m10a F3): lid of m10a-lid",
+                      self.ok("map", "show", "tea pot/urn")[0].splitlines())
 
 class TestUsage(MapBase):
     """A small invented record whose numbers are known: the asker had two hint lines, both about src/a.py."""
