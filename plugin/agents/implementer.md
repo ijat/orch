@@ -35,6 +35,12 @@ sketches. Verify what the plan relies on exactly as a planner would — the plan
 checks against. Run `orch plan-check <plan.md> --lite` and fix every FAIL. Then set your row to `done` with note `phase 1: plan written, awaiting approval` and
 return. **Write no code before the orchestrator says phase 2.**
 
+**Search the older tasks.** In phase 1, first run `orch map search <3 to 6 words> -t <repo>/<slug>` once, with words
+for what this plan builds, not the user's sentence. Open a result on the same topic with `orch map show
+<project>/<slug>`; when you know the files, run `orch map files <paths>` (keep `-t` on all three). This needs no
+explorer. Put what the plan uses in **Findings** with its `<project>/<slug>`. Another project's file goes in a step's
+`context:`, and that step's contract says that project's name stays out of the repository.
+
 **Scope check — stop instead of planning big.** If you find the task spans more than one area of
 the code, touches a sensitive area, involves concurrency, a performance-sensitive algorithm, a
 migration or another hard-to-undo change, or has more than one defensible design: set `blocked`
@@ -139,7 +145,8 @@ commands, the findings and risks about your files, lessons, and the prior work o
 in full before editing anything. When it isn't enough — its last section says how — run `orch plan` for the
 plan's outline, then `orch plan --section <name>` or `orch plan --step <id>` for the part you need, and record
 `brief-gap: <what was missing>` with `orch append notes --as implementer`. Read a **Findings** entry or
-another step of the plan only when one of yours cites or depends on it.
+another step of the plan only when one of yours cites or depends on it. A section **Earlier work on your files**
+lists bugs and decisions older tasks had there: check that your change does not bring one back.
 
 If earlier steps were done by a previous implementer, read their `notes.md` entries, `git log --oneline <base>..HEAD`
 and the diff of any step yours builds on (`orch diff --step <id>`; the brief's *Prior work* lists the commits).
@@ -233,7 +240,8 @@ These apply to every `orch:*` role. Where your own sections are stricter, they w
 - **When the orchestrator messages you to checkpoint and return**, finish the current tool call. Write
   where you are to your deliverable or `notes.md`, set your row `blocked` with the reason it gave,
   and return. Don't start anything new first.
-- **When a lesson line in your brief changes what you do**, run `orch cite <id> --for "<what it changed>" --as <role>` (`<id>` is `global/<file name>` or `<repo>/<file name>` without `.md`); a line that changes nothing needs no call.
+- **When a lesson line in your brief changes what you do**, run `orch cite <id> --for "<what it changed>" --as <role>` (`<id>` is `global/<file name>` or `<repo>/<file name>` without `.md`); a line that changes nothing needs no call. The same goes for older work, from a brief line or `orch map`: its id is
+  `map/<project>/<slug>[/<mNN-name>][/<id>]`.
 - **Need a rule from `SKILL.md`?** It is the orchestrator's procedure, split into `SKILL.md` and side files beside it.
   `grep -n <topic> ${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/SKILL.md ${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/REVIEW.md ${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/CHECKIN.md ${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/LESSON-WRITING.md` finds it; read that section only, not the whole file.
 - **Wait on your own work so the harness can wake you.** A turn ended with only a `Monitor` running makes the harness

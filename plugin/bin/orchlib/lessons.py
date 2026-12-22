@@ -1023,17 +1023,22 @@ def cmd_cite(ns, extra):
         role = one(ns.as_role, "--as")
         if not flow.ROLE_RE.match(role):
             raise OrchError("bad role %r" % role, 1)
-    find_lesson(ns.lesson)
+    ref = ns.lesson
+    if ref.startswith("map/") and ref.count("/") >= 2:     # a lesson id has one `/`, so `map/<name>` stays a lesson
+        from . import taskmap
+        ref = taskmap.map_ref(ref, orch_root())
+    else:
+        find_lesson(ref)
     task_dir = cli.get_task(ns, infer=True)
     ts = now()
     repo, slug = task_names(task_dir)
     schema = jr.load_schema()
     with TaskLock(task_dir):
         program, auto_ms = flow.program_of(flow.status_or_none(task_dir))
-        pairs = [("ref", "=", ns.lesson), ("for", "=", why), ("role", ":=", json.dumps(role))]
+        pairs = [("ref", "=", ref), ("for", "=", why), ("role", ":=", json.dumps(role))]
         rec, _ = jr.build_record(schema, "cite", pairs, ts, repo, slug, program, auto_ms)
         jr.append(os.path.join(task_dir, "journal.jsonl"), jr.encode(rec))
-    print("cited %s%s" % (ns.lesson, cli.tag(ns)))
+    print("cited %s%s" % (ref, cli.tag(ns)))
     return 0
 
 
@@ -1440,7 +1445,7 @@ def register(add):
     sp.add_argument("--reason", default=None, help="archive: why the lesson goes out of the briefs")
     sp.add_argument("--reads", action="store_true", help="usage: also count Read calls on each file in the transcripts since the tracking date")
 
-    sp = add("cite", cmd_cite, "record that a lesson line changed what you did (a `cite` journal line)")
-    sp.add_argument("lesson", metavar="LESSON_ID", help="global/<name> or <repo>/<name>")
+    sp = add("cite", cmd_cite, "record that a lesson or older-work line changed what you did (a `cite` journal line)")
+    sp.add_argument("lesson", metavar="LESSON_ID", help="global/<name>, <repo>/<name>, or map/<project>/<slug>[/<mNN-name>][/<id>]")
     sp.add_argument("--for", dest="for_text", required=True, help="what the lesson changed, one line")
     sp.add_argument("--as", dest="as_role", default=None, help="your role (recorded in the line)")

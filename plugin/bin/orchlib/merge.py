@@ -881,6 +881,8 @@ def cmd_merge(ns, extra):
             print(line)
         if ctx.wt_note:
             warn_stderr(ctx.wt_note)
+        from . import taskmap  # here: taskmap imports this module
+        taskmap.warn_private(ctx, warn_stderr)
         return 0 if all(c.ok for c in conds) else 2
     require_write_allowed()
     with TaskLock(task_dir):
@@ -889,8 +891,11 @@ def cmd_merge(ns, extra):
         failed = [c for c in conds if not c.ok]
         if failed:
             raise OrchError("merge refused (%d condition%s):\n%s" % (len(failed), "s" if len(failed) != 1 else "", "\n".join(table(failed))), 2)
+        from . import taskmap  # here: taskmap imports this module
+        taskmap.warn_private(ctx, warn_stderr)
         out, warnings = run_merge(ctx, task_dir)
     refresh_index(warn_stderr)
+    taskmap.build_project(task_dir, warn_stderr)
     for line in out:
         print(line)
     for w in warnings:

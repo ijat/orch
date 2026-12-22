@@ -1,11 +1,13 @@
 """orch brief: implement, director, review, security, fix. Real git repos in a temp dir, synthetic plans,
 neutral values only. The review-brief header is checked against the reader `orch journal` really uses."""
+import io
 import json
 import os
 import re
 import shlex
 import sys
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -1214,6 +1216,146 @@ class TestProgramPlanSelection(BriefBase):
         wr(os.path.join(self.d, "m02-sessions", "plan.md"), self.fixture_plan("program_m02.md"))
         _, text = self.brief("implement", "1")
         self.assertIn("### Step 1 — Auth module", text)
+
+
+class TestEarlierWork(BriefBase):
+    """`## Earlier work on your files`: what finished tasks of this project ran into on the step files."""
+
+    TITLE = "Earlier work on your files"
+
+    def setUp(self):
+        BriefBase.setUp(self)
+        self.auth = self.repo + "/src/auth.py"
+
+    def old_task(self, slug, findings=(), decisions="", ended="2026-02-05T10:00Z"):
+        """A merged task of this project; its review written by `orch write review`."""
+        name = "myapp/%s" % slug
+        self.ok("init", "myapp", slug, "--repo-path", self.repo, "--base", "main", "--mode", "standard", "--request", "x")
+        wr(os.path.join(self.tdir("myapp", slug), "plan.md"), "# Plan\n\n## Summary\n\nx\n" + decisions)
+        if findings:
+            body = "\n".join("### %s \u2014 %s\n- severity: should-fix\n- origin: introduced\n- file: %s\n- resolution:\n" % f
+                             for f in findings)
+            with mock.patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(body.encode("utf-8")))):
+                self.ok("write", "review", "-t", name)
+        self.ok("journal", "task_end", "outcome=merged", "--ts", ended, "-t", name)
+        self.ok("set", "task_state=done", "-t", name)
+
+    def earlier(self, text):
+        return sec(text, self.TITLE).split("\n")
+
+    def test_the_section_stands_before_lessons_with_bugs_then_decisions(self):
+        self.old_task("kettle", [("F1", "the lid falls off", self.auth)],
+                      "\n## Decisions\n\n- **D4 One hasher** \u2014 `src/auth.py` owns it, never a second one. Status: decided\n")
+        _, text = self.brief("implement", "1")
+        order = heads(text)
+        self.assertEqual(order.index(self.TITLE) + 1, order.index("Lessons"))
+        lines = self.earlier(text)
+        self.assertEqual(lines[0], "From older tasks of this project. The plan above wins. Check that your change does not "
+                         "bring one of these back; if a line changes what you do, run `%s -t 'myapp/add-login' cite "
+                         "map/myapp/<slug>[/<mNN-name>]/<id> --for \"<what>\" --as implementer`." % CLI)
+        self.assertEqual(lines[1:], ["", "- src/auth.py: should-fix, not confirmed fixed (kettle F1): the lid falls off",
+                                     "- D4 One hasher (kettle)"])
+        _, again = self.brief("implement", "1")
+        self.assertEqual(again, text)
+
+    def test_no_section_when_there_is_nothing_to_show(self):
+        _, bare = self.brief("implement", "1")
+        self.assertNotIn(self.TITLE, bare)
+        self.old_task("mug", [("F1", "handle", self.repo + "/src/other.py")])
+        self.old_task("later", [("F1", "too new", self.auth)], ended="2026-03-05T10:00Z")     # after this task began
+        _, text = self.brief("implement", "1")
+        self.assertEqual(text, bare)
+        self.assertNotIn(self.TITLE, self.brief("review")[1])
+
+    def test_six_bug_lines_and_two_decisions_at_most(self):
+        found = [("F%d" % n, "bug %d" % n, self.auth) for n in range(1, 6)]
+        found += [("F%d" % n, "bug %d" % n, self.repo + "/tests/test_auth.py") for n in range(6, 10)]
+        self.old_task("kettle", found, "\n## Decisions\n\n" + "".join(
+            "- **D%d Rule %d** \u2014 about `src/auth.py`. Status: decided\n" % (n, n) for n in range(1, 5)))
+        lines = self.earlier(self.brief("implement", "1")[1])[2:]
+        bugs = [l for l in lines if l.startswith("- src/") or l.startswith("- tests/")]
+        self.assertEqual(len(bugs), 6)
+        self.assertEqual(len([l for l in bugs if l.startswith("- src/auth.py:")]), 4)
+        self.assertEqual(lines[6:], ["- D4 Rule 4 (kettle)", "- D3 Rule 3 (kettle)"])
+
+    def test_what_the_brief_already_says_is_not_repeated(self):
+        found = [("F%d" % n, "bug %d" % n, self.auth) for n in range(1, 6)]
+        self.old_task("kettle", found, "\n## Decisions\n\n- **D4 One hasher** \u2014 `src/auth.py`. Status: decided\n")
+        extra = os.path.join(self.tmp, "extra.md")
+        wr(extra, "Watch kettle F1 and kettle's D4.\n")
+        section = "\n".join(self.earlier(self.brief("implement", "1", "--extra", extra)[1]))
+        self.assertNotIn("(kettle F1)", section)
+        self.assertNotIn("D4 One hasher", section)
+        self.assertIn("(kettle F5)", section)          # the dropped one made room
+
+    def test_an_earlier_milestone_is_not_taken_for_a_repeat_of_the_commands(self):
+        self.set_field(shape="roadmap", milestone="M2 \u2014 implementing")
+        wr(os.path.join(self.d, "m02-sessions", "plan.md"), self.fixture_plan("program_m02.md"))
+        session = self.repo + "/src/session.py"
+        wr(os.path.join(self.d, "m01-login", "review.md"),
+           "".join("### F%d \u2014 bug %d\n- severity: should-fix\n- file: %s\n\n" % (n, n, session) for n in (1, 2)))
+        for args in (("implement", "1"), ("review",)):
+            text = self.brief(*args)[1]
+            self.assertIn("-t 'myapp/add-login'", text)              # the program's slug stands beside ids in commands
+            section = sec(text, self.TITLE)
+            self.assertIn("(add-login/m01 F1)", section, args)
+            self.assertIn("(add-login/m01 F2)", section, args)
+        extra = os.path.join(self.tmp, "extra.md")
+        wr(extra, "M1 F2 is the one to watch.\n")                       # said already, by the milestone's label
+        section = sec(self.brief("implement", "1", "--extra", extra)[1], self.TITLE)
+        self.assertIn("(add-login/m01 F1)", section)
+        self.assertNotIn("(add-login/m01 F2)", section)
+
+    def size(self, text):
+        return len(("## %s\n\n%s" % (self.TITLE, sec(text, self.TITLE))).encode("utf-8"))
+
+    def test_the_section_is_cut_at_its_byte_limit_decisions_first(self):
+        long = "the lid " + "\u00e9" * 200
+        self.old_task("kettle", [("F%d" % n, long, self.auth) for n in range(1, 5)],
+                      "\n## Decisions\n\n- **D4 One hasher** \u2014 `src/auth.py`. Status: decided\n")
+        _, text = self.brief("implement", "1")
+        with mock.patch.object(brief, "EARLIER_MAX_BYTES", 10 ** 6):
+            _, whole = self.brief("implement", "1")
+        kept, every = self.earlier(text), self.earlier(whole)
+        self.assertEqual(len(every[2:]), 5)                    # 4 bugs, then 1 decision
+        self.assertLessEqual(self.size(text), brief.EARLIER_MAX_BYTES)
+        self.assertEqual(kept, every[:len(kept)])              # cut from the end only
+        self.assertTrue(2 < len(kept) < 6, kept)               # the decision went first, and some bugs
+        self.assertGreater(self.size(text) + len(every[len(kept)].encode("utf-8")) + 1, brief.EARLIER_MAX_BYTES)
+
+    def test_a_short_section_is_not_cut(self):
+        self.old_task("kettle", [("F1", "the lid falls off", self.auth)])
+        _, text = self.brief("implement", "1")
+        with mock.patch.object(brief, "EARLIER_MAX_BYTES", 10 ** 6):
+            self.assertEqual(self.brief("implement", "1")[1], text)
+
+    def test_a_review_brief_has_bugs_and_no_decisions(self):
+        self.old_task("kettle", [("F1", "the lid falls off", self.repo + "/src/session.py")],
+                      "\n## Decisions\n\n- **D4 One store** \u2014 `src/session.py`. Status: decided\n")
+        _, text = self.brief("review")
+        lines = self.earlier(text)
+        self.assertIn("--as code-reviewer`.", lines[0])
+        self.assertEqual(lines[1:], ["", "- src/session.py: should-fix, not confirmed fixed (kettle F1): the lid falls off"])
+        self.assertEqual(heads(text).index(self.TITLE) + 1, heads(text).index("Lessons"))
+
+    def test_other_briefs_do_not_change(self):
+        self.put_plan(self.plan_text.replace("- sketch: none", "- sketch: none\n- visual: the page looks right"))
+        wr(os.path.join(self.d, "review.md"), "# Code review\n\n## Findings\n\n### F1 \u2014 x\n- severity: should-fix\n"
+           "- file: %s:3\n- what: y\n" % self.auth)
+        wr(os.path.join(self.tmp, "why.md"), "the plan is wrong\n")
+        kinds = (("director", "1"), ("security",), ("fix", "1", "--findings", "F1"),
+                 ("revise", "--extra", os.path.join(self.tmp, "why.md")), ("plan-review",))
+        before = [self.brief(*args)[1] for args in kinds]
+        self.old_task("kettle", [("F1", "the lid falls off", self.auth)])
+        self.assertEqual([self.brief(*args)[1] for args in kinds], before)
+
+    def test_an_error_in_the_map_leaves_a_brief_without_the_section(self):
+        _, bare = self.brief("implement", "1")
+        self.old_task("kettle", [("F1", "the lid falls off", self.auth)])
+        with mock.patch.object(brief.tm.Reader, "bugs", side_effect=RuntimeError("boom")):
+            _, text = self.brief("implement", "1")
+        self.assertEqual(text, bare)
+        self.assertIn("earlier work left out: RuntimeError: boom", self.last_err)
 
 
 class TestReviewBrief(BriefBase):

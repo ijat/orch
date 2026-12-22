@@ -70,6 +70,14 @@ the plan gate (scratch dir or `orch:executor`, never product code) and put the r
 If the probe needs the user's environment or is too long for planning, make it step 0 with a hard
 stop: no later step starts until it passes.
 
+**Search the older tasks.** Your first command after the checkpoint, once:
+`orch map search <3 to 6 words> -t <repo>/<slug>`, with words for what this plan builds (for a milestone, that
+milestone's topic), not the user's sentence. Open a result on the same topic with `orch map show <project>/<slug>`;
+when you know the files, run `orch map files <paths>`. Keep `-t` on all three, so the merge can warn about names you
+were shown. This is one file's own lookup, so it needs no explorer. Put what the plan uses in **Findings** with its
+`<project>/<slug>`. Another project's file goes in a step's `context:`, and that step's contract says that project's
+name stays out of the repository.
+
 **Size the repo first:** `git -C <repo> ls-files | wc -l`. At ≥ 100,000 tracked files, fill the Summary's
 `checkout: sparse: <dirs>` with every directory the steps edit, build or test in (a missing dir costs a
 `sparse-checkout add` mid-step; an extra one costs only disk), and `scope:` with the subsystem(s) where

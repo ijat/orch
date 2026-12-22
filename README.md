@@ -190,13 +190,15 @@ flowchart TD
   their files, risks and how to verify. Large or risky plans get a second look from a plan reviewer before
   they reach you.
 - 🔨 **Implementers.** Each one gets a brief with only what its steps need, works in the worktree, commits each
-  step, and stops to ask when the plan turns out to be wrong. It doesn't work around it.
+  step, and stops to ask when the plan turns out to be wrong. It doesn't work around it. A brief also lists the bugs
+  and decisions earlier tasks of the project had on those files.
 - 🔍 **Reviewers.** Rate each finding as a blocker, should-fix or nit. Blockers and should-fix go back as one
   batch, and the same reviewer checks the fix. Review rounds are capped. Small nits go to a follow-up list
   instead of holding up the merge.
 - 🔒 **Merge.** `orch merge` checks every condition in code (review passed at this commit, checks passed,
   security rule met, your branch clean) and refuses if one fails. Then it merges with `--no-ff`. It never
-  pushes. While project agents are on it also needs a clear clash check (`--clash-check <id>`).
+  pushes. While project agents are on it also needs a clear clash check (`--clash-check <id>`). It warns when the
+  branch adds the name of another project that the task was shown.
 
 ## 🙋 When it asks you
 
@@ -237,14 +239,16 @@ Everything orch keeps is under `~/.claude/orch-data/`. Each task has its own fol
   notes.md       working notes, measurements
   questions.md   questions waiting for you, and your answers
   journal.jsonl  every decision with its reason
+  map.md         one linked page about the finished task (see `orch map`)
   retro.md       what went well and what didn't
   briefs/        what each agent was given
   artifacts/     screenshots, builds and other large outputs (see `orch prune`)
 ```
 
-Beside the task folders, each repo keeps its lessons and a `follow-ups.md` of the findings that didn't hold up a merge.
+Beside the task folders, each repo keeps its lessons, a `follow-ups.md` of the findings that didn't hold up a merge,
+and a `map.md` that links its tasks.
 `~/.claude/orch-data/sessions/` holds one small JSON file per terminal session (readable by you only), and
-`logs/prune.jsonl` lists what `orch prune` erased.
+`logs/prune.jsonl` lists what `orch prune` erased, and `logs/map.jsonl` what `orch map` showed.
 
 Set `ORCH_DATA` to move everything, or `ORCH_DIR` to move only the tasks.
 
@@ -260,6 +264,11 @@ The plugin's own CLI does the bookkeeping, one call per change:
   every other file goes. Before it deletes anything it checks the path, links and mount points, and it refuses on any
   doubt. Once a day, at a session start, orch also erases the artifacts of tasks merged more than 30 days ago in the same
   way (`orch setting set artifact_autoprune off` stops that).
+- **Older tasks:** `orch map files <paths>` lists the bugs and decisions earlier tasks had on those files. `orch map
+  search <words>` searches the tasks and lessons of every project, and `orch map show <project>/<task>` prints one (for
+  example `orch map search teapot lid`, then `orch map show teapot/add-lid`). `orch map build [--all]` writes the
+  `map.md` pages (`orch merge` and `orch end` do it for their project), and `orch map usage [--since DATE] [--json]`
+  counts how often any of this helped. A script reads the files orch already saves; no model writes any of it.
 - **Pacing:** `orch usage`.
 - **Questions:** `orch ask` and `orch answer`.
 - **Merging:** `orch merge`.

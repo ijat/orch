@@ -720,6 +720,8 @@ def cmd_end(ns, extra):
         cli.append_log(task_dir, cli.log_line(ts, "orchestrator", "task ended: %s" % outcome))
     if changed:
         refresh_index(warn_stderr)
+    from . import taskmap  # here: taskmap imports this module
+    taskmap.build_project(task_dir, warn_stderr)
     marked = cli.fresh_mark("%s/%s" % (repo, slug), "ended")
     for line in digest(task_dir, outcome, rounds, final if status is not None else "no status.md"):
         print(line)
