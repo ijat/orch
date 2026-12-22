@@ -1,19 +1,28 @@
-"""orch map: what earlier tasks ran into on a file, read each time from the task files (review.md, security-review.md,
-plan.md, status.md, journal.jsonl). Nothing is stored and nothing is written. One Reader is one command's view: the
-briefs and `orch map files` share its selection rules, so they cannot disagree. Python 3.9, standard library only."""
+"""orch map: what earlier tasks ran into on a file, a search over the older tasks of every project, and one page per
+task, read each time from the task files (review.md, security-review.md, plan.md, roadmap.md, notes.md, status.md,
+journal.jsonl, lessons/). Nothing is stored; `files` and `search` add one line to the map.jsonl log. One Reader is one
+command's view of a project: the briefs and `orch map files` share its selection rules, so they cannot disagree. One
+Index is the view of every project, for search and the pages. Python 3.9, standard library only."""
+import json
+import math
 import os
 import posixpath
 import re
 import time
+from collections import Counter
+from urllib.parse import quote
 
 from . import cli
 from . import dashboard
 from . import findings as fd
+from . import flow
+from . import lessons as ls
 from . import merge
 from . import plan as pl
 from . import prune
 from . import status as st
-from .paths import OrchError, expanduser, status_repo_path, user_home
+from .paths import OrchError, expanduser, logs_dir, now, orch_root, status_repo_path, task_names, tilde, user_home
+from .paths import writes_allowed
 
 BUG_CAP, PER_FILE, DECISION_CAP = 6, 4, 2            # a brief's share
 CMD_BUG_CAP, CMD_DECISION_CAP, CMD_TASKS = 12, 6, 5  # `orch map files`
@@ -27,6 +36,12 @@ MAP_ID_RE = re.compile(r"^map/([A-Za-z0-9][A-Za-z0-9._\-]*)/([A-Za-z0-9][A-Za-z0
 RANK = {"critical": 4, "blocker": 3, "high": 3, "should-fix": 2, "medium": 2, "nit": 1, "low": 1}
 MINOR = ("nit", "low")
 REVIEW_FILES = (("review.md", False), ("security-review.md", True))
+SEARCH_TASKS, SEARCH_LESSONS = 8, 3                   # what `orch map search` prints
+PAGE_LINES = 120                                      # a task page
+PAGE_STEPS, PAGE_DECISIONS, PAGE_NAMED = 25, 20, 10
+LINK_TASKS, LINK_FILES, COMMON_SHARE = 8, 3, 0.25     # linked by file: newest, names shown, a file too common to link
+PRIVATE_LINE = ("Names of other projects are private: never put one in a file of this repository, a test or a commit "
+                "message.")
 
 
 # -- paths ---------------------------------------------------------------------------------------
@@ -293,7 +308,7 @@ def names_file(text, rel):
 
 def decision_title(entry, did):
     """The title of a `- **D<n> Title** — …` or `### D<n> — Title` entry; with none, its first sentence."""
-    lead = r"^(?:-|###)\s+(?:\*\*\s*)?%s(?!\d)\s*(?:\([^)]*\))?\s*[\u2014\u2013:.\-]*\s*" % did
+    lead = r"^(?:-|###)\s+(?:\*\*\s*)?%s(?!\d)['\u2032]*\s*(?:\([^)]*\))?\s*[\u2014\u2013:.\-]*\s*" % did
     flat = " ".join(entry.split())
     bold = re.match(r"^-\s+\*\*(.*?)\*\*", flat)
     title = ""
@@ -377,6 +392,7 @@ class Source(object):
 
     def __init__(self, slug, folder, label, ms, end, repos, worktrees):
         self.slug, self.folder, self.label, self.ms, self.end = slug, folder, label, ms, end
+        self.project = os.path.basename(os.path.dirname(os.path.dirname(folder) if label else folder))
         self.repos, self.worktrees = repos, worktrees
 
     @property
@@ -517,7 +533,7 @@ class Reader(object):
                             continue
                         resolved = f.resolution and not fd.PLACEHOLDER_RE.match(f.resolution)
                         found.append((src.order + (-RANK.get(f.severity, 0), f.number, -src.ms, src.slug), {
-                            "file": file, "severity": f.severity or "severity-unknown",
+                            "project": src.project, "file": file, "severity": f.severity or "severity-unknown",
                             "fixed": bool(f.state == "closed" or resolved), "slug": src.slug, "milestone": src.label,
                             "ref": src.ref, "id": f.id, "summary": one_line(f.summary)}))
                 except Exception:
@@ -590,14 +606,15 @@ class Reader(object):
                     text = re.sub(r"^%s(?!\d)\s*(?:\([^)]*\))?\s*[\u2014\u2013:.\-]*\s*" % did, "", text, flags=re.I)
                     number = int(did[1:])
                     found.append(((0 if named else 1,) + src.order + (-src.ms, -number, src.slug), {
-                        "file": file, "id": did, "slug": src.slug, "milestone": src.label, "ref": src.ref,
+                        "project": src.project, "file": file, "id": did, "slug": src.slug, "milestone": src.label,
+                        "ref": src.ref,
                         "title": decision_title(entries[-1], did), "text": one_line(text)}))
             except Exception:
                 continue
         return [d for _, d in sorted(found, key=lambda x: x[0]) if not (skip and skip(d))][:cap]
 
     def tasks_naming(self, files, before=None, own_slug=None, cap=CMD_TASKS):
-        """[(slug, end)] of the newest finished tasks whose plan names one of `files` (a step's `files:` or `context:`,
+        """[(project, slug, end)] of the newest finished tasks whose plan names one of `files` (a step's `files:` or `context:`,
         or the full path anywhere in the plan)."""
         files = list(files)
         if not files:
@@ -615,10 +632,10 @@ class Reader(object):
                     continue
                 if any(re.search(r"(?<![\w.\-])" + re.escape(a) + r"(?![\w/\-]|\.\w)", plan.text) for a in wanted) or any(
                         self._match(self._step_paths(src, step), files) for step in plan.binding_blocks()):
-                    hits[task_dir] = (src.slug, src.end)
+                    hits[task_dir] = (src.project, src.slug, src.end)
             except Exception:
                 continue
-        return sorted(hits.values(), key=lambda h: (-h[1], h[0]))[:cap]
+        return sorted(hits.values(), key=lambda h: (-h[2], h[1]))[:cap]
 
 
 def bugs_for(repo_dir, repo_path, files, before, own_slug=None, own_ms=None):
@@ -640,7 +657,460 @@ def decision_line(dec):
     return "- %s: %s (%s): %s" % (dec["file"], dec["id"], dec["ref"], dec["text"])
 
 
+# -- every project -------------------------------------------------------------------------------
+
+def _read(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return ""
+
+
+def day(end):
+    return time.strftime("%Y-%m-%d", time.gmtime(end)) if end else "date unknown"
+
+
+MENTION_RE = re.compile(r"(?:(?<![\w/.\-])|(?<=orch-data/tasks/)|(?<=orchestrations/))([A-Za-z0-9._\-]+)/"
+                        r"([A-Za-z0-9._\-]*[A-Za-z0-9_\-])")
+
+
+class Task(object):
+    """One task folder of any project, with what search and its page need. Each part is read once, when first asked."""
+
+    def __init__(self, project, slug, path):
+        self.project, self.slug, self.path = project, slug, path
+        self._memo = {}
+
+    @property
+    def name(self):
+        return "%s/%s" % (self.project, self.slug)
+
+    def _once(self, key, make):
+        if key not in self._memo:
+            self._memo[key] = make()
+        return self._memo[key]
+
+    def facts(self):
+        """(state word, end epoch or None, finished)."""
+        def make():
+            facts = prune.task_facts(self.project, self.slug, self.path)
+            closed = prune._journal_end(self.path)
+            state = facts["state"]
+            finished = state in prune.finished_states()
+            if finished and closed and closed[0] == "abandoned":
+                state = "abandoned"
+            return state, facts["end"], finished
+        return self._once("facts", make)
+
+    def repo(self):
+        return self._once("repo", lambda: status_repo(self.path))
+
+    def key(self):
+        """The task's checkout as a comparable path, or None."""
+        repo = self.repo()
+        return _key(repo) if repo and os.path.isabs(repo) else None
+
+    def folders(self):
+        """[(label, folder)]: the task folder itself (label ""), then its milestones in order."""
+        def make():
+            out = [("", self.path)]
+            for name in dashboard.real_dirs(self.path):
+                if MILESTONE_RE.match(name):
+                    out.append((name.split("-", 1)[0], os.path.join(self.path, name)))
+            return out
+        return self._once("folders", make)
+
+    def plans(self):
+        """[(label, folder, Plan)] of every plan.md that can be read."""
+        def make():
+            out = []
+            for label, folder in self.folders():
+                path = os.path.join(folder, "plan.md")
+                try:
+                    if os.path.isfile(path):
+                        out.append((label, folder, pl.parse_file(path)))
+                except Exception:
+                    continue
+            return out
+        return self._once("plans", make)
+
+    def roadmap(self):
+        return self._once("roadmap", lambda: _read(os.path.join(self.path, "roadmap.md")))
+
+    def request(self):
+        def make():
+            for rec in flow.read_journal(self.path):
+                if flow.kind_of(rec) == "task_start" and isinstance(rec.get("request"), str):
+                    return rec["request"]
+            return ""
+        return self._once("request", make)
+
+    def title(self):
+        """The roadmap's or plan's own title when it says more than the slug, else the request."""
+        def make():
+            texts = [self.roadmap()] + [plan.text for _, _, plan in self.plans()[:1]]
+            for text in texts:
+                m = re.search(r"^#[ \t]+(.*)$", text, re.M)
+                title = re.sub(r"^(?:plan|roadmap)\s*[:\u2014\u2013-]\s*", "", m.group(1).strip(), flags=re.I) if m else ""
+                if title and title.lower() != self.slug.lower() and not title.startswith("<"):
+                    return one_line(title, 100)
+            return one_line(self.request(), 100) or self.slug
+        return self._once("title", make)
+
+    def findings(self):
+        """[(label, Finding)] of every review file, disputed ones included."""
+        def make():
+            out = []
+            for label, folder in self.folders():
+                for name, security in REVIEW_FILES:
+                    path = os.path.join(folder, name)
+                    try:
+                        if os.path.isfile(path):
+                            out.extend((label, f) for f in fd.parse(path, security).findings)
+                    except Exception:
+                        continue
+            return out
+        return self._once("findings", make)
+
+    def decisions(self):
+        """[(label, id, title)], each id of a plan once, under its latest text."""
+        def make():
+            from . import views  # here: views imports brief, which imports this module
+            out = []
+            for label, _, plan in self.plans():
+                latest = {}
+                try:
+                    for _, did, text in views.decision_entries(plan):
+                        latest[did] = text
+                except Exception:
+                    continue
+                out.extend((label, did, decision_title(text, did)) for did, text in latest.items())
+            return out
+        return self._once("decisions", make)
+
+    def roots(self):
+        repo = self.repo()
+        repos = [repo, os.path.realpath(repo)] if repo and os.path.isabs(repo) else []
+        value = re.search(r"^- worktree:[ \t]*(.*)$", _read(os.path.join(self.path, "status.md")), re.M)
+        tree = st.clean_value("worktree", value.group(1)).value if value else ""
+        return repos, [tree, os.path.realpath(tree)] if os.path.isabs(tree) else []
+
+    def steps(self):
+        """[(label, Step, [repo paths of its `files:`], [of its `context:`])] of every plan."""
+        def make():
+            repos, trees = self.roots()
+            out = []
+            for label, _, plan in self.plans():
+                try:
+                    for step in plan.binding_blocks():
+                        named = []
+                        for field in ("files", "context"):
+                            found = []
+                            for line in (step.field_text(field) or "").split("\n"):
+                                found.extend(p for p in repo_paths(line, repos, trees) if p not in found)
+                            named.append(found)
+                        out.append((label, step, named[0], named[1]))
+                except Exception:
+                    continue
+            return out
+        return self._once("steps", make)
+
+    def mentions(self):
+        """{(project, slug)} this task's plans, roadmap and notes write as `<project>/<slug>`."""
+        def make():
+            texts = [self.roadmap()] + [plan.text for _, _, plan in self.plans()]
+            texts += [_read(os.path.join(folder, "notes.md")) for _, folder in self.folders()]
+            return set(m.groups() for text in texts for m in MENTION_RE.finditer(text))
+        return self._once("mentions", make)
+
+
+class Index(object):
+    """Every task of every project under the tasks root."""
+
+    def __init__(self, root):
+        self.root = root
+        self.tasks = [Task(p, slug, path) for p, slug, path in dashboard.task_dirs(root)]
+        self.by_name = dict(((t.project, t.slug), t) for t in self.tasks)
+        self._moved = {}
+
+    def moved(self, repo):
+        if repo not in self._moved:
+            self._moved[repo] = renames(repo)
+        return self._moved[repo]
+
+    def project(self, task):
+        """The tasks of `task`'s project: its tasks folder, and any other with the same checkout."""
+        key = task.key()
+        return [t for t in self.tasks if t.project == task.project or (key and t.key() == key)]
+
+    def files_of(self, task, repo):
+        """The files the task's plans name, under their present names."""
+        moved = self.moved(repo)
+        return set(present_path(p, moved) for _, _, files, context in task.steps() for p in files + context)
+
+    def links(self, task):
+        """([(other task, [shared files])], [(other task, how)]): the newest LINK_TASKS of the project that share a file,
+        files that over COMMON_SHARE of its tasks name left out; and every task of any project named here or naming it."""
+        others = self.project(task)
+        repo = task.repo()
+        files = dict((t.name, self.files_of(t, repo)) for t in others)
+        count = Counter(f for t in others for f in files[t.name])
+        limit = COMMON_SHARE * len([t for t in others if files[t.name]])
+        mine = set(f for f in files.get(task.name, ()) if count[f] <= limit)
+        shared = [(t, sorted(mine & files[t.name])) for t in others if t is not task and mine & files[t.name]]
+        shared.sort(key=lambda x: (-(x[0].facts()[1] or 0), x[0].name))
+        named = []
+        for t in self.tasks:
+            if t is task:
+                continue
+            here, there = (t.project, t.slug) in task.mentions(), (task.project, task.slug) in t.mentions()
+            if here or there:
+                named.append((t, "named here" if here and not there else "names this task" if there and not here
+                              else "each names the other"))
+        named.sort(key=lambda x: (-(x[0].facts()[1] or 0), x[0].name))
+        return shared[:LINK_TASKS], named
+
+
+# -- a task page ---------------------------------------------------------------------------------
+
+def _link(label, base, target):
+    rel = os.path.relpath(target, base).replace(os.sep, "/")
+    return "[%s](%s)" % (label, quote(rel, safe="/.-_~"))
+
+
+def _task_link(task, base):
+    """A link to a task's page; a task still running has none, so to its status."""
+    page = "map.md" if task.facts()[2] else "status.md"
+    return _link(task.name, base, os.path.join(task.path, page))
+
+
+def _capped(lines, limit):
+    if len(lines) <= limit:
+        return lines
+    return lines[:limit - 1] + ["- \u2026 %d more lines in the record" % (len(lines) - limit + 1)]
+
+
+def _bug_lines(index, task):
+    moved = index.moved(task.repo())
+    repos, trees = task.roots()
+    files = {}
+    for label, f in task.findings():
+        if f.state == "disputed":
+            continue
+        paths = repo_paths(f.file, repos, trees)
+        file = present_path(paths[0], moved) if paths else "(no file)"
+        resolved = f.resolution and not fd.PLACEHOLDER_RE.match(f.resolution)
+        fixed = "fixed" if f.state == "closed" or resolved else "not confirmed fixed"
+        files.setdefault(file, []).append((-RANK.get(f.severity, 0), "- %s, %s (%s%s): %s" % (
+            f.severity or "severity-unknown", fixed, label + " " if label else "", f.id, one_line(f.summary))))
+    out = []
+    for file, rows in sorted(files.items(), key=lambda x: (min(r[0] for r in x[1]), x[0])):
+        out.append("### %s" % one_line(file, 200))
+        out.extend(line for _, line in sorted(rows, key=lambda r: r[0]))
+    return out
+
+
+def page(index, task):
+    """The page of one task as text, at most PAGE_LINES lines; links are relative to the task folder."""
+    state, end, _ = task.facts()
+    steps = []
+    for label, step, files, _ in task.steps():
+        more = " (+%d more)" % (len(files) - 4) if len(files) > 4 else ""
+        tail = " \u2014 %s%s" % (", ".join("`%s`" % f for f in files[:4]), more) if files else ""
+        steps.append("- %s%s. %s%s" % (label + " " if label else "", step.id, one_line(step.title, 100), tail))
+    decisions = ["- %s%s %s" % (label + " " if label else "", did, title) for label, did, title in task.decisions()]
+    shared, named = index.links(task)
+    linked = []
+    for other, files in shared:
+        more = " (+%d more)" % (len(files) - LINK_FILES) if len(files) > LINK_FILES else ""
+        linked.append("- %s \u2014 shares %s%s" % (_task_link(other, task.path), ", ".join(files[:LINK_FILES]), more))
+    linked += _capped(["- %s \u2014 %s" % (_task_link(other, task.path), how) for other, how in named], PAGE_NAMED)
+    record = []
+    for label, folder in task.folders():
+        for name in ("roadmap.md", "plan.md", "review.md", "security-review.md"):
+            if os.path.isfile(os.path.join(folder, name)):
+                record.append("- " + _link("%s/%s" % (label, name) if label else name, task.path, os.path.join(folder, name)))
+
+    head = ["# %s \u2014 %s" % (task.name, task.title()), "",
+            "- outcome: %s, %s" % (state, day(end)), "- folder: %s" % tilde(task.path)]
+
+    def block(title, lines):
+        return ["", "## " + title, ""] + lines if lines else []
+
+    top = block("Request", [one_line(task.request(), 600)] if task.request() else [])
+    top += block("Steps", _capped(steps, PAGE_STEPS)) + block("Decisions", _capped(decisions, PAGE_DECISIONS))
+    bottom = block("Linked tasks", linked) + block("Record", _capped(record, 10))
+    room = PAGE_LINES - len(head) - len(top) - len(bottom) - 3
+    bugs = _bug_lines(index, task)
+    return "\n".join(head + top + block("Bugs by file", _capped(bugs, max(room, 5))) + bottom)
+
+
+# -- search --------------------------------------------------------------------------------------
+
+WORD_RE = re.compile(r"[a-z][a-z0-9-]{2,}")
+
+
+def words(text):
+    """The words of 3 letters or more, lower case, a plural `s` dropped."""
+    return [w[:-1] if w.endswith("s") and len(w) > 3 else w for w in WORD_RE.findall((text or "").lower())]
+
+
+def rank(docs, query):
+    """[(score, doc, [matched query words])], best first. `docs` are (doc, titles, body, rest) texts: a title word
+    weighs most, a rarer word more, and matching more of the query ranks higher (BM25-like)."""
+    counted = [(d, Counter(words(a)), Counter(words(b)), Counter(words(c))) for d, a, b, c in docs]
+    seen = Counter()
+    for _, a, b, c in counted:
+        seen.update(set(a) | set(b) | set(c))
+    out = []
+    for doc, a, b, c in counted:
+        score, hits = 0.0, []
+        length = sum(b.values()) + sum(c.values()) + 50
+        for w in query:
+            tf = 5 * a[w] + 1.5 * b[w] + c[w]
+            if tf:
+                score += (math.log(1 + len(counted) / (1.0 + seen[w])) * tf * 2.2
+                          / (tf + 1.2 * (0.25 + 0.75 * length / 1500)))
+                hits.append(w)
+        if hits:
+            out.append((score * len(hits) / len(query), doc, hits))
+    return out
+
+
+def task_texts(task):
+    """(titles, goal-and-summary, decisions-and-findings) of one task, its milestones included."""
+    titles = [task.slug.replace("-", " ")]
+    body = [task.request()]
+    rest = [f.summary for _, f in task.findings()]
+    for label, folder in task.folders():
+        if label:
+            titles.append(os.path.basename(folder).replace("-", " "))
+    roadmap = task.roadmap()
+    documents = [plan for _, _, plan in task.plans()]
+    if roadmap:
+        titles += re.findall(r"^#{2,3}[ \t]+(M\d+\b.*)$", roadmap, re.M)
+        documents.append(pl.parse_plan(roadmap))
+    for plan in documents:
+        m = re.search(r"^#[ \t]+.*$", plan.text, re.M)
+        titles.append(m.group(0) if m else "")
+        for name in ("goal", "summary"):
+            sec = plan.find(name)
+            if sec:
+                body.append(plan.body(sec))
+        rest.extend(plan.body(sec) for sec in plan.decision_sections())
+    titles.extend(step.title for _, step, _, _ in task.steps())
+    return " ".join(titles), "\n".join(body), "\n".join(rest)
+
+
+def search_tasks(index, query, without=None):
+    docs = []
+    for task in index.tasks:
+        if task.path == without:
+            continue
+        try:
+            docs.append((task,) + task_texts(task))
+        except Exception:
+            continue
+    found = rank(docs, query)
+    return sorted(found, key=lambda x: (-x[0], -(x[1].facts()[1] or 0), x[1].name))[:SEARCH_TASKS]
+
+
+def search_lessons(root, query):
+    """The open lessons of every project and the global scope, by title and summary."""
+    docs = []
+    for label, scope, folder in ls.scope_roots(root):
+        try:
+            for lesson in ls.open_lessons(folder, scope):
+                docs.append((("%s/%s" % (label, lesson.name), lesson), lesson.title or "", lesson.get("summary") or "", ""))
+        except Exception:
+            continue
+    return sorted(rank(docs, query), key=lambda x: (-x[0], x[1][0]))[:SEARCH_LESSONS]
+
+
 # -- orch map ------------------------------------------------------------------------------------
+
+def log_path():
+    return os.path.join(prune._scoped("logs", logs_dir), "map.jsonl")
+
+
+def log_use(task, verb, query, shown):
+    """One line in map.jsonl: what was asked and which tasks and lessons were shown. Never fails the command."""
+    if not writes_allowed():
+        return
+    try:
+        line = json.dumps({"ts": now(), "task": task, "verb": verb, "query": query, "shown": shown}, sort_keys=True)
+        path = log_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd_ = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+        try:
+            os.write(fd_, (line + "\n").encode("utf-8"))
+        finally:
+            os.close(fd_)
+    except (OSError, ValueError, OrchError):
+        pass
+
+
+def current_task(ns):
+    """The task asking: -t, else the one the cwd and session settle, else None."""
+    if getattr(ns, "task_sub", None) or ns.task:
+        return cli.get_task(ns)
+    try:
+        return cli.get_task(ns, infer=True)
+    except OrchError:
+        return None
+
+
+def cmd_search(ns):
+    spelled = {}                                        # folded word -> as the user typed it
+    for typed in re.findall(r"[A-Za-z][A-Za-z0-9-]{2,}", " ".join(ns.words)):
+        spelled.setdefault(words(typed)[0], typed.lower())
+    query = list(spelled)
+    if not query:
+        raise OrchError("map search needs a word of 3 letters or more", 1)
+    mine = current_task(ns)
+    root = orch_root()
+    index = Index(root)
+    without = next((t.path for t in index.tasks if mine and _key(t.path) == _key(mine)), None)
+    tasks = search_tasks(index, query, without)
+    lessons = search_lessons(root, query)
+    shown = []
+    for _, task, hits in tasks:
+        state, end, _ = task.facts()
+        print("%s (%s, %s)" % (task.name, state, day(end)))
+        print("  %s" % task.title())
+        print("  matched: %s" % ", ".join(spelled[w] for w in hits))
+        titles = [(len(set(words(title)) & set(hits)), "%s %s" % (did, title)) for _, did, title in task.decisions()]
+        titles = [t for n, t in sorted(titles, key=lambda x: -x[0]) if n][:2]
+        if titles:
+            print("  decisions: %s" % "; ".join(titles))
+        print("  open: orch map show %s" % task.name)
+        shown.append(task.name)
+    for _, (lid, lesson), _ in lessons:
+        print("lesson %s: %s" % (lid, one_line(lesson.title)))
+        print("  %s" % one_line(lesson.get("summary"), 200))
+        print("  open: %s" % tilde(lesson.path))
+        shown.append("lesson:" + lid)
+    if not shown:
+        print("no task or lesson matches: %s" % ", ".join(spelled.values()))
+    print(PRIVATE_LINE)
+    log_use(None if not mine else "%s/%s" % task_names(mine), "search", ns.words, shown)
+    return 0
+
+
+def cmd_show(ns):
+    parts = ns.name.split("/")
+    index = Index(orch_root())
+    task = index.by_name.get(tuple(parts)) if len(parts) == 2 else None
+    if task is None:
+        raise OrchError("no task %r: `orch map show` takes <project>/<slug>, as `orch map search` prints it" % ns.name, 1)
+    print(page(index, task))
+    print("")
+    print(PRIVATE_LINE)
+    return 0
+
+
+# -- orch map files ------------------------------------------------------------------------------
 
 def cmd_files(ns):
     task_dir = cli.get_task(ns, infer=True)
@@ -666,6 +1136,9 @@ def cmd_files(ns):
     bugs = reader.bugs(files, None, own, own_ms, cap=CMD_BUG_CAP, per_file=CMD_BUG_CAP)
     decisions = reader.decisions(files, None, own, own_ms, cap=CMD_DECISION_CAP)
     tasks = reader.tasks_naming(files, None, own)
+    shown = ["%s/%s/%s" % (x["project"], x["ref"], x["id"]) for x in bugs + decisions]
+    shown += ["%s/%s" % (project, slug) for project, slug, _ in tasks]
+    log_use("%s/%s" % task_names(task_dir), "files", files, shown)
     if cli.tag(ns):
         print("map files%s" % cli.tag(ns))
     if not (bugs or decisions or tasks):
@@ -681,21 +1154,30 @@ def cmd_files(ns):
             print(decision_line(dec))
     if tasks:
         print("finished tasks whose plan names these files:")
-        for slug, end in tasks:
-            day = time.strftime("%Y-%m-%d", time.gmtime(end)) if end else "date unknown"
-            print("- %s (%s)" % (slug, day))
+        for _, slug, end in tasks:
+            print("- %s (%s)" % (slug, day(end)))
     return 0
 
 
+ACTIONS = {"files": cmd_files, "search": cmd_search, "show": cmd_show}
+
+
 def cmd_map(ns, extra):
-    if ns.action == "files":
-        return cmd_files(ns)
-    raise OrchError("map takes an action: files", 1)
+    if ns.action not in ACTIONS:
+        raise OrchError("map takes an action: %s" % ", ".join(ACTIONS), 1)
+    return ACTIONS[ns.action](ns)
 
 
 def register(add):
-    sp = add("map", cmd_map, "what earlier tasks ran into: `map files PATH...` (read-only)")
+    sp = add("map", cmd_map, "older tasks: `map files PATH...`, `map search WORDS...`, `map show PROJECT/SLUG`")
     actions = sp.add_subparsers(dest="action", metavar="ACTION")
-    files = actions.add_parser("files", help="bugs, decisions and finished tasks of these files", allow_abbrev=False)
-    files.add_argument("paths", nargs="+", metavar="PATH", help="relative to the repo, or absolute")
-    files.add_argument("-t", "--task", dest="task_sub", default=cli.argparse.SUPPRESS)
+
+    def action(name, help_text):
+        sub = actions.add_parser(name, help=help_text, allow_abbrev=False)
+        sub.add_argument("-t", "--task", dest="task_sub", default=cli.argparse.SUPPRESS)
+        return sub
+
+    action("files", "bugs, decisions and finished tasks of these files").add_argument(
+        "paths", nargs="+", metavar="PATH", help="relative to the repo, or absolute")
+    action("search", "the tasks and lessons of every project that match").add_argument("words", nargs="*", metavar="WORD")
+    action("show", "the page of one task").add_argument("name", metavar="PROJECT/SLUG")

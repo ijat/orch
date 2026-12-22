@@ -161,6 +161,31 @@ class MapBase(core.Base):
     def ids(self, bugs):
         return [(b["slug"], b["id"]) for b in bugs]
 
+    def record(self):
+        """A digest of the record: everything under the tasks root but the logs."""
+        return [(d, f, core.sha(os.path.join(d, f))) for d, _, files in sorted(os.walk(self.root)) for f in sorted(files)
+                if os.path.basename(d) != ".logs"]
+
+    def logged(self):
+        return json.loads(self.read(self.root, ".logs", "map.jsonl").decode("utf-8").splitlines()[-1])
+
+    def lesson(self, repo_name, title, summary):
+        self.ok("lessons", "add", "--scope", "project", "--repo", repo_name, "--title", title, "--role", "implementer",
+                "--summary", summary, "--lesson", "Do it.", "--quote", "none (observed: test)", "--review-by", "2027-01-01")
+
+    def plan(self, d, title, goal="x", steps=()):
+        text = "# %s\n\n## Summary\n\n%s\n" % (title, goal)
+        if steps:
+            text += "\n## Steps\n" + "".join("\n### Step %d \u2014 %s\n- files: %s\n" % (n + 1, t, f)
+                                             for n, (t, f) in enumerate(steps))
+        self.put(d, "plan.md", text)
+
+    def search(self, *argv):
+        return self.ok("map", "search", *argv)[0]
+
+    def found(self, out):
+        return [l.split(" (")[0] for l in out.splitlines() if l and not l.startswith((" ", "lesson ", "Names", "no "))]
+
     def map_files(self, *paths):
         return self.ok("map", "files", *(list(paths) + ["-t", "teapot/asker"]))[0]
 
@@ -330,7 +355,7 @@ class TestMapFiles(MapBase):
         d = self.task("kettle", ended=4)
         self.put(d, "plan.md", PLAN % {"slug": "kettle"})
         self.review("kettle", ("F1", "blocker", "src/a.py:2", "lid falls off"))
-        before = core.tree_hash(self.root)
+        before = self.record()
         out = self.map_files(os.path.join(self.repo, "src", "a.py"))
         self.assertEqual(out.splitlines(), [
             "bugs reviews found (newest task first):",
@@ -340,7 +365,9 @@ class TestMapFiles(MapBase):
             "- src/a.py: D2 (kettle): Narrow choice \u2014 the handle is bent. Status: decided",
             "finished tasks whose plan names these files:",
             "- kettle (2026-02-04)"])
-        self.assertEqual(core.tree_hash(self.root), before)
+        self.assertEqual(self.record(), before)
+        self.assertEqual(self.logged()["shown"], ["teapot/kettle/F1", "teapot/kettle/D1", "teapot/kettle/D2",
+                                                  "teapot/kettle"])
 
     def test_the_command_is_not_cut_to_four_of_one_file(self):
         self.task("kettle")
@@ -369,6 +396,104 @@ class TestMapFiles(MapBase):
     def test_refusals(self):
         self.assertIn("is not a path inside", self.refuse(1, "map", "files", "/elsewhere/a.py", "-t", "teapot/asker"))
         self.assertIn("map takes an action", self.refuse(1, "map", "-t", "teapot/asker"))
+
+
+class TestSearch(MapBase):
+    def test_a_title_beats_a_body_and_all_words_beat_one(self):
+        self.plan(self.task("body", ended=5), "Plan: body", "the kettle whistle, once")
+        self.plan(self.task("titled", ended=4), "Plan: A kettle whistle")
+        self.plan(self.task("half", ended=6), "Plan: A kettle lid")
+        out = self.search("kettle", "whistles")
+        self.assertEqual(self.found(out), ["teapot/titled", "teapot/body", "teapot/half"])
+        self.assertIn("teapot/titled (done, 2026-02-04)\n  A kettle whistle\n  matched: kettle, whistles\n", out)
+        self.assertIn("  open: orch map show teapot/titled\n", out)
+        self.assertEqual(out.splitlines()[-1], tm.PRIVATE_LINE)
+
+    def test_another_project_a_milestone_title_a_decision_and_lessons_are_found(self):
+        d = self.task("mug", repo_name="mugtree", state="abandoned", outcome="abandoned")
+        self.plan(os.path.join(d, "m02-glaze"), "Plan: M2 cobalt glazing")
+        self.put(d, "roadmap.md", "# Roadmap: mug\n\n## Decisions\n\n- **D1 Glaze oven** \u2014 hot.\n")
+        self.put(os.path.join(d, "m02-glaze"), "plan.md", "# Plan: M2 cobalt glazing\n\n## Decisions\n\n"
+                 "- **D2 Glaze colour** \u2014 cobalt. Status: decided\n")
+        self.lesson("mugtree", "Glaze dries slowly", "Wait a day before firing a cobalt glaze.")
+        out = self.search("cobalt glaze")
+        self.assertIn("mugtree/mug (abandoned, 2026-02-01)\n", out)
+        self.assertIn("  decisions: D2 Glaze colour\n", out)
+        self.assertRegex(out, r"lesson mugtree/\d{4}-\d\d-\d\d-glaze-dries-slowly: Glaze dries slowly\n  Wait a day")
+
+    def test_at_most_eight_tasks_and_three_lessons(self):
+        for n in range(1, 11):
+            self.task("kettle-%02d" % n, ended=n)
+        for n in range(1, 5):
+            self.lesson("teapot", "Kettle rule %d" % n, "About the kettle.")
+        out = self.search("kettle")
+        self.assertEqual(len(self.found(out)), 8)
+        self.assertEqual(out.count("\nlesson "), 3)
+
+    def test_the_current_task_is_left_out_and_the_search_is_logged(self):
+        self.plan(self.now, "Plan: kettle")
+        self.plan(self.task("old"), "Plan: kettle")
+        self.assertEqual(self.found(self.search("kettle", "-t", "teapot/asker")), ["teapot/old"])
+        line = self.logged()
+        self.assertEqual((line["task"], line["verb"], line["query"], line["shown"]),
+                         ("teapot/asker", "search", ["kettle"], ["teapot/old"]))
+        self.assertEqual(line["ts"], core.DEFAULT_NOW)
+        self.assertEqual(sorted(self.found(self.search("kettle"))), ["teapot/asker", "teapot/old"])
+        self.assertIsNone(self.logged()["task"])
+
+    def test_no_match_and_no_words(self):
+        self.assertTrue(self.search("saucer").startswith("no task or lesson matches: saucer\n"))
+        for argv in ((), ("an", "of"), ("42",)):
+            self.assertIn("3 letters", self.refuse(1, "map", "search", *argv))
+
+    def test_a_log_that_cannot_be_written_does_not_fail_the_command(self):
+        self.put(self.root, ".logs", "a file where the log folder belongs")
+        self.assertIn("teapot/asker", self.search("asker"))
+
+
+class TestShow(MapBase):
+    def test_the_page_of_a_single_plan_task(self):
+        d = self.task("kettle", ended=4)
+        self.plan(d, "Plan: kettle", steps=[("lid", "src/a.py, src/b.py")])
+        with open(os.path.join(d, "plan.md"), "a", encoding="utf-8") as fh:
+            fh.write("\n## Decisions\n\n- **D1 Pot shape** \u2014 round. Status: decided\n")
+        self.review("kettle", ("F1", "nit", "src/b.py:2", "small"), ("F2", "blocker", "src/a.py:2", "lid falls off"))
+        for slug in ("spout", "other1", "other2", "other3", "other4", "other5", "other6", "other7"):
+            files = "src/a.py" if slug == "spout" else "lib/%s.py" % slug
+            self.plan(self.task(slug, ended=2), "Plan: " + slug, steps=[("s", files)])
+        self.plan(self.task("mug", repo_name="mugtree"), "Plan: mug", "as teapot/kettle did")
+        out = self.ok("map", "show", "teapot/kettle")[0]
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "# teapot/kettle \u2014 Brew")
+        self.assertIn("- outcome: done, 2026-02-04", lines)
+        for want in ("## Request", "Brew", "- 1. lid \u2014 `src/a.py`, `src/b.py`", "- D1 Pot shape", "### src/a.py",
+                     "- blocker, not confirmed fixed (F2): lid falls off",
+                     "- [teapot/spout](../spout/map.md) \u2014 shares src/a.py",
+                     "- [mugtree/mug](../../mugtree/mug/map.md) \u2014 names this task",
+                     "- [plan.md](plan.md)", "- [review.md](review.md)"):
+            self.assertIn(want, lines)
+        self.assertLess(lines.index("### src/a.py"), lines.index("### src/b.py"))       # the blocker's file first
+        self.assertEqual(lines[-1], tm.PRIVATE_LINE)
+
+    def test_the_page_of_a_program_and_its_length(self):
+        d = self.task("kettle", ended=None)
+        self.put(d, "roadmap.md", "# Roadmap: A kettle in two parts\n")
+        for n, part in ((1, "lid"), (2, "handle")):
+            folder = os.path.join(d, "m%02d-%s" % (n, part))
+            self.plan(folder, "Plan: " + part, steps=[("make the %s" % part, "src/%s.py" % part)] * 30)
+            self.put(folder, "review.md", "".join("### F%d \u2014 bug %d\n- severity: nit\n- file: src/%s%d.py\n\n"
+                                                  % (i, i, part, i) for i in range(1, 60)))
+        lines = self.ok("map", "show", "teapot/kettle")[0].splitlines()
+        self.assertEqual(lines[0], "# teapot/kettle \u2014 A kettle in two parts")
+        self.assertLessEqual(len(lines), 120 + 2)                                       # the page, then the private line
+        for want in ("- m01 1. make the lid \u2014 `src/lid.py`", "## Bugs by file",
+                     "- [m02/plan.md](m02-handle/plan.md)", "- [roadmap.md](roadmap.md)"):
+            self.assertIn(want, lines)
+        self.assertTrue(any("more lines in the record" in l for l in lines))
+
+    def test_an_unknown_task_is_refused(self):
+        for name in ("teapot/saucer", "teapot", "../x", "teapot/asker/x"):
+            self.assertIn("map show", self.refuse(1, "map", "show", name))
 
 
 if __name__ == "__main__":
