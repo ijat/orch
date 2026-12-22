@@ -1048,7 +1048,7 @@ test('drawing: the card is a round border without a background, colored by its w
   await second.ui.unmount()
 })
 
-test('drawing: bullets are one line with a dot, a bold white lead-in, no dimmed body, and a margin under each title', async ($, on) => {
+test('drawing: bullets are one line with a dot, a bold lead-in in the theme\'s text colour, no dimmed body, and a margin under each title', async ($, on) => {
   const b = await boot($, on)
   const { ui, nodes } = await tree($, b, options.source, options.output)
   const dots = nodes.filter(x => x.node.type === 'Text' && plain(x.node) === '•')
@@ -1059,8 +1059,10 @@ test('drawing: bullets are one line with a dot, a bold white lead-in, no dimmed 
     expect(row).toMatchObject({ type: 'Box', props: { flexDirection: 'row' } })
     expect(row?.children).toHaveLength(2)
   }
-  const leads = nodes.filter(x => x.node.type === 'Text' && x.node.props?.bold === true && x.node.props?.color === '#ffffff')
+  const leads = nodes.filter(x => x.node.type === 'Text' && x.node.props?.bold === true && x.node.props?.color === 'text')
   expect(leads.length).toBeGreaterThan(2)
+  // No fixed hex colour on bold text: a light theme would not show it.
+  expect(nodes.filter(x => x.node.props?.bold === true && String(x.node.props?.color ?? '').startsWith('#'))).toEqual([])
   expect(nodes.filter(x => x.node.props?.dimColor !== undefined)).toEqual([])
   // Under every section title, the body box has a margin of one line.
   const titled = nodes.filter(x => x.node.type === 'Text' && x.node.props?.underline === true).map(x => x.parent)

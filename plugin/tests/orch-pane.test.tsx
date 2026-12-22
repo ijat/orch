@@ -10,7 +10,7 @@ import {
   MEMORY_PROMPT, WAKE_TEXT, doctorAutoCount, doctorCouldNot, doctorProblems, doctorUnfixed, memoryStateOf, parseDoctor, acceptable, answerOf, answersArgv, autoPairs, historyRows, isCritical, metaText, nextInQueue, optionNote,
   pageCount, pickCurrent, pickedLabel, staleQuestion, togglePick, isChosen, isMulti, needsHoldRow, openListOf, skipFor,
   COMPACT_TOOL_FULL, COMPACT_WAKE_TEXT, busyReason,
-  FRESH_TOOL_FULL, FRESH_WAKE_TEXT, freshMode, lastTalkAt, freshStepKey, lastUserTexts, seedText, NO_FRESH,
+  FRESH_TOOL_FULL, FRESH_WAKE_TEXT, freshMode, lastTalkAt, freshStepKey, lastUserTexts, seedText, NO_FRESH, replacedList, withReplaced,
   BOUNDARY_CARRY_ON, boundaryWake, freshThreshold, parseFreshDue, freshDueFile, BOUNDARY_NOT_NOW,
   HOLD_TEXT, holdPassThrough, rowTimes, rowsAfter,
   PROMOTE_TEXT, SESSIONS_SHOWN, splitSessions,
@@ -2070,9 +2070,13 @@ function haiku(on: On, reply: (prompt: string) => string | { reason: 'api-error'
 }
 
 // $.store in memory, in insertion order, as the engine keeps it.
+// An `Error` as a stored value makes reading that key fail.
 function memStore(on: On, seed: Record<string, unknown> = {}) {
   const map = new Map<string, unknown>(Object.entries(seed))
-  on('store.get', (_, e) => ({ value: map.get(e.key) }))
+  on('store.get', (_, e) => {
+    const value = map.get(e.key)
+    return value instanceof Error ? { deny: value.message } : { value }
+  })
   on('store.set', (_, e) => {
     map.set(e.key, e.value)
     return { value: undefined }
@@ -5588,6 +5592,126 @@ test('fresh: a resume from the in-session picker (no session.start) is found whe
   await afterStart(clock)
   expect(env.loads).toHaveLength(1)
   expect(env.loads[0]![0]!.text).toContain('(session sess-R, 300K tokens, cache expired)')
+})
+
+// A conversation a fresh start replaced is the user's when they resume it: no swap, button or toast, here or in a new process
+// (the ids are in `$.store`, which `seed` fills as an earlier process left it).
+for (const mode of ['auto', 'suggest']) {
+  test(`fresh on resume (${mode}) of a replaced conversation, cold and big: left as it is, and the debug log says why`, async ($, on) => {
+    const { env, clock, ui, w } = await freshPane($, on, [FRESH_TASK], { settings: { fresh_resume: mode } }, { 'fresh-replaced': ['sess-0', 'sess-A'] })
+    await afterStart(clock)
+    expect(env.loads).toHaveLength(0)
+    expect(await buttonText(ui, 'fresh-start')).toBeUndefined()
+    expect(w.toasts).toEqual([])
+    expect(w.logs.join('\n')).toContain('replaced sess-A before')
+  })
+}
+
+test('fresh: the picker resumes a replaced conversation untouched; another one still swaps', async ($, on) => {
+  const { env, clock, w } = await freshPane($, on, [FRESH_TASK], { tokens: 30000 }, { 'fresh-replaced': ['sess-R'], 'cache:sess-R': NOW - 1, 'cache:sess-S': NOW - 1 })
+  await afterStart(clock)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  env.id = 'sess-R'
+  env.tokens = 300000
+  await $.session.state({ status: 'idle' })
+  await afterStart(clock)
+  expect(env.loads).toHaveLength(0)
+  expect(w.toasts).toEqual([])
+  env.id = 'sess-S'
+  env.tokens = 310000
+  await $.session.state({ status: 'idle' })
+  await afterStart(clock)
+  expect(env.loads).toHaveLength(1)
+  expect(env.loads[0]![0]!.text).toContain('(session sess-S,')
+})
+
+test('fresh: a replaced conversation still swaps when asked for at a checkpoint or by the button', async ($, on) => {
+  const { env, clock } = await freshPane($, on, [FRESH_TASK], {}, { 'fresh-replaced': ['sess-A'] })
+  await afterStart(clock)
+  expect(env.loads).toHaveLength(0)
+  await askFresh($)
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(1)
+})
+
+test('fresh, no task: the button after a turn works in a replaced conversation', async ($, on) => {
+  const { env, clock, ui } = await freshPane($, on, [OTHER], {}, { 'fresh-replaced': ['sess-A'] })
+  await afterStart(clock)
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(0)
+  await ui.press({ key: 'fresh-start' })
+  await clock.settle()
+  expect(env.loads).toHaveLength(1)
+})
+
+test('fresh on resume: a stored list that cannot be read counts as not stored', async ($, on) => {
+  const { env, clock } = await freshPane($, on, [FRESH_TASK], {}, { 'fresh-replaced': new Error('store: unreadable') })
+  await afterStart(clock)
+  expect(env.loads).toHaveLength(1)
+})
+
+// The kit's `session.load` never binds (see freshPane), so what a swap stores is checked on the list's own function.
+test('fresh: the replaced ids are kept newest last, each once, at most 50', () => {
+  const many = Array.from({ length: 50 }, (_, i) => `s${i}`)
+  expect(withReplaced(undefined, 'a')).toEqual(['a'])
+  expect(withReplaced(['a', 'b'], 'a')).toEqual(['b', 'a'])
+  expect(withReplaced(many, 'new')).toEqual([...many.slice(1), 'new'])
+  expect(withReplaced({ junk: true }, 'a')).toEqual(['a'])
+  expect(replacedList(['a', 3, null, 'b'])).toEqual(['a', 'b'])
+})
+
+// -- Esc: what was asked for in a turn the user stopped ------------------------------------------------------
+
+const STOPPED = { reason: 'aborted', isAborted: true }
+
+test('Esc drops a requested fresh start, with one toast; no later turn end runs it', async ($, on) => {
+  const { env, clock, w } = await freshPane($, on, [FRESH_TASK], { settings: { fresh_resume: 'off' } })
+  await askFresh($)
+  await endTurn($, clock, STOPPED)
+  await endTurn($, clock)
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(0)
+  expect(w.toasts).toEqual([expect.stringContaining('Turn stopped: the requested fresh start was cancelled.')])
+})
+
+test('Esc drops a requested compaction, with one toast; no later turn end runs it', async ($, on) => {
+  const { w, clock } = await pane($, on, [IDLE_PROGRAM])
+  await askCompact($)
+  await endTurn($, clock, STOPPED)
+  await endTurn($, clock)
+  expect(w.compacts).toEqual([])
+  expect(w.wakes).toEqual([])
+  expect(w.toasts).toEqual([expect.stringContaining('Turn stopped: the requested compaction was cancelled.')])
+})
+
+test('Esc with nothing asked for says nothing; a subagent\'s stopped turn cancels nothing', async ($, on) => {
+  const { w, clock } = await pane($, on, [IDLE_PROGRAM])
+  await endTurn($, clock, STOPPED)
+  expect(w.toasts).toEqual([])
+  await askCompact($)
+  await endTurn($, clock, { ...STOPPED, agentId: 'a1' })
+  await endTurn($, clock)
+  expect(w.compacts).toHaveLength(1)
+  expect(w.toasts).toEqual([])
+})
+
+for (const reason of ['refusal', 'error']) {
+  test(`a turn that ended in ${reason} still runs the requested compaction`, async ($, on) => {
+    const { w, clock } = await pane($, on, [IDLE_PROGRAM])
+    await askCompact($)
+    await endTurn($, clock, { reason })
+    expect(w.compacts).toHaveLength(1)
+  })
+}
+
+test('Esc leaves a boundary marker for the next turn end', async ($, on) => {
+  const { env, clock, w } = await boundaryPane($, on, [FRESH_TASK], due('approved'))
+  await endTurn($, clock, STOPPED)
+  expect(env.loads).toHaveLength(0)
+  expect(doneOf(w)).toEqual([])
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(1)
 })
 
 test('fresh: a dialog open (state waiting) is not idle: the resume offers instead of swapping under it', async ($, on) => {

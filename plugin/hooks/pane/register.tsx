@@ -7,7 +7,7 @@ import {
   ago, askContext, barCells, barLayout, clip, dividerLine, elapsed, fold, headingLine, goalLine, hhmm, idleMinutes, indexCandidates, indexDetails, indexHeadline, indexTarget,
   doctorAutoCount, doctorCouldNot, doctorProblems, doctorUnfixed, parseDoctor,
   indexLook, indexNeedsAnswerWarning, isRunning, isStale, lastActivity, mdLite, overallTail, parseIndex, placeText, plainInput,
-  isMine, wakesHere, scopeLabel, splitScope, spawnOf, stateColor, stepsTail, stripMarks, textKey,
+  isMine, wakesHere, replacedList, withReplaced, scopeLabel, splitScope, spawnOf, stateColor, stepsTail, stripMarks, textKey,
   HISTORY_PAGE, MEMORY_PROMPT, NO_DRAFT, WAKE_TEXT, memoryStateOf, acceptable, activeGroupOf, answerOf, answersArgv, autoPairs, confirmedOf, groupKey, hasOptions,
   historyRows, isChosen, isCritical, isMulti, togglePick, metaText, needsHoldRow, nextInQueue, openListOf, optionNote, pageCount, pickCurrent, pickedLabel,
   recommendedOf, skipFor, staleQuestion, UNGROUPED, HOLD_LABEL, HOLD_NOTE,
@@ -634,6 +634,8 @@ const freshOffer = atom({ plugin: 'orch', key: 'freshOffer' } as const, null as 
 // A checkpoint's request, run once when the main loop's turn ends; and the one swap in flight.
 let freshAsked = false
 let freshRunning = false
+// The `$.store` key of the ids a fresh start replaced: a person who resumes one of them wants that conversation back.
+const REPLACED_KEY = 'fresh-replaced'
 // A resumed session waits this long before it swaps, so the start has settled (probed: 1.5 s works).
 const FRESH_START_DELAY_MS = 1500
 // With no stored cache expiry, a conversation whose last user or assistant row is this old counts as a cold cache (D3, revision 1).
@@ -781,6 +783,8 @@ async function freshStart($: EngineInterface, reason: FreshReason, ctx: FreshCtx
       return false
     }
     if (ctx.key !== null) await $.store.set(ctx.key, r.id).catch(() => undefined)
+    const replaced = withReplaced(await $.store.get(REPLACED_KEY).catch(() => undefined), oldId)
+    await $.store.set(REPLACED_KEY, replaced).catch(() => undefined)
     await update($, freshOffer, () => null)
     $.ui.toast(`orch started this conversation fresh (was ${Math.round(ctx.tokens / 1000)}K tokens). The previous one is kept: /resume ${oldId}`)
     return true
@@ -814,6 +818,13 @@ async function resumeFresh($: EngineInterface) {
   }
   if (tokens < FRESH_MIN_K * 1000) return
   await $.clock.sleep(FRESH_START_DELAY_MS)
+  // Swapped away from once already: resuming it was the user's choice, so no swap, offer or toast. A failed read: not stored.
+  const id = await $.session.id().catch(() => null)
+  const replaced = await $.store.get(REPLACED_KEY).then(replacedList, () => [] as string[])
+  if (id !== null && replaced.includes(id)) {
+    $.ui.log(`orch-pane: fresh start on resume: none (a fresh start replaced ${id} before, so resuming it keeps it)`, { to: 'debug' })
+    return
+  }
   const plan = await freshPlan($, 'resume', false)
   $.ui.log(`orch-pane: fresh start on resume: ${plan.act}${plan.act === 'swap' ? '' : ` (${plan.why})`}`, { to: 'debug' })
   if (plan.act === 'suggest') return offerFresh($, 'resume', plan)
@@ -897,6 +908,14 @@ async function runRequestedFresh($: EngineInterface): Promise<boolean> {
   const done = await freshStart($, 'checkpoint', plan.ctx)
   if (done && plan.ctx.task) await $.prompt.submit({ text: FRESH_WAKE_TEXT(plan.ctx.task.id) }).catch(() => undefined)
   return done
+}
+
+// The user stopped the turn: what was asked for in it never runs. A boundary's marker on disk waits for the next turn end.
+function cancelAsked($: EngineInterface) {
+  const what = [freshAsked ? 'fresh start' : null, compactAsked ? 'compaction' : null].filter(Boolean).join(' and ')
+  freshAsked = false
+  compactAsked = null
+  if (what) $.ui.toast(`Turn stopped: the requested ${what} was cancelled.`)
 }
 
 // Entry (c) and every offer: the button. The press is the person's ask, so suggest becomes a swap; every other check still holds.
@@ -2577,7 +2596,10 @@ export const registerPane: Register = on => {
     // A requested fresh start goes first; when it went through, a compaction asked in the same turn has nothing left to do.
     // A boundary's marker comes last, and waits for the next turn end when either of them ran in this one. Before the first
     // task of this session is seen (D10), this turn's own status read may be the one that shows it (`orch init` just ran).
-    if (e.agentId === undefined) {
+    // A turn the user stopped runs none of them.
+    if (e.agentId === undefined && e.reason === 'aborted') {
+      cancelAsked($)
+    } else if (e.agentId === undefined) {
       void (async () => {
         const swapped = await runRequestedFresh($)
         if (swapped) compactAsked = null

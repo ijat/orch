@@ -1275,6 +1275,11 @@ export function freshStepKey(t: StatusTask): string {
   return `fresh:${t.id}:${cur.length > 0 ? cur.join('+') : `${t.state}-${t.steps.done ?? 0}`}`
 }
 
+// The session ids a fresh start replaced, newest last, as `$.store` keeps them; anything else stored reads as none.
+export const FRESH_REPLACED_MAX = 50
+export const replacedList = (stored: unknown): string[] => (Array.isArray(stored) ? stored.filter((x): x is string => typeof x === 'string') : [])
+export const withReplaced = (stored: unknown, id: string) => [...replacedList(stored).filter(x => x !== id), id].slice(-FRESH_REPLACED_MAX)
+
 // One text cut to `max` characters, the cut marked.
 export const cutText = (text: string, max = FRESH_CUT) => text.length <= max ? text : `${text.slice(0, max - 1)}…`
 
