@@ -68,6 +68,13 @@ def real_dir(path):
     return os.path.isdir(path) and not is_link(path)
 
 
+def same_file(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
 @contextlib.contextmanager
 def clean_git_env():
     """Git's own variables would point every git call here at another repository."""
@@ -449,9 +456,9 @@ class Survey(object):
             if gitdir is None or not os.path.isdir(gitdir):
                 out.append(wt)
                 continue
-            back = read_text(os.path.join(gitdir, "gitdir")).strip()
-            if (os.path.realpath(back) != os.path.realpath(os.path.join(wt["disk"], ".git"))
-                    or (self.by_hand and (under(gitdir, self.old) or under(back, self.old)))):
+            back = os.path.join(gitdir, read_text(os.path.join(gitdir, "gitdir")).strip())     # git may write it relative
+            if (not same_file(back, os.path.join(wt["disk"], ".git"))
+                    or (self.by_hand and (under(gitdir, self.old) or under(os.path.normpath(back), self.old)))):
                 out.append(wt)
         return out
 

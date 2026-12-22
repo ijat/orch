@@ -1014,6 +1014,23 @@ class Cases(Apply):
         shutil.rmtree(os.path.join(self.data, "backups"))
         self.assertEqual(self.run_cli(shop, "store")[0], 2)     # only the record told it
 
+    def test_worktrees_with_relative_paths(self):
+        shop = self.project()
+        git(shop, "config", "worktree.useRelativePaths", "true")
+        inside, outside = os.path.join(shop, "wt"), os.path.join(self.tmp, "w1")
+        for tree in (inside, outside):
+            git(shop, "worktree", "add", "-q", tree)
+        if os.path.isabs(read(os.path.join(shop, ".git", "worktrees", "w1", "gitdir"))):
+            self.skipTest("this git has no worktree.useRelativePaths")
+        os.makedirs(os.path.join(self.tmp, "deep", "er"))
+        there = os.path.join(self.tmp, "deep", "er", "store")
+        self.assertIn("Worktrees: 2 of 2 work", self.applied(shop, there))
+        self.assertEqual(git(outside, "rev-parse", "--git-common-dir"), os.path.join(there, ".git"))
+        self.assertIn("Nothing left to do.", self.applied(shop, there))
+        self.assertIn("Worktrees: 2 of 2 work", self.applied(there, shop))
+        os.rename(shop, os.path.join(self.projects, "store"))           # and by hand
+        self.assertIn("Worktrees: 2 of 2 work", self.applied(shop, "store"))
+
     def test_a_worktree_that_is_gone_is_skipped_and_never_pruned(self):
         self.everything()
         shutil.rmtree(self.outside)
