@@ -365,14 +365,32 @@ async function draftsOf($: EngineInterface): Promise<Drafts> {
   return (await read($, drafts)).byTask
 }
 
-async function writeDrafts($: EngineInterface, f: (all: Drafts) => Drafts) {
-  const next = f(await draftsOf($))
-  await update($, drafts, () => ({ loaded: true, byTask: next }))
-  try {
-    await $.store.set(DRAFTS_KEY, next)
-  } catch {
-    // This session keeps them; a restart loses the unsent picks.
-  }
+// Writes run one after another, and each starts from the stored value: the store is one file that sessions share, so
+// what another session drafted for other questions survives. `f` may only change the drafts of its own task.
+let draftWrites: Promise<unknown> = Promise.resolve()
+let draftsUnstored = false   // the last store write failed: this session's memory is the newer copy
+function writeDrafts($: EngineInterface, f: (all: Drafts) => Drafts): Promise<void> {
+  const run = draftWrites.then(async () => {
+    let base = await draftsOf($)
+    if (!draftsUnstored) {
+      try {
+        const stored = await $.store.get(DRAFTS_KEY)
+        if (stored && typeof stored === 'object') base = stored as Drafts
+      } catch {
+        // What this session holds.
+      }
+    }
+    const next = f(base)
+    await update($, drafts, () => ({ loaded: true, byTask: next }))
+    try {
+      await $.store.set(DRAFTS_KEY, next)
+      draftsUnstored = false
+    } catch {
+      draftsUnstored = true   // This session keeps them; a restart loses the unsent picks.
+    }
+  })
+  draftWrites = run.catch(() => undefined)
+  return run
 }
 
 const withDraft = (all: Drafts, taskId: string, qid: string, patch: Partial<Draft>): Drafts =>
@@ -1233,7 +1251,7 @@ async function reconcile($: EngineInterface) {
   const pinned = { ...q.pinned }
   const pins: [string, string][] = []
   const reopened: string[] = []
-  let dropped: Drafts = ds
+  const dropped: [string, string[]][] = []
   for (const t of data.tasks) {
     if (!t.questions) continue
     const v = viewOf(t, q, ds)
@@ -1248,11 +1266,11 @@ async function reconcile($: EngineInterface) {
       pinned[t.id] = v.pinned?.id ?? null
       const stale = Object.entries(ds[t.id] ?? {}).filter(([id, d]) => v.byId.get(id)?.visibility === 'not_needed'
         || (d.group !== null && d.group === v.label && !v.byId.has(id))).map(([id]) => id)
-      if (stale.length > 0) dropped = withoutDrafts(dropped, t.id, stale)
+      if (stale.length > 0) dropped.push([t.id, stale])
       reopened.push(...v.list.map(x => groupKey(t.id, x.id)))
     }
   }
-  if (dropped !== ds) await writeDrafts($, () => dropped)
+  if (dropped.length > 0) await writeDrafts($, all => dropped.reduce((acc, [id, stale]) => withoutDrafts(acc, id, stale), all))
   // A press during this poll wins over what the poll worked out from the state before it.
   const keep = (now: Record<string, string | null>, seen: Record<string, string | null>, next: Record<string, string | null>) =>
     Object.fromEntries(Object.entries(next).map(([id, c]) => [id, (now[id] ?? null) === (seen[id] ?? null) ? c : now[id] ?? null]))
@@ -1304,7 +1322,7 @@ async function autoPass($: EngineInterface) {
     for (const t of data.tasks) {
       // Only this folder's and this session's tasks: another repo's decisions are not taken here, and this session is not woken for them.
       if (!t.questions || !isMine(t)) continue
-      const pairs = autoPairs(openListOf(t, q.group[t.id] ?? null, q.fetched, q.full), ds[t.id]).filter(([id]) => !autoDone.get(t.id)?.has(id))
+      const pairs = autoPairs(openListOf(t, q.group[t.id] ?? null, q.fetched, q.full), ds[t.id]).filter(([id]) => !autoDone.get(t.id)?.has(id) && !typing.get(ownKey(t.id, id))?.text.trim())
       const sig = pairs.map(p => p.join('=')).join('|')
       if (pairs.length === 0 || autoFailed.get(t.id) === sig) continue
       const r = await runAnswers($, t.id, pairs, true)
@@ -2151,9 +2169,33 @@ async function groupNow($: EngineInterface, taskId: string): Promise<string | nu
   return t?.questions ? (await viewNow($, t)).label : null
 }
 
+// Text typed into an answer field and not yet used, by the Input's key. It is no draft while the person types: every
+// action that leaves or sends the question takes it in first (settleTyped), and a later click on an option forgets it.
+type Typed = { kind: 'own' | 'change'; taskId: string; qid: string; text: string }
+const typing = new Map<string, Typed>()
+const ownKey = (taskId: string, qid: string) => `${taskId}:${qid}:own`
+const changeKey = (taskId: string, qid: string) => `chg:${taskId}:${qid}:own`
+
+// What the answer fields hold becomes drafts: of one task, or of all. It does not move the view.
+async function settleTyped($: EngineInterface, taskId?: string) {
+  const mine = [...typing].filter(([, x]) => taskId === undefined || x.taskId === taskId)
+  for (const [key] of mine) typing.delete(key)   // before the first await: a second caller takes nothing twice
+  for (const [, x] of mine) {
+    const empty = x.text.trim() === ''
+    if (x.kind === 'change') {
+      if (empty && !(await readQ($)).changes[groupKey(x.taskId, x.qid)]?.custom) continue
+      await changeText($, x.taskId, x.qid, x.text)
+    } else {
+      if (empty && !draftOf(await draftsOf($), x.taskId, x.qid)?.custom) continue   // nothing typed to take back
+      await draftText($, x.taskId, x.qid, x.text)
+    }
+  }
+}
+
 // A click or a submitted text is the person's answer: it counts for Send at once, and its question stays in view.
 // On a multi-select question the set as toggled counts, an empty one does not.
 async function chooseOption($: EngineInterface, taskId: string, qid: string, label: string, multi = false) {
+  typing.delete(ownKey(taskId, qid))   // the later click wins over typed text
   const group = await groupNow($, taskId)
   await writeDrafts($, all => {
     const had = draftOf(all, taskId, qid)
@@ -2164,6 +2206,11 @@ async function chooseOption($: EngineInterface, taskId: string, qid: string, lab
 }
 
 async function typeAnswer($: EngineInterface, taskId: string, qid: string, text: string) {
+  await draftText($, taskId, qid, text)
+  await setQ($, taskId, { current: qid, viewing: null })
+}
+
+async function draftText($: EngineInterface, taskId: string, qid: string, text: string) {
   const custom = text.trim() || null
   const group = await groupNow($, taskId)
   await writeDrafts($, all => {
@@ -2172,7 +2219,6 @@ async function typeAnswer($: EngineInterface, taskId: string, qid: string, text:
     const answer = custom ?? had?.pick ?? null
     return withDraft(all, taskId, qid, { custom, confirmed: answer !== null, answer, skipped: false, group: had?.group ?? group })
   })
-  await setQ($, taskId, { current: qid, viewing: null })
 }
 
 // The open question's answer counts from here, a preselected one too (unclicked, it is only shown).
@@ -2193,6 +2239,7 @@ async function viewQuestion($: EngineInterface, t: StatusTask, q: StatusQuestion
 // Previous and Next move one row. Next confirms the answer it leaves, a preselected one too; Previous confirms nothing
 // (what the person clicked or typed counts already).
 async function moveBy($: EngineInterface, t: StatusTask, step: 1 | -1) {
+  await settleTyped($, t.id)
   const v = await viewNow($, t)
   const at = v.nav.findIndex(x => x.id === v.current?.id)
   const target = v.nav[at + step]
@@ -2203,6 +2250,7 @@ async function moveBy($: EngineInterface, t: StatusTask, step: 1 | -1) {
 }
 
 async function skipQuestion($: EngineInterface, t: StatusTask, q: StatusQuestion) {
+  await settleTyped($, t.id)
   const v = await viewNow($, t)
   // Skip takes the answer back out of the next Send.
   await writeDrafts($, all => withDraft(all, t.id, q.id, { skipped: true, confirmed: false, group: v.label }))
@@ -2213,12 +2261,14 @@ async function skipQuestion($: EngineInterface, t: StatusTask, q: StatusQuestion
 
 // A row of the list: it comes into view as it is. It confirms nothing; a confirmed one stays confirmed until a new pick.
 async function openQuestion($: EngineInterface, t: StatusTask, q: StatusQuestion) {
+  await settleTyped($, t.id)
   if (!isSent(q)) await writeDrafts($, all => (draftOf(all, t.id, q.id) ? withDraft(all, t.id, q.id, { skipped: false }) : all))
   await viewQuestion($, t, q)
 }
 
 // A group's header: it becomes the open group, its skipped questions come back, its other questions are fetched.
 async function openGroup($: EngineInterface, t: StatusTask, label: string) {
+  await settleTyped($, t.id)
   await writeDrafts($, all => ({
     ...all,
     [t.id]: Object.fromEntries(Object.entries(all[t.id] ?? {}).map(([id, d]) => [id, (d.group ?? UNGROUPED) === label ? { ...d, skipped: false } : d])),
@@ -2231,6 +2281,7 @@ async function openGroup($: EngineInterface, t: StatusTask, label: string) {
 
 // History's `Change answer`: the task's card and its Needs you open on that question's change view.
 async function openSent($: EngineInterface, t: StatusTask, q: StatusQuestion) {
+  await settleTyped($, t.id)
   const group = q.group ?? UNGROUPED
   await update($, expanded, m => ({ ...m, [`task:${t.id}`]: true, [`needs:${t.id}`]: false }))
   await setQ($, t.id, { group, pinned: q.id, current: q.id, viewing: q.id, error: null })
@@ -2240,6 +2291,7 @@ async function openSent($: EngineInterface, t: StatusTask, q: StatusQuestion) {
 
 // Accept recommended: confirms the listed reversible questions that have a recommendation. A critical one is left.
 async function acceptGroup($: EngineInterface, t: StatusTask) {
+  await settleTyped($, t.id)
   const v = await viewNow($, t)
   const take = v.nav.filter(q => acceptable(q, v.mine))
   if (take.length === 0) return
@@ -2255,7 +2307,6 @@ async function acceptGroup($: EngineInterface, t: StatusTask) {
 // nor woken for them; else Compact, then send (a refusal skips the compaction and still wakes) and one wake with `text`.
 async function afterWrite($: EngineInterface, t: StatusTask, text: string, saved: string, notWoken: string, done: string) {
   if (!isMine(t)) {
-    await setQ($, t.id, { sending: false, error: null })
     await fetchStatus($)
     $.ui.toast(saved)
     return
@@ -2265,7 +2316,8 @@ async function afterWrite($: EngineInterface, t: StatusTask, text: string, saved
     if (why) $.ui.toast(`Not compacted: ${why}`)
   }
   const woke = await wake($, text)
-  await setQ($, t.id, { sending: false, error: woke ? `${notWoken}: ${woke}` : null })
+  // The lock was freed when the answers were written, and a later Send may own the error line: only a failed wake writes it.
+  if (woke) await setQ($, t.id, { error: `${notWoken}: ${woke}` })
   await fetchStatus($)
   $.ui.toast(`${done}${woke ? '' : ', agent woken'}`)
 }
@@ -2276,6 +2328,7 @@ async function afterWrite($: EngineInterface, t: StatusTask, text: string, saved
 async function sendTask($: EngineInterface, t: StatusTask, last: string | null) {
   if ((await readQ($)).sending[t.id]) return
   await setQ($, t.id, { sending: true, error: null })
+  await settleTyped($, t.id)
   const now = await viewNow($, t)
   const open = now.current
   if (open && open.id === last && !isSent(open) && isLastToAsk(now.openIds, now.mine, open.id)) await confirmQuestion($, t, open)
@@ -2298,27 +2351,33 @@ async function sendTask($: EngineInterface, t: StatusTask, last: string | null) 
     return
   }
   await writeDrafts($, all => withoutDrafts(all, t.id, pairs.map(p => p[0])))
-  await setQ($, t.id, { current: null, viewing: null, pinned: null })
+  await setQ($, t.id, { current: null, viewing: null, pinned: null, sending: false, error: null })
   await afterWrite($, t, WAKE_TEXT, `${plural(pairs.length, 'answer')} saved; that task's session reads them at its next checkpoint`,
     'The answers are saved; the agent could not be woken', `${plural(pairs.length, 'answer')} sent`)
 }
 
 // A pick in the change view of a sent question; on a multi-select one it toggles, starting from the sent answer.
 async function pickChange($: EngineInterface, t: StatusTask, q: StatusQuestion, label: string) {
+  typing.delete(changeKey(t.id, q.id))
   const key = groupKey(t.id, q.id)
   const had = (await readQ($)).changes[key]
   const pick = isMulti(q) ? togglePick(had ? had.pick : q.answer, label) : label
   await setChange($, key, { pick, custom: null })
 }
 
-async function typeChange($: EngineInterface, t: StatusTask, q: StatusQuestion, text: string) {
-  const key = groupKey(t.id, q.id)
+function typeChange($: EngineInterface, t: StatusTask, q: StatusQuestion, text: string) {
+  return changeText($, t.id, q.id, text)
+}
+
+async function changeText($: EngineInterface, taskId: string, qid: string, text: string) {
+  const key = groupKey(taskId, qid)
   const had = (await readQ($)).changes[key]
   await setChange($, key, { pick: had?.pick ?? null, custom: text.trim() || null })
 }
 
 // `Keep it`: the change-view pick is forgotten and the next row comes into view.
 async function keepAnswer($: EngineInterface, t: StatusTask, qid: string) {
+  typing.delete(changeKey(t.id, qid))
   await setChange($, groupKey(t.id, qid), null)
   const v = await viewNow($, t)
   const next = v.nav[v.nav.findIndex(x => x.id === qid) + 1]
@@ -2330,6 +2389,7 @@ async function keepAnswer($: EngineInterface, t: StatusTask, qid: string) {
 // `Change answer`: `orch answer --change`, then what follows a Send, with a wake that names the question only.
 async function changeSent($: EngineInterface, t: StatusTask, qid: string) {
   if ((await readQ($)).sending[t.id]) return
+  await settleTyped($, t.id)
   const q = (await viewNow($, t)).current
   if (!q || q.id !== qid || !isSent(q)) return
   const key = groupKey(t.id, qid)
@@ -2347,6 +2407,7 @@ async function changeSent($: EngineInterface, t: StatusTask, qid: string) {
     const { [key]: _stale, ...full } = s.full
     return { ...s, full }
   })
+  await setQ($, t.id, { sending: false, error: null })
   await afterWrite($, t, CHANGE_WAKE_TEXT(qid), 'answer changed; that task\'s session reads it at its next checkpoint',
     'The change is saved; the agent could not be woken', 'answer changed')
 }
@@ -2534,6 +2595,7 @@ export const registerPane: Register = on => {
   // The pane's only close is the engine's own mark or key (origin `person`): remember it, so a reload's
   // session.start does not open the pane again; /orch:pane still does.
   on('ui.close', async ($, e, next) => {
+    if (e.id === PANE) await settleTyped($)
     const closed = await next(e)
     if (e.id === PANE && e.origin.kind === 'person') await update($, dismissed, () => true)
 
@@ -2580,8 +2642,11 @@ export const registerPane: Register = on => {
     const tasks = [...sessionTasks, ...repoTasks]
     const elsewhere = everyTask.filter(t => !isMine(t)).length
     const isExpanded = (key: string, fallback = false) => open[key] ?? fallback
-    const toggle = (key: string, fallback = false) => () =>
-      update($, expanded, m => ({ ...m, [key]: !((m ?? {})[key] ?? fallback) }))
+    const toggle = (key: string, fallback = false) => async () => {
+      const task = /^(?:task|needs):(.*)$/.exec(key)?.[1]   // folding takes the answer fields off screen
+      if (task !== undefined) await settleTyped($, task)
+      await update($, expanded, m => ({ ...m, [key]: !((m ?? {})[key] ?? fallback) }))
+    }
 
     // The bordered card every section of the pane is drawn in.
     const cardFrame = (children: RenderChildren, marginTop = 1) => (
@@ -2934,12 +2999,17 @@ export const registerPane: Register = on => {
           ...(shown > 1 && old.length > shown ? [<Text dimColor>{`· ${old.length - shown} more earlier`}</Text>] : []),
         ]
       }
-      const typedInput = (q: StatusQuestion, key: string, value: string | undefined, submit: (text: string) => unknown) =>
-        Input && !isMulti(q) ? (
+      // `value` is what is stored: typing is only noted (no redraw), never fed back, so the field keeps the person's text.
+      const typedInput = (q: StatusQuestion, kind: Typed['kind'], value: string | undefined, submit: (text: string) => unknown) => {
+        const key = (kind === 'own' ? ownKey : changeKey)(t.id, q.id)
+        return Input && !isMulti(q) ? (
           <Box marginTop={1}>
-            <Input key={key} placeholder="Or type your own answer…" submitLabel="use" value={value} onSubmit={text => submit(text)} />
+            <Input key={key} placeholder="Or type your own answer…" submitLabel="use" value={value}
+              onInput={text => { typing.set(key, { kind, taskId: t.id, qid: q.id, text }) }}
+              onSubmit={text => { typing.delete(key); return submit(text) }} />
           </Box>
         ) : null
+      }
 
       // `‹ Previous    k of N    Next ›`: an end of the list has no button there, and the count keeps its place.
       const navRow = (q: StatusQuestion) => {
@@ -3031,7 +3101,7 @@ export const registerPane: Register = on => {
             {q.old_answers?.length ? <Box flexDirection="column" marginTop={1}>{earlier(q, 1)}</Box> : null}
             {hasOptions(q) ? optionRows(q) : <Box marginTop={1}><Text dimColor>Loading the options…</Text></Box>}
             {needsHoldRow(q) ? holdRow(q) : null}
-            {typedInput(q, `${t.id}:${q.id}:own`, d?.custom ?? undefined, text => typeAnswer($, t.id, q.id, text))}
+            {typedInput(q, 'own', d?.custom ?? undefined, text => typeAnswer($, t.id, q.id, text))}
             {d?.custom ? <Text color="suggestion">{`● Your answer: ${d.custom}`}</Text> : null}
           </Box>,
           sendRow(q),
@@ -3075,7 +3145,7 @@ export const registerPane: Register = on => {
             <Box flexDirection="column" marginTop={1}>
               {hasOptions(q) ? options : <Text dimColor>Loading the options…</Text>}
               {hasOptions(q) && (own || q.options.length === 0) ? <Text>{`Sent: ${answerText(q, sentAnswer)}`}</Text> : null}
-              {hasOptions(q) && (own || q.options.length === 0) ? typedInput(q, `chg:${t.id}:${q.id}:own`, typed ?? undefined, text => typeChange($, t, q, text)) : null}
+              {hasOptions(q) && (own || q.options.length === 0) ? typedInput(q, 'change', typed ?? undefined, text => typeChange($, t, q, text)) : null}
               {typed ? <Text color="suggestion">{`● Your answer: ${typed}`}</Text> : null}
             </Box>
             {old.length > 0 ? <Box flexDirection="column" marginTop={1}>{old}</Box> : null}
@@ -3803,7 +3873,7 @@ export const registerPane: Register = on => {
 
     return (
       <Box flexDirection="column">
-        <Button key="scope" plain onPress={() => update($, showAll, v => !v)}>
+        <Button key="scope" plain onPress={async () => { await settleTyped($); await update($, showAll, v => !v) }}>
           <Text color="suggestion">{scopeLabel(all, elsewhere)}</Text>
         </Button>
         {staleSince !== null && <Text color="warning">{`stale since ${hhmm(staleSince)}`}</Text>}

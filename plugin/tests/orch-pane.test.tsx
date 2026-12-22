@@ -125,6 +125,8 @@ type World = {
   // The verbs of the actions (close, focus, release, adopt, open, check ask|override), answered by this when set; it may return a
   // promise (a call that waits) or throw (a call that times out). Recorded in `paRuns` like the reads.
   paDo?: (args: string[]) => Ran | Promise<Ran>
+  // A wake (`prompt.submit`) does not resolve until this settles: the turn it started is still running.
+  submitHang?: Promise<unknown>
 }
 
 const INDEX: IndexStatus = {
@@ -333,10 +335,11 @@ function world(on: On, result: Ran = { exitCode: 0, stdout: OUTPUT, stderr: '' }
     w.box = e.text
     return { isFilled: true } as never
   })
-  on('prompt.submit', (_, e) => {
+  on('prompt.submit', async (_, e) => {
     w.submits.push({ ...e })
     w.wakes.push(e.text)
     w.order.push('wake')
+    await w.submitHang
     return { text: e.text }
   })
   on('ui.notify', (_, e) => {
@@ -2860,6 +2863,152 @@ test('an answer travels as one argv element after `--`, never through a shell', 
   expect(argv.slice(0, 7)).toEqual([ORCH, 'answers', '-t', 'app/build', '--via', 'pane', '--'])
   expect(argv.slice(7)).toEqual(['Q1', nasty, 'Q2', 'Keep'])
   expect(w.wakes).toHaveLength(1)
+  await ui.unmount()
+})
+
+// -- typed text -----------------------------------------------------------------------------------
+// What the field shows is what an action acts on. `kind: 'change'` is a keystroke: it reaches `onInput`, never Enter.
+
+const sentArgs = (w: World, n = 0) => (w.answers[n] ?? []).slice(7)
+
+test('typed text goes with Send in place of the preselection, and typing alone changes nothing', async ($, on) => {
+  const { ui, w, store } = await pane($, on, [withQs(PROGRAM, [mkq(1)])])
+  await ui.input({ key: 'app/build:Q1:own', text: 'my words', kind: 'change' })
+  expect(draftsKept(store)).toEqual({})
+  expect(w.answers).toEqual([])
+  await ui.press({ key: 'send:app/build' })
+  expect(sentArgs(w)).toEqual(['Q1', 'my words'])
+  await ui.unmount()
+})
+
+test('Next and Previous take the typed text of the question they leave', async ($, on) => {
+  const { ui, w, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), mkq(3)])])
+  await ui.input({ key: 'app/build:Q1:own', text: 'first words', kind: 'change' })
+  await ui.press({ key: 'nav-next:app/build' })
+  expect(draftsKept(store).Q1?.answer).toBe('first words')
+  await ui.input({ key: 'app/build:Q2:own', text: 'second words', kind: 'change' })
+  await ui.press({ key: 'nav-prev:app/build' })
+  expect(await allText(ui)).toContain('Should item 1 change?')
+  await ui.press({ key: 'send:app/build' })
+  expect(sentArgs(w)).toEqual(['Q1', 'first words', 'Q2', 'second words'])
+  await ui.unmount()
+})
+
+test('Skip keeps the typed text and does not send it', async ($, on) => {
+  const { ui, w, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2)])])
+  await ui.input({ key: 'app/build:Q1:own', text: 'kept words', kind: 'change' })
+  await ui.press({ key: 'skip:app/build' })
+  expect(draftsKept(store).Q1).toMatchObject({ custom: 'kept words', confirmed: false, skipped: true })
+  await ui.press({ key: 'app/build:Q2:o1' })
+  await ui.press({ key: 'send:app/build' })
+  expect(sentArgs(w)).toEqual(['Q2', 'Change'])
+  await ui.unmount()
+})
+
+test('a click after typing wins over the text, and typing after the click wins again', async ($, on) => {
+  const { ui, w, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2)])])
+  await ui.input({ key: 'app/build:Q1:own', text: 'some words', kind: 'change' })
+  await ui.press({ key: 'app/build:Q1:o1' })
+  expect(draftsKept(store).Q1).toMatchObject({ custom: null, answer: 'Change' })
+  await ui.input({ key: 'app/build:Q1:own', text: 'other words', kind: 'change' })
+  await ui.press({ key: 'send:app/build' })
+  expect(sentArgs(w)).toEqual(['Q1', 'other words'])
+  await ui.unmount()
+})
+
+test('a typed answer cleared to nothing is taken back, and a clicked option stays', async ($, on) => {
+  const { ui, w } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2)])])
+  await ui.press({ key: 'app/build:Q1:o1' })
+  await ui.input({ key: 'app/build:Q1:own', text: 'old words' })
+  await ui.input({ key: 'app/build:Q1:own', text: '', kind: 'change' })
+  await ui.press({ key: 'nav-next:app/build' })
+  await ui.input({ key: 'app/build:Q2:own', text: 'old words too' })
+  await ui.input({ key: 'app/build:Q2:own', text: '  ', kind: 'change' })
+  await ui.press({ key: 'send:app/build' })
+  expect(sentArgs(w)).toEqual(['Q1', 'Change', 'Q2', 'Keep'])
+  await ui.unmount()
+})
+
+test('another row and Accept recommended take the typed text before they act', async ($, on) => {
+  const { ui, w, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), mkq(3)])])
+  await ui.input({ key: 'app/build:Q1:own', text: 'row words', kind: 'change' })
+  await ui.press({ key: 'row:app/build:Q2' })
+  expect(draftsKept(store).Q1?.answer).toBe('row words')
+  await ui.input({ key: 'app/build:Q2:own', text: 'accept words', kind: 'change' })
+  await ui.press({ key: 'accept:app/build' })
+  await ui.press({ key: 'send:app/build' })
+  expect(sentArgs(w)).toEqual(['Q1', 'row words', 'Q2', 'accept words', 'Q3', 'Keep'])
+  await ui.unmount()
+})
+
+test('another group takes the typed text, and folding the section keeps it in the field', async ($, on) => {
+  const { ui, store } = await pane($, on, [withQs(PROGRAM, [mkq(1, { group: 'look' }), mkq(2, { group: 'api' })])])
+  await ui.input({ key: 'app/build:Q1:own', text: 'group words', kind: 'change' })
+  await ui.press({ key: 'group:app/build:api' })
+  expect(draftsKept(store).Q1?.answer).toBe('group words')
+  await ui.press({ key: 'group:app/build:look' })
+  await ui.press({ key: 'row:app/build:Q1' })
+  await ui.input({ key: 'app/build:Q1:own', text: 'folded words', kind: 'change' })
+  await ui.press({ key: 'needs-fold:app/build' })
+  await ui.press({ key: 'needs-fold:app/build' })
+  expect(await allText(ui)).toContain('● Your answer: folded words')
+  await ui.unmount()
+})
+
+test('Change answer sends what the change field holds', async ($, on) => {
+  const sent = q7Sent('my own way', { detail: 'full', options: Q7_OPTIONS })
+  const task = withQs(PROGRAM, [mkq(9)], [sent], 1)
+  const { ui, w } = await pane($, on, [task])
+  w.ids = extraOut(task, q7Full('my own way'))
+  await ui.press({ key: 'nav-prev:app/build' })
+  await ui.press({ key: 'chg:app/build:Q7:o1' })
+  await ui.input({ key: 'chg:app/build:Q7:own', text: 'another way', kind: 'change' })
+  await ui.press({ key: 'chg-send:app/build' })
+  expect((w.changes[0] ?? []).slice(-2)).toEqual(['Q7', 'another way'])
+  await ui.unmount()
+})
+
+test('a second Send while the first wake is still running writes its answers, and the first clears nothing of it', async ($, on) => {
+  const { ui, w, clock } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), mkq(3)])])
+  let release = () => {}
+  w.submitHang = new Promise<void>(done => { release = done })
+  await ui.press({ key: 'app/build:Q1:o1' })
+  const first = ui.press({ key: 'send:app/build' })
+  await clock.settle()
+  expect(w.wakes).toHaveLength(1)
+  await ui.press({ key: 'row:app/build:Q2' })
+  await ui.press({ key: 'app/build:Q2:o1' })
+  w.answered = { exitCode: 1, stdout: '', stderr: 'orch: boom' }
+  await ui.press({ key: 'send:app/build' })
+  expect(w.answers).toHaveLength(2)
+  expect(await allText(ui)).toContain('orch answers failed: orch: boom')
+  release()
+  await first
+  expect(await allText(ui)).toContain('orch answers failed: orch: boom')
+  await ui.unmount()
+})
+
+test('drafts another session stored for other questions and tasks survive this session\'s writes', async ($, on) => {
+  const { ui, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), mkq(3)])])
+  await ui.press({ key: 'app/build:Q1:o1' })
+  // What a second session on the same store writes.
+  const stored = store.get('drafts') as Record<string, Record<string, Draft>>
+  const theirs = draft({ pick: 'Change', confirmed: true, answer: 'Change', group: UNG })
+  store.set('drafts', { ...stored, 'app/build': { ...stored['app/build'], Q3: theirs }, 'other/fix': { Q1: theirs } })
+  await ui.press({ key: 'row:app/build:Q2' })
+  await ui.press({ key: 'app/build:Q2:o1' })
+  const after = store.get('drafts') as Record<string, Record<string, Draft>>
+  expect(Object.keys(after['app/build'] ?? {}).sort()).toEqual(['Q1', 'Q2', 'Q3'])
+  expect(after['other/fix']?.Q1?.answer).toBe('Change')
+  await ui.unmount()
+})
+
+test('Auto-answer leaves a question whose field holds typed text', async ($, on) => {
+  const { ui, w } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2)])])
+  await ui.input({ key: 'app/build:Q1:own', text: 'mine', kind: 'change' })
+  await ui.press({ key: 'tab:more' })
+  await ui.press({ key: 'opt-auto' })
+  expect(w.answers).toEqual([[ORCH, 'answers', '-t', 'app/build', '--auto', '--as', 'orch-pane', '--', 'Q2', 'Keep']])
   await ui.unmount()
 })
 
