@@ -612,5 +612,72 @@ class TestBuild(MapBase):
         self.assertEqual(self.pages(), {})
 
 
+class TestUsage(MapBase):
+    """A small invented record whose numbers are known: the asker had two hint lines, both about src/a.py."""
+
+    def classed(self, slug, *findings):
+        """findings: (id, class or None, file), written by `orch write review`."""
+        body = "".join("### %s \u2014 thing %s\n- severity: should-fix\n- origin: introduced\n- file: %s\n%s- resolution:\n\n"
+                       % (fid, fid, file, "- class: %s\n" % cls if cls else "") for fid, cls, file in findings)
+        self.stdin(body, "write", "review", "-t", "teapot/" + slug)
+
+    def record_of_use(self):
+        self.task("kettle", ended=2)
+        self.classed("kettle", ("F1", "race", "src/a.py"), ("F2", "race", "src/b.py"))
+        self.task("spout", ended=3)
+        self.classed("spout", ("F1", None, "src/a.py"))
+        self.task("mug", ended=4)
+        self.classed("mug", ("F1", "race", "src/a.py"))                             # no hints: not a later finding
+        self.ok("set", "task_state=abandoned", "-t", "teapot/mug")
+        self.plan(self.now, "Plan: asker, after teapot/kettle", steps=[("pour", "src/a.py")])
+        self.ok("set", "worktree=none", "-t", "teapot/asker")
+        self.ok("brief", "implement", "1", "-t", "teapot/asker")
+        briefs = os.path.join(self.now, "briefs")
+        name, = os.listdir(briefs)
+        brief = self.read(briefs, name).decode("utf-8")
+        section = tm.HINT_SECTION_RE.search(brief).group(0).rstrip()
+        self.put(briefs, "review-code-r1.md", "# Brief: code review\n\n" + section + "\n\n## Task\n\nreview it\n")
+        self.put(briefs, "review-security-r1.md", "# Brief: security review\n")        # not one that gets hints
+        self.classed("asker", ("F1", "race", "src/a.py"), ("F2", "race", "src/b.py"), ("F3", "leak", "src/a.py"),
+                     ("F4", None, "src/a.py"))
+        self.search("kettle", "-t", "teapot/asker")
+        self.search("spout", "-t", "teapot/spout")
+        self.ok("cite", "map/teapot/kettle/F1", "--for", "kept the lid", "--as", "implementer", "-t", "teapot/asker")
+        return section
+
+    def usage(self, *argv):
+        return json.loads(self.ok("map", "usage", "--json", *argv)[0])
+
+    def test_each_number(self):
+        section = self.record_of_use()
+        rows = [l for l in section.split("\n") if l.startswith("- ")]
+        self.assertEqual(len(rows), 2, section)
+        size = len(section.encode("utf-8"))
+        before = self.record()
+        log = self.read(self.root, ".logs", "map.jsonl")
+        r = self.usage()
+        self.assertEqual(r["hints"], {"briefs": 2, "with_section": 2, "tasks": 1, "lines": {"median": 2, "largest": 2},
+                                      "bytes": {"median": size, "largest": size}})
+        self.assertEqual(r["searches"], {"count": 2, "tasks": 2})
+        self.assertEqual(r["plans_using_a_search"], [{"task": "teapot/asker", "names": ["teapot/kettle"]}])
+        self.assertEqual(r["citations"], [{"date": core.DEFAULT_NOW[:10], "task": "teapot/asker", "role": "implementer",
+                                           "ref": "map/teapot/kettle/F1", "for": "kept the lid"}])
+        self.assertEqual(r["repeats"], {"later": 3, "shown": 1, "not_shown": 1})
+        text = self.ok("map", "usage")[0]
+        for want in ("briefs with hints: 2 of 2", "searches: 2, by 2 tasks",
+                     "plans that name a task their search showed: 1", "citations of older work: 1", "kept the lid",
+                     "same class and file as an older one: 2 (shown in the task's briefs: 1, not shown: 1)", "limits: "):
+            self.assertIn(want, text)
+        self.assertEqual((self.record(), self.read(self.root, ".logs", "map.jsonl")), (before, log))     # reads only
+
+    def test_since_leaves_out_what_is_older_and_a_bad_date_is_refused(self):
+        self.record_of_use()
+        r = self.usage("--since", "2099-01-01")
+        self.assertEqual((r["hints"]["briefs"], r["hints"]["lines"], r["searches"]["count"], r["citations"],
+                          r["repeats"]["later"]), (0, None, 0, [], 0))
+        self.assertEqual(self.usage("--since", "2000-01-01")["hints"]["briefs"], 2)
+        self.assertIn("YYYY-MM-DD", self.refuse(1, "map", "usage", "--since", "yesterday"))
+
+
 if __name__ == "__main__":
     unittest.main()

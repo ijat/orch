@@ -4,11 +4,13 @@ journal.jsonl, lessons/). Nothing is stored for hints or search; `files`, `searc
 and `build` writes the map.md pages, which no code reads back. One Reader is one command's view of a project: the briefs
 and `orch map files` share its selection rules, so they cannot disagree. One Index is the view of every project, for
 search and the pages. Python 3.9, standard library only."""
+import datetime
 import json
 import math
 import os
 import posixpath
 import re
+import statistics
 import time
 from collections import Counter
 from urllib.parse import quote
@@ -1399,7 +1401,165 @@ def cmd_build(ns):
     return 1 if failed else 0
 
 
-ACTIONS = {"files": cmd_files, "search": cmd_search, "show": cmd_show, "build": cmd_build}
+# -- orch map usage ------------------------------------------------------------------------------
+
+HINT_SECTION_RE = re.compile(r"^## Earlier work on your files[ \t]*$.*?(?=^## |\Z)", re.M | re.S)
+HINT_BRIEFS = ("implement-", "review-code-")
+SHOWN_BUG_RE = re.compile(r"\((\S+) ([FS]\d+)\): ")           # the ref and id of a bug_line
+USAGE_LIMITS = ("A citation is what the agent said, not proof. A repeat is the same class and file, a loose match: two "
+                "different bugs can share both. A plan counts only when it writes <project>/<slug>. Briefs written before "
+                "the section existed are in the total (--since leaves them out).")
+
+
+def _started(task):
+    """When the task started (epoch), else when it ended."""
+    def make():
+        for rec in flow.read_journal(task.path):
+            if flow.kind_of(rec) == "task_start" and prune._epoch(rec.get("ts")) is not None:
+                return prune._epoch(rec.get("ts"))
+        return task.facts()[1]
+    return task._once("started", make)
+
+
+def _hints(index, floor):
+    """(briefs, [(lines, bytes)] of the hint sections, {task: {(ref, id) shown}}) of the implement and code-review briefs."""
+    briefs, sections, shown = 0, [], {}
+    for task in index.tasks:
+        if floor is not None and not (_started(task) or 0) >= floor:
+            continue
+        for _, folder in task.folders():
+            path = os.path.join(folder, "briefs")
+            for name in sorted(os.listdir(path)) if os.path.isdir(path) else ():
+                if not (name.startswith(HINT_BRIEFS) and name.endswith(".md")):
+                    continue
+                briefs += 1
+                m = HINT_SECTION_RE.search(_read(os.path.join(path, name)))
+                if not m:
+                    continue
+                text = m.group(0).rstrip()
+                rows = [l for l in text.split("\n") if l.startswith("- ")]
+                sections.append((len(rows), len(text.encode("utf-8", "replace"))))
+                found = shown.setdefault(task, set())
+                found.update(hit.groups() for hit in (SHOWN_BUG_RE.search(l) for l in rows) if hit)
+    return briefs, sections, shown
+
+
+def _repeats(index, hinted):
+    """Of the findings with a class in the tasks that had hints: how many there are, and how many share class and file
+    with an older one the hints could have shown, split by whether a brief of the task did."""
+    readers, parsed = {}, {}
+    out = {"later": 0, "shown": 0, "not_shown": 0}
+
+    def older(src):
+        if src.folder not in parsed:
+            rows = []
+            for name, security in REVIEW_FILES:
+                path = os.path.join(src.folder, name)
+                try:
+                    if os.path.isfile(path):
+                        rows.extend(fd.parse(path, security).findings)
+                except Exception:
+                    continue
+            parsed[src.folder] = [f for f in rows if f.cls and f.state != "disputed"]
+        return parsed[src.folder]
+
+    for task, shown in sorted(hinted.items(), key=lambda x: x[0].name):
+        repo = task.repo()
+        key = (task.project, repo)
+        if key not in readers:
+            readers[key] = Reader(os.path.join(index.root, task.project), repo if repo and os.path.isabs(repo) else None)
+        reader = readers[key]
+        repos, trees = task.roots()
+        for label, f in task.findings():
+            paths = [present_path(p, reader.moved) for p in repo_paths(f.file, repos, trees)]
+            if not (f.cls and f.state != "disputed" and paths):
+                continue
+            out["later"] += 1
+            matches = [(src.ref, other.id)
+                       for src in reader.sources(_started(task), task.slug, int(label[1:]) if label else None)
+                       for other in older(src)
+                       if other.cls == f.cls and any(present_path(p, reader.moved) in paths
+                                                     for p in repo_paths(other.file, src.repos, src.worktrees))]
+            if matches:
+                out["shown" if shown.intersection(matches) else "not_shown"] += 1
+    return out
+
+
+def usage_report(index, since):
+    """The numbers of `orch map usage`. `since` (YYYY-MM-DD or None): tasks started, searches run and citations made on
+    or after it. Reads only."""
+    floor = None
+    if since:
+        try:
+            floor = datetime.datetime.strptime(since, "%Y-%m-%d").replace(tzinfo=datetime.timezone.utc).timestamp()
+        except ValueError:
+            raise OrchError("--since takes a date, YYYY-MM-DD, got %r" % since, 1)
+
+    def recent(ts):
+        return floor is None or str(ts or "")[:10] >= since
+
+    briefs, sections, hinted = _hints(index, floor)
+    searches = []
+    for rec in ls.read_json_lines(log_path()):
+        if rec.get("verb") == "search" and recent(rec.get("ts")):
+            searches.append(rec)
+    showed = {}
+    for rec in searches:
+        if rec.get("task"):
+            showed.setdefault(rec["task"], set()).update(x for x in rec.get("shown") or [] if not x.startswith("lesson:"))
+    used = []
+    for name, tasks in sorted(showed.items()):
+        task = index.by_name.get(tuple(name.split("/", 1)))
+        if task is None:
+            continue
+        named = set("%s/%s" % m.groups() for _, _, plan in task.plans() for m in MENTION_RE.finditer(plan.text))
+        if named & tasks - {name}:
+            used.append({"task": name, "names": sorted(named & tasks - {name})})
+    cites = []
+    for task in index.tasks:
+        for rec in ls.read_json_lines(os.path.join(task.path, "journal.jsonl")):
+            ref = rec.get("ref")
+            if rec.get("kind") == "cite" and isinstance(ref, str) and ref.startswith("map/") and ref.count("/") >= 2 \
+                    and recent(rec.get("ts")):
+                cites.append({"date": str(rec.get("ts") or "")[:10], "task": task.name, "role": rec.get("role"),
+                              "ref": ref, "for": rec.get("for")})
+
+    def spread(values):
+        return {"median": statistics.median(values), "largest": max(values)} if values else None
+
+    return {"since": since, "limits": USAGE_LIMITS,
+            "hints": {"briefs": briefs, "with_section": len(sections), "tasks": len(hinted),
+                      "lines": spread([n for n, _ in sections]), "bytes": spread([n for _, n in sections])},
+            "searches": {"count": len(searches), "tasks": len(showed)},
+            "plans_using_a_search": used, "citations": sorted(cites, key=lambda c: (c["date"], c["task"], c["ref"])),
+            "repeats": _repeats(index, hinted)}
+
+
+def cmd_usage(ns):
+    r = usage_report(Index(orch_root()), ns.since)
+    if ns.json:
+        print(json.dumps(r, indent=2, ensure_ascii=False, sort_keys=True))
+        return 0
+    h, s, p = r["hints"], r["searches"], r["repeats"]
+    print("map usage, %s" % ("since %s" % r["since"] if r["since"] else "all time"))
+    print("briefs with hints: %d of %d implement and code-review briefs, in %d tasks" % (h["with_section"], h["briefs"], h["tasks"]))
+    if h["lines"]:
+        print("per hint section: lines median %g, largest %d; bytes median %g, largest %d" % (
+            h["lines"]["median"], h["lines"]["largest"], h["bytes"]["median"], h["bytes"]["largest"]))
+    print("searches: %d, by %d tasks" % (s["count"], s["tasks"]))
+    print("plans that name a task their search showed: %d" % len(r["plans_using_a_search"]))
+    for row in r["plans_using_a_search"]:
+        print("  %s: %s" % (row["task"], ", ".join(row["names"])))
+    print("citations of older work: %d" % len(r["citations"]))
+    for c in r["citations"]:
+        print("  %s %s %s %s: %s" % (c["date"], c["task"], c["role"] or "no role", c["ref"], one_line(c["for"], 200)))
+    print("findings with a class in tasks that had hints: %d; same class and file as an older one: %d "
+          "(shown in the task's briefs: %d, not shown: %d)" % (p["later"], p["shown"] + p["not_shown"], p["shown"], p["not_shown"]))
+    print("limits: %s" % r["limits"])
+    return 0
+
+
+ACTIONS = {"files": cmd_files, "search": cmd_search, "show": cmd_show, "build": cmd_build, "usage": cmd_usage}
 
 
 def cmd_map(ns, extra):
@@ -1409,7 +1569,7 @@ def cmd_map(ns, extra):
 
 
 def register(add):
-    sp = add("map", cmd_map, "older tasks: `map files PATH...`, `map search WORDS...`, `map show PROJECT/SLUG`, `map build [--all]`")
+    sp = add("map", cmd_map, "older tasks: `map files PATH...`, `map search WORDS...`, `map show PROJECT/SLUG`, `map build [--all]`, `map usage`")
     actions = sp.add_subparsers(dest="action", metavar="ACTION")
 
     def action(name, help_text):
@@ -1423,3 +1583,6 @@ def register(add):
     action("show", "the page of one task").add_argument("name", metavar="PROJECT/SLUG")
     action("build", "write the map.md pages of this project's finished tasks").add_argument(
         "--all", action="store_true", help="of every project")
+    sub = action("usage", "how often hints and searches were used, and bugs that came back")
+    sub.add_argument("--since", default=None, metavar="DATE", help="YYYY-MM-DD")
+    sub.add_argument("--json", action="store_true")
