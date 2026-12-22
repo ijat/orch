@@ -214,6 +214,15 @@ class TestKeys(unittest.TestCase):
         self.assertFalse(k.matches("nothing"))
 
 
+class TestNamedPath(unittest.TestCase):
+    def test_none_before_punctuation_is_no_file_and_backticks_come_off(self):
+        for value in ("none", "none.", "n/a.", "None, see the step", "-"):
+            self.assertIsNone(pl.named_path(value), value)
+        self.assertEqual(pl.named_path("none.md"), "none.md")
+        for value in ("`guides/a.md`,", "`guides/a.md`.", "`guides/a.md.`", "guides/a.md;"):
+            self.assertEqual(pl.named_path(value), "guides/a.md", value)
+
+
 class TestUnits(unittest.TestCase):
     def units(self, text):
         p = pl.parse_plan(text)

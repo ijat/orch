@@ -78,7 +78,7 @@ def points_back(text):
     return m.group(0) if m else None
 
 
-NO_FILE_RE = re.compile(r"^(?:none|n/a|-)(?![\w/.])", re.I)
+NO_FILE_RE = re.compile(r"^(?:none|n/a|-)(?!\.?[\w/])", re.I)
 
 
 def named_path(value):
@@ -86,7 +86,7 @@ def named_path(value):
     value = (value or "").strip()
     if not value or NO_FILE_RE.match(value):
         return None
-    return value.split()[0].strip("`").rstrip(".,;:)") or None
+    return value.split()[0].rstrip(".,;:)").strip("`").rstrip(".,;:)") or None
 
 
 def looks_like_file(rel):
