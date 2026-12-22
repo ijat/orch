@@ -98,7 +98,7 @@ class Base(unittest.TestCase):
     def repo(self, *parts, message="first"):
         path = os.path.join(self.projects, *parts)
         os.makedirs(path)
-        git(path, "init", "-q", "-b", "main")
+        git(path, "init", "-q", "--template=", "-b", "main")
         git(path, "commit", "-q", "--allow-empty", "-m", message)
         return path
 
@@ -635,7 +635,7 @@ class Folders(Base):
         shop = self.project()
         inner = os.path.join(shop, "sub", "cart")
         os.makedirs(inner)
-        git(inner, "init", "-q", "-b", "main")
+        git(inner, "init", "-q", "--template=", "-b", "main")
         git(inner, "commit", "-q", "--allow-empty", "-m", "inner")
         self.folder("cart", self.root_of(inner))
         task = self.task("cart", "login", inner)
@@ -797,7 +797,7 @@ class Apply(Base):
                                              "~/.claude/orchestrations/shop-aaaa/old\n" % self.claude)
         store = os.path.join(self.data, "docs")
         os.makedirs(os.path.join(store, "shop"))
-        git(store, "init", "-q", "-b", "main")
+        git(store, "init", "-q", "--template=", "-b", "main")
         git(store, "config", "user.name", "t")
         git(store, "config", "user.email", "t@example.com")
         write(os.path.join(store, "shop", ".home"), shop + "\n")
@@ -826,6 +826,23 @@ class Apply(Base):
             lessons.write_index(folder, scope)
         rename.regenerate(rename.survey(shop, self.store))
         os.utime(journal, ns=(10 ** 18, 10 ** 18 + 123))
+
+    def anew(self, make, *args, **kw):
+        """What `make(*args, **kw)` makes in an empty temp folder. It takes as long as a rename, so the same call again
+        only copies back, to the same paths, what the first one made."""
+        key, kept = (make, args, kw), self.tmp + "-kept"
+        if getattr(self, "made", None) != key:
+            self.doCleanups()
+            self.setUp()
+            make(*args, **kw)
+            kept, self.made = self.tmp + "-kept", key
+            shutil.copytree(self.tmp, kept, symlinks=True)
+            self.addCleanup(shutil.rmtree, kept, True)
+            return
+        for name in os.listdir(self.tmp):
+            path = os.path.join(self.tmp, name)
+            shutil.rmtree(path) if os.path.isdir(path) and not os.path.islink(path) else os.unlink(path)
+        shutil.copytree(kept, self.tmp, symlinks=True, dirs_exist_ok=True)
 
     def state(self, texts_only=False):
         """{path: content, link target or None}, without git's insides, backups, locks and the time in ACTIVE.md; the
@@ -930,13 +947,12 @@ class Whole(Apply):
         self.same(first, after)
 
     def test_stopped_after_each_step(self):
-        self.everything(live=CALLER)
+        self.anew(self.everything, live=CALLER)
         self.applied(self.shop, "store")
         whole = self.state()
         for number, (name, step) in enumerate(rename.STEPS):
             with self.subTest(step=name):
-                self.tearDownAndUp()
-                self.everything(live=CALLER)
+                self.anew(self.everything, live=CALLER)
 
                 def dies(s, step=step):
                     step(s)
@@ -949,7 +965,7 @@ class Whole(Apply):
                 self.same(whole, self.state())
 
     def test_stopped_after_any_change_on_the_disk(self):
-        self.everything(live=CALLER)
+        self.anew(self.everything, live=CALLER)
         with dying_after(0) as calls:
             self.applied(self.shop, "store")
         whole, total = self.state(), len(calls)
@@ -960,20 +976,18 @@ class Whole(Apply):
         self.assertGreater(len(numbers), 12)
         for number in numbers:
             with self.subTest(call=number, name=calls[number - 1]):
-                self.tearDownAndUp()
-                self.everything(live=CALLER)
+                self.anew(self.everything, live=CALLER)
                 with dying_after(number), self.assertRaises(Stop):
                     self.run_cli(self.shop, "store", "--apply")
                 self.applied(self.shop, "store")
                 self.same(whole, self.state())
 
     def test_an_unfinished_run_can_be_undone(self):
-        self.everything()
+        self.anew(self.everything)
         first = self.state()
         for number in range(len(rename.STEPS)):
             with self.subTest(after=rename.STEPS[number][0]):
-                self.tearDownAndUp()
-                self.everything()
+                self.anew(self.everything)
 
                 def dies(s, step=rename.STEPS[number][1]):
                     step(s)
@@ -986,7 +1000,7 @@ class Whole(Apply):
                 self.same(first, self.state())
 
     def test_a_run_that_stopped_while_docs_or_tasks_moved_can_be_undone(self):
-        self.everything()
+        self.anew(self.everything)
         first, marks = self.state(), {}
         with dying_after(0) as calls:
             steps = [(name, lambda s, name=name, step=step: (marks.setdefault(name, len(calls)), step(s)))
@@ -997,8 +1011,7 @@ class Whole(Apply):
         self.assertGreater(len(numbers), 8)
         for number in numbers:
             with self.subTest(call=number, name=calls[number - 1]):
-                self.tearDownAndUp()
-                self.everything()
+                self.anew(self.everything)
                 with dying_after(number), self.assertRaises(Stop):
                     self.run_cli(self.shop, "store", "--apply")
                 self.applied(self.store, "shop")
@@ -1007,8 +1020,7 @@ class Whole(Apply):
     def test_an_undo_that_stopped_while_docs_moved_can_be_finished_or_turned_back(self):
         for forward in (False, True):
             with self.subTest(forward=forward):
-                self.tearDownAndUp()
-                self.everything()
+                self.anew(self.everything)
                 first = self.state()
                 self.applied(self.shop, "store")
                 there, real = self.state(), os.rename
@@ -1031,10 +1043,6 @@ class Whole(Apply):
         os.makedirs(os.path.join(self.data, "docs", "store"))
         os.symlink(os.path.join(self.data, "docs", "shop"), os.path.join(store, ".agent"))
         self.assertIsNone(self.survey(store, "shop").docs)
-
-    def tearDownAndUp(self):
-        self.doCleanups()
-        self.setUp()
 
 
 class WithoutTheLinks(Apply):
@@ -1090,9 +1098,7 @@ class WithoutTheLinks(Apply):
         for relative in (False, True):
             for back in (False, True):
                 with self.subTest(relative=relative, back=back):
-                    self.doCleanups()
-                    self.setUp()
-                    self.make(relative)
+                    self.anew(self.make, relative)
                     first = self.state()
                     self.applied(self.shop, "store")
                     if back:
@@ -1118,9 +1124,7 @@ class WithoutTheLinks(Apply):
                 ("worktrees", True, "git cannot use ~/w2, ~/w3\n"),    # inside, a relative path moves along
                 ("docs", True, "Docs link: broken: ~/w3/.agent, ")):
             with self.subTest(skipped=skipped, relative=relative):
-                self.doCleanups()
-                self.setUp()
-                self.make(relative)
+                self.anew(self.make, relative)
                 steps = [(name, (lambda s: None) if name == skipped else step) for name, step in rename.STEPS]
                 with mock.patch.object(rename, "STEPS", steps):
                     out = self.applied(self.shop, "store", code=3)
@@ -1142,9 +1146,7 @@ class WithoutTheLinks(Apply):
         for number in (1, 2):
             for back in (False, True):
                 with self.subTest(repair=number, back=back):
-                    self.doCleanups()
-                    self.setUp()
-                    self.make(relative=True)
+                    self.anew(self.make, relative=True)
                     done = []
 
                     def dies(repo, *args):
@@ -1215,16 +1217,14 @@ class Cases(Apply):
             self.everything()
             self.folder("store", self.root_of(self.shop))
             self.task("store", "refund", self.shop)
-        make()
+        self.anew(make)
         with dying_after(0) as calls:
             self.applied(self.shop, "store")
         whole = self.state()
         first = calls.index("rmdir")
         for number in range(first - 5, first + 2):
             with self.subTest(call=number):
-                self.doCleanups()
-                self.setUp()
-                make()
+                self.anew(make)
                 with dying_after(number), self.assertRaises(Stop):
                     self.run_cli(self.shop, "store", "--apply")
                 self.applied(self.shop, "store")
@@ -1349,9 +1349,7 @@ class Cases(Apply):
     def test_there_and_back_with_awkward_names(self):
         for new in ("my shop", "shop-app", "st\u00f6re", 'sto"re'):
             with self.subTest(new=new):
-                self.doCleanups()
-                self.setUp()
-                self.everything()
+                self.anew(self.everything)
                 first = self.state()
                 self.applied(self.shop, new)
                 there = os.path.join(self.projects, new)
