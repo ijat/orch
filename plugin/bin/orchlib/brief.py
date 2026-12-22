@@ -27,6 +27,7 @@ NO_WORKTREE = ("not yet created", "unknown", "removed after merge")
 EXTRA_LIMIT = 1024 * 1024
 PRIOR_LIMIT = 20
 STAT_LIMIT = 200
+ANSWER_LINES, ANSWER_Q_WIDTH, ANSWER_A_WIDTH = 40, 160, 300      # the answers a brief carries
 CHECK_CYCLES = 3          # fix-and-check cycles per code review round (SKILL.md, Review loops)
 GUARD_RE = re.compile(r"^(- (?:reviewed sha|round|milestone):)", re.M)
 FIX_ID_RE = re.compile(r"^[FS]\d+$")
@@ -53,11 +54,21 @@ def milestone_dir(task_dir, ms):
     return hits[0]
 
 
+def milestone_of(task_dir, path):
+    """The milestone of a plan that lies in one of the task's `mNN-*` folders, else None."""
+    folder = os.path.dirname(path)
+    m = re.match(r"m(\d+)-", os.path.basename(folder))
+    if not m or os.path.realpath(os.path.dirname(folder)) != os.path.realpath(task_dir):
+        return None
+    return int(m.group(1))
+
+
 def target_plan(c, ns):
     """(path, milestone or None) of the document a planner revises or a plan reviewer reviews: --plan; in a program the
     current milestone's plan when it exists, else roadmap.md; in a single-plan task plan.md."""
     if ns.plan:
-        return os.path.abspath(expanduser(ns.plan)), None
+        path = os.path.abspath(expanduser(ns.plan))
+        return path, milestone_of(c.task_dir, path)
     if c.program:
         if c.ms is not None:
             hits = [h for h in sorted(glob.glob(os.path.join(glob.escape(c.task_dir), "m%02d-*" % c.ms))) if os.path.isdir(h)]
@@ -119,9 +130,18 @@ def work_dir(c):
     return None
 
 
+def repo_rel(c, path):
+    """`path` relative to the task's worktree, else to the main repo; None outside both. The worktree is tried first: it
+    usually lies inside the repo."""
+    rel = pl.relative_to(path, c.wt) if c.wt else None
+    if rel is None and c.repo_path != "unknown":
+        rel = pl.relative_to(path, c.repo_path)
+    return rel
+
+
 def to_worktree(c, path):
-    rel = pl.relative_to(path, c.repo_path) if c.repo_path != "unknown" else None
-    return os.path.join(c.wt, native(rel)) if (rel and c.wt) else path
+    rel = repo_rel(c, path) if c.wt else None
+    return os.path.join(c.wt, native(rel)) if rel else path
 
 
 def which_orch():
@@ -218,6 +238,32 @@ def assumed_text(c):
         if q.status == "assumed":
             out.append("".join(lines[q.start:q.end]).rstrip("\n"))
     return "\n\n".join(out)
+
+
+def clip(text, width):
+    """`text` on one line, at most `width` characters."""
+    text = " ".join(text.split())      # also the line breaks a header reader would honour inside a stored line
+    return text if len(text) <= width else text[:width - 3] + "..."
+
+
+def answers_text(c, ids):
+    """One line per answered question: those that name one of the steps `ids` first, newest first within each group."""
+    questions = qs.load_questions(c.task_dir)
+    states = qs.visibility(questions)
+    got = [q for q in questions if q.status == "answered" and states[q.n] != qs.NOT_NEEDED and q.answer
+           and not qs.is_hold_on(q.answer)]
+    wanted = set(i.lower() for i in ids)
+
+    def blocks(q):
+        return " ".join(q.fields.get("blocks", "").split()) or "all"
+
+    got.sort(key=lambda q: (q.answered_at or "", q.n), reverse=True)
+    got.sort(key=lambda q: not wanted.intersection(re.split(r"[,\s]+", blocks(q).lower())))      # stable
+    lines = ["- Q%d (blocks %s): %s -> %s" % (q.n, blocks(q), clip(q.text, ANSWER_Q_WIDTH), clip(q.answer, ANSWER_A_WIDTH))
+             for q in got[:ANSWER_LINES]]
+    if len(got) > ANSWER_LINES:
+        lines.append("%d more answered questions: %s" % (len(got) - ANSWER_LINES, qs.questions_path(c.task_dir)))
+    return "\n".join(lines)
 
 
 def fallback_text(c):
@@ -330,6 +376,24 @@ def checkpoint_text(c, role, ids_text, last_id):
     ])
 
 
+def planner_checkpoint_text(c, role, label):
+    """A planner writes one document: no steps to commit."""
+    head = "%s role %s" % (orch_head(c), sq(role))
+    return "\n".join([
+        "Run these as written (replace only the quoted placeholders):",
+        "",
+        "```",
+        "%s in_progress --note %s --log %s --pct 0" % (head, sq("writing %s" % label), sq("started %s" % label)),
+        "# at each meaningful boundary:",
+        "%s in_progress --log %s --pct %s" % (head, sq("<what you finished>"), sq(EST_PCT)),
+        "# when you finish:",
+        "%s done --note %s --log %s" % (head, sq("<one line>"), sq("done: <one line>")),
+        "# when you must stop:",
+        "%s blocked --note %s --log %s" % (head, sq("need: <what>"), sq("blocked: <what>")),
+        "```",
+    ])
+
+
 def review_checkpoint_text(c, role):
     """The reviewer's checkpoint commands. The task is the one holding status.md: in a program that is the program
     dir, not the milestone dir the plan and review file sit in."""
@@ -363,19 +427,13 @@ def where_text(c, role, tier, escalation, steps, extra_lines=()):
     out.append("- notes: %s (read earlier entries here; append with %s append notes --as %s)"
                % (os.path.join(c.task_dir, "notes.md"), orch_head(c), role))
     for s in steps:
-        sk = s.field_text("sketch")
-        if sk and not re.match(r"^none\b", sk, re.I):
-            path = sk.split()[0].strip("`")
-            if not os.path.isabs(path):
-                path = os.path.join(c.task_dir, native(path))
-            out.append("- sketch for step %s (non-binding): %s%s" % (s.id, path, "" if os.path.exists(path) else " (missing)"))
-        gd = s.field_text("guide")
-        if gd and not re.match(r"^none\b", gd, re.I):
-            path = gd.split()[0].strip("`")
-            if not os.path.isabs(path):
-                path = os.path.join(os.path.dirname(c.plan_path), native(path))
-            out.append("- guide for step %s (the planner's map of the pattern to copy; read it first, work its Checklist): %s%s"
-                       % (s.id, path, "" if os.path.exists(path) else " (missing)"))
+        for field, line in (("sketch", "- sketch for step %s (non-binding): %s%s"),
+                            ("guide", "- guide for step %s (the planner's map of the pattern to copy; read it first, work "
+                                      "its Checklist): %s%s")):
+            rel = pl.named_path(s.field_text(field))
+            if rel and (field == "guide" or pl.looks_like_file(rel)):
+                path, found = pl.find_named(rel, os.path.dirname(c.plan_path), c.task_dir)
+                out.append(line % (s.id, path, "" if found else " (missing)"))
     out.append("- role row: %s" % role)
     out.append("- tier: %s" % (tier or "not stated here (the spawn message names it)"))
     out.append("- escalation: %s" % (escalation or "none"))
@@ -453,7 +511,7 @@ def revision_parts(plan, keys, ids):
                     sup.append("%s supersedes this step or part of it: this revision wins.\n\n%s" % (head, block))
                 else:
                     parts.append("#" + block)
-            elif re.search(r"decision", sub.title, re.I):
+            elif pl.DECISION_HEAD_RE.match(sub.title) or re.search(r"decision", sub.title, re.I):
                 parts.append("#" + block)
             else:
                 kept = pl.filter_region(plan, sub.start + 1, sub.end, keys)
@@ -464,6 +522,27 @@ def revision_parts(plan, keys, ids):
         if parts:
             other.append("### %s\n\n%s" % (head, "\n\n".join(parts)))
     return sup, other
+
+
+def promise_text(step):
+    """The lines a step that depends on this one relies on."""
+    return "\n".join("\n".join(step.field_lines(f)) for f in ("contract", "done when") if step.field_lines(f))
+
+
+def current_text(plan, sid):
+    """A step as the briefs and `orch plan --step` print it: its binding block, then the earlier text it points back to."""
+    out = [plan.step(sid).text()]
+    for s in plan.earlier(sid):
+        n = plan.revision_of(s)
+        out.append("Earlier text of step %s (%s), which the block above points back to. Where the two differ, the block "
+                   "above wins:\n\n#%s" % (sid, "Revision %d" % n if n is not None else "the Steps section", s.text()))
+    return "\n\n".join(out)
+
+
+def amendment_texts(plan, sid):
+    """The revision blocks that amend a step's binding block; a superseding one is printed first, by revision_parts."""
+    return ["Revision %d amends this step:\n\n%s" % (n, s.text()) for n, s in plan.amendments(sid)
+            if not SUPERSEDE_RE.search(s.heading)]
 
 
 def depends_text(plan, steps, ids):
@@ -480,8 +559,10 @@ def depends_text(plan, steps, ids):
     out = []
     for d in sorted(want, key=order.index):
         s = plan.step(d)
-        out.append("### Step %s — %s\n\n%s" % (s.id, s.title, "\n".join(
-            "\n".join(s.field_lines(f)) for f in ("contract", "done when") if s.field_lines(f))))
+        out.append("### Step %s — %s\n\n%s" % (s.id, s.title, promise_text(s)))
+        for e in plan.earlier(d):
+            out.append("Earlier text of step %s, which the above points back to; where they differ, the above wins:\n\n%s"
+                       % (d, promise_text(e)))
     return "\n\n".join(out)
 
 
@@ -668,6 +749,7 @@ def build_work_brief(c, ns, ids, role, kind):
     decisions_at = len(out)
     out.append(None)       # Decisions: sliced below, once the steps' text says which entries they cite
     out.append(section("Assumed decisions", assumed_text(c)))
+    out.append(section("Answers from the user", answers_text(c, ids)))
     sup, other = ([], [])
     if not legacy:
         sup, other = revision_parts(plan, keys, ids)
@@ -677,7 +759,7 @@ def build_work_brief(c, ns, ids, role, kind):
         blocks = []
         if sup:
             blocks.append("Later revisions win over the plan and over earlier revisions.\n\n" + "\n\n".join(sup))
-        blocks.extend(s.text() for s in steps)
+        blocks.extend(current_text(plan, s.id) for s in steps)
         mine = rel_fields(c, "\n\n".join(blocks))
     out.append(section("Your steps", mine))
     out[decisions_at] = section("Decisions", decisions_slice(c, decisions_text(plan), keys, mine))
@@ -740,6 +822,10 @@ def branch_sha(c):
 
 
 RANGE_RE = re.compile(r"^(.+?)(\.\.\.?)(.+)$")
+RELATIVE_REF_RE = re.compile(r"[~^]|@\{")
+# names that mean something else in another checkout (`head` too: a case-insensitive filesystem reads it as HEAD)
+PER_CHECKOUT_RE = re.compile(r"^(?:@|[A-Z_]+|(?i:(?:[a-z]+_)*head)|(?:main-worktree|worktrees/[^/]+)/.*"
+                             r"|refs/(?:worktree|bisect|rewritten)/.*)$")
 
 
 def code_lines(c):
@@ -837,14 +923,16 @@ def narrow_range(c, tip, start=None):
 
 
 def check_range(repo, text):
-    """(left, op, right, right's sha) for a --range A..B or A...B; the refusals `orch brief review` and `orch diff` share."""
+    """(left, op, right, right's sha) for a --range A..B or A...B, its names resolved in the checkout `repo`; the refusals
+    `orch brief review` and `orch diff` share. A left side that depends on the checkout comes back as its sha."""
     m = RANGE_RE.match(text)
     if not m:
         raise OrchError("--range must look like A..B or A...B, got %r" % text, 1)
     left, op, right = m.groups()
     for side in (left, right):
         if merge.bad_ref(side):
-            raise OrchError("--range: %r is %s" % (side, merge.bad_ref(side)), 1)
+            hint = "; give `HEAD` or a sha" if RELATIVE_REF_RE.search(side) else ""
+            raise OrchError("--range: %r is %s%s" % (side, merge.bad_ref(side), hint), 1)
     sha = merge.commit_of(repo, right)
     if op == ".." and left.lower() == merge.empty_tree(repo):     # the whole-repository range: a tree, not a commit
         base_sha = left
@@ -852,7 +940,85 @@ def check_range(repo, text):
         base_sha = merge.commit_of(repo, left)
     if not sha or not base_sha:
         raise OrchError("--range %s does not resolve in %s" % (text, repo), 1)
+    if PER_CHECKOUT_RE.match(left):
+        left = base_sha
     return left, op, right, sha
+
+
+def refuse_moved_head(c, tip):
+    """Without --range the review reads the branch: a worktree HEAD elsewhere means the work is not (all) on it."""
+    if not c.wt:
+        return
+    head = merge.commit_of(c.wt, "HEAD")
+    if head == tip:
+        return
+    ref = merge.head_ref(c.wt)
+    at = ref[len("refs/heads/"):] if ref and ref.startswith("refs/heads/") else "detached"
+    raise OrchError("the worktree %s is at %s (%s), but the task branch %s ends at %s. Put the work on %s and check it out "
+                    "in the worktree, or name the commit to review with --range <left>..HEAD."
+                    % (c.wt, (head or "unknown")[:9], at, c.branch, tip[:9], c.branch), 2)
+
+
+def refuse_foreign_commit(c, right, sha, tip):
+    """A --range may only pin the task's work: the branch tip, a commit behind it, or the worktree's HEAD."""
+    if sha == tip or merge.git(c.repo_path, "merge-base", "--is-ancestor", sha, tip).ok:
+        return
+    if c.wt and sha == merge.commit_of(c.wt, "HEAD"):
+        return
+    raise OrchError("--range: %s is %s, which is not on the task branch %s (tip %s)%s; a review reads only the task's work"
+                    % (right, sha[:9], c.branch, tip[:9], " and is not the worktree HEAD" if c.wt else ""), 2)
+
+
+def previous_range(c, tip):
+    """`<sha>..<tip>` over what the last journaled code review line read, from its brief's `- range:`; None if unknown."""
+    lines = code_lines(c)
+    if not lines:
+        return None
+    last = lines[-1]
+    path = merge.brief_path(c.task_dir, "code", last.get("round"), c.program, c.ms, is_check(last), cycle_of(last))
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            head = [next(fh, "") for _ in range(60)]
+    except (OSError, TypeError):
+        return None
+    m = next((m for m in (re.match(r"^- range: (\S+)\s*$", l) for l in head) if m), None)
+    parts = RANGE_RE.match(m.group(1)) if m else None
+    if not parts or merge.bad_ref(parts.group(1)):
+        return None
+    left, op, _ = parts.groups()
+    if op == "...":
+        r = merge.git(c.repo_path, "merge-base", left, tip)
+        sha = r.text if r.ok else None
+    else:
+        sha = merge.commit_of(c.repo_path, left)
+    return "%s..%s" % (sha, tip) if sha and sha != tip else None
+
+
+def disputed_hint(c, tip, rnd, check):
+    """A batch that disputed every finding changed nothing: the way on is to read the findings' range again."""
+    again = previous_range(c, tip)
+    if not again:
+        return ""
+    return (" If findings were disputed and nothing was changed, name the range to read again: `%s brief review%s "
+            "--range %s`." % (orch_head(c), " --check" if check else " --round %d" % rnd, again))
+
+
+def refuse_empty_range(c, rng, reviewer="code", rnd=1, check=False):
+    """A review of no commit passes anything. The whole-repository range (the empty tree on the left) is exempt."""
+    left, op, right = RANGE_RE.match(rng).groups()
+    if op == ".." and left.lower() == merge.empty_tree(c.repo_path):
+        return
+    r = merge.git(c.repo_path, "rev-list", "--count", "%s..%s" % (left, right), "--")
+    if not r.ok:
+        raise OrchError("cannot list the commits of %s: %s" % (rng, merge.first_lines(r, 1)), 2)
+    if r.text != "0":
+        return
+    empty = merge.commit_of(c.repo_path, left) == right
+    why = "empty: both sides are %s" % right[:9] if empty else "reversed: %s is already in %s" % (right[:9], left)
+    note = " The fixes are not committed yet: commit them, then brief the check." if check else ""
+    if empty and reviewer == "code" and (check or rnd >= 2):
+        note += disputed_hint(c, right, rnd, check)
+    raise OrchError("the range %s holds no commit (%s); nothing was written.%s" % (rng, why, note), 2)
 
 
 def review_range(c, ns, tip, reviewer="code", rnd=1, check=False, start=None):
@@ -865,7 +1031,8 @@ def review_range(c, ns, tip, reviewer="code", rnd=1, check=False, start=None):
             raise OrchError("--whole-repo: cannot compute the empty tree in %s" % c.repo_path, 1)
         return "%s..%s" % (tree, tip), tip
     if ns.range:
-        left, op, _, sha = check_range(c.repo_path, ns.range)
+        left, op, right, sha = check_range(work_dir(c), ns.range)
+        refuse_foreign_commit(c, right, sha, tip)
         return "%s%s%s" % (left, op, sha), sha
     if reviewer == "code" and (rnd >= 2 or check):
         rng, why = narrow_range(c, tip, start)
@@ -1017,7 +1184,7 @@ def check_not_repinned(c, reviewer, rnd, path, sha):
 def build_review_brief(c, ns, reviewer, rnd, rng, sha, check=False, cycle=1, fresh=False, docs=False):
     whole = bool(getattr(ns, "whole_repo", False))
     plan = c.plan
-    steps = plan.steps
+    steps = [] if plan.legacy else plan.binding_blocks()
     all_files = []
     for s in steps:
         for p in s.files(c.repo_path if c.repo_path != "unknown" else None):
@@ -1076,14 +1243,20 @@ def build_review_brief(c, ns, reviewer, rnd, rng, sha, check=False, cycle=1, fre
     body.append(section("Summary", summary_text(plan)))
     body.append(section("Decisions", decisions_text(plan)))
     body.append(section("Assumed decisions", assumed_text(c)))
+    body.append(section("Answers from the user", answers_text(c, [s.id for s in steps])))
     if plan.legacy:
         body.append(section("Steps", whole_steps_text(c)))
     else:
         blocks = []
         for s in steps:
             lines = ["### Step %s — %s" % (s.id, s.title)]
-            for f in REVIEW_FIELDS:
-                lines.extend(s.field_lines(f))
+            n = plan.revision_of(s)
+            if n is None:
+                for f in REVIEW_FIELDS:
+                    lines.extend(s.field_lines(f))
+            else:      # printed whole under Revisions, once
+                lines[0] += " (binding text: Revision %d, under Revisions below%s)" % (
+                    n, "; it points back, so read `%s plan --step %s`" % (cli_head, s.id) if plan.earlier(s.id) else "")
             blocks.append("\n".join(lines))
         body.append(section("Steps (files, do, contract, done when)", "\n\n".join(blocks)))
     for key, title in (("files", "Files and areas touched"), ("risks", "Risks and unknowns"), ("verification", "Verification")):
@@ -1142,7 +1315,10 @@ def cmd_brief_review(ns, c, reviewer):
     tip = branch_sha(c)
     check_not_journaled(c, reviewer, rnd, check, cycle)
     start = fresh_round_start(c) if reviewer == "code" and not check else None
+    if not ns.range:
+        refuse_moved_head(c, tip)
     rng, sha = review_range(c, ns, tip, reviewer, rnd, check, start)
+    refuse_empty_range(c, rng, reviewer, rnd, check)
     text = build_review_brief(c, ns, reviewer, rnd, rng, sha, check, cycle, start is not None and not ns.range, docs)
     path = merge.brief_path(c.task_dir, reviewer, rnd, c.program, c.ms, check, cycle)
     with TaskLock(c.task_dir):
@@ -1240,7 +1416,7 @@ def cmd_brief_fix(ns, c):
     # the steps whose files a selected finding names on its `- file:` line; no such line: any mention in the findings
     file_lines = "\n".join(m.group(1) for w in wanted for m in re.finditer(r"^- file:[ \t]*(.*)$", blocks[w], re.M))
     haystack = file_lines if file_lines.strip() else findings_text
-    for s in plan.steps:
+    for s in ([] if plan.legacy else plan.binding_blocks()):
         keys = pl.Keys([], s.files(repo), c.roots)
         if keys.re and keys.re.search(haystack):
             steps.append(s)
@@ -1260,7 +1436,11 @@ def cmd_brief_fix(ns, c):
     if route_line:
         out.append(section("Cycle route (TIERS.md \u00a7 Fix rounds)", route_line[len("cycle route: "):]))
     out.append(section("Findings to fix (verbatim; record each resolution with %s finding resolve <id>)" % orch_head(c), findings_text))
-    out.append(section("Steps whose files the findings cite", rel_fields(c, "\n\n".join(s.text() for s in steps)) if steps else
+    sup = revision_parts(plan, keys, ids)[0] if steps else []
+    step_blocks = ["Later revisions win over the plan and over earlier revisions.\n\n" + "\n\n".join(sup)] if sup else []
+    for i in ids:
+        step_blocks += [current_text(plan, i)] + amendment_texts(plan, i)
+    out.append(section("Steps whose files the findings cite", rel_fields(c, "\n\n".join(step_blocks)) if steps else
                        ("(legacy plan: read the Steps section of %s)" % c.plan_path if plan.legacy else "")))
     out.append(section("Lessons", lessons_text(c, role, keys)))
     out.append(section("From the orchestrator (class and invariant)", read_extra(ns.extra)))
@@ -1312,12 +1492,13 @@ def cmd_brief_revise(ns, c):
     role = "planner"
     out = ["# Brief: revise %s, revision %d — %s/%s" % (os.path.basename(c.plan_path), n, c.repo_name, c.slug),
            section("Where you work", target_where(c, role, ns.tier, ns.escalation)),
-           section("Checkpoint commands", checkpoint_text(c, role, "revision %d" % n, "revision %d" % n)),
+           section("Checkpoint commands", planner_checkpoint_text(c, role, "revision %d" % n)),
            section("What to do",
                    "Append a `## Revision %d` section to %s. Never rewrite approved sections; a step the revision "
                    "restates is restated whole inside it. Run %s plan-check on the file and fix every FAIL before "
                    "you return." % (n, c.plan_path, orch_head(c))),
            section("Feedback to address", read_extra(ns.extra)),
+           section("Answers from the user", answers_text(c, [])),
            section("Lessons", lessons_text(c, role, pl.Keys([], [], c.roots))),
            section("If this brief is not enough", fallback_text(c))]
     text = "\n\n".join(out)

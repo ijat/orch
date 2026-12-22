@@ -62,7 +62,7 @@ print(json.dumps(out))
 def env_clean(**extra):
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"       # a check run leaves nothing behind in the repo
-    for k in ("ORCH_DATA", "ORCH_DIR", "CLAUDECODE"):     # CLAUDECODE: the same run from a Claude session, a terminal, the VM
+    for k in ("ORCH_DATA", "ORCH_DIR", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID"):     # CLAUDECODE and the session id: the same run from a Claude session, a terminal, the VM
         env.pop(k, None)
     env.update(extra)
     return env

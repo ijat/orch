@@ -642,8 +642,19 @@ def digest(task_dir, outcome, rounds, final):
     assumed = [r for r in journal if kind_of(r) == "assumed_decision"]
     if assumed:
         out.append("assumed decisions: %d" % len(assumed))
-        for r in assumed[:3]:
-            out.append("  %s (%s, reversible %s)" % (cli.clip(str(r.get("decision")), 70), r.get("role"), str(r.get("reversible")).lower()))
+        by_n = dict((q.n, q) for q in qs.load_questions(task_dir))
+
+        def changed_to(r):
+            """The user's later answer to an assumed question, when it differs from the assumed one."""
+            m = re.match(r"^Q(\d+):", str(r.get("question")))
+            q = by_n.get(int(m.group(1))) if m else None
+            return q.answer if q is not None and q.status == "answered" and q.answer != str(r.get("decision")) else None
+
+        for r in sorted(assumed, key=lambda r: changed_to(r) is None)[:3]:      # the changed ones first
+            new = changed_to(r)
+            out.append("  %s (%s, reversible %s)%s" % (cli.clip(str(r.get("decision") if new is None else new), 70),
+                                                      r.get("role"), str(r.get("reversible")).lower(),
+                                                      "" if new is None else " (changed by the user)"))
     else:
         out.append("assumed decisions: none")
     opens, waiting = qs.split_open(qs.load_questions(task_dir))

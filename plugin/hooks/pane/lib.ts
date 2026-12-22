@@ -1,6 +1,6 @@
 // Pure logic of the pane: no `$`, no JSX. register.tsx draws with it; the tests call it directly.
 import type {
-  ChangeDraft, Draft, DoctorReport, FreshName, FreshReason, FreshSettings, IndexStatus, ShowIf, StatusOption, StatusQuestion, StatusRole, StatusSession, StatusTask, Visibility,
+  ChangeDraft, Draft, DoctorReport, FreshName, FreshReason, FreshSettings, IndexStatus, QState, ShowIf, StatusOption, StatusQuestion, StatusRole, StatusSession, StatusTask, Visibility,
 } from '../../types'
 
 export type { FreshName, FreshReason, FreshSettings }
@@ -109,6 +109,10 @@ export function sortByAttention(tasks: readonly StatusTask[], now: number | null
 // A task of this folder, or one this very session drives (`this_session`, set by `orch status --json --session`; absent on
 // an older orch, then only the folder counts).
 export const isMine = (t: StatusTask) => t.in_cwd === true || t.this_session === true
+
+// Whether what is saved here is this session's to act on (wake, compact, auto-answer): it drives the task, or the task is
+// of this folder and no live session drives it (`driver_live`; absent on an older orch, then the folder counts).
+export const wakesHere = (t: StatusTask) => t.this_session === true || (t.in_cwd === true && t.driver_live !== true)
 
 // The tasks to show: this session's first (most recently updated first), then the rest by attention. With `all` off the
 // rest is this folder's tasks; a task of this session is never in both.
@@ -843,6 +847,39 @@ export const paneVisibility = (q: StatusQuestion, list: readonly StatusQuestion[
   currentId: string | null, sent: readonly StatusQuestion[] = []): Visibility =>
   paneStates(list.some(x => x.id === q.id) ? list : [...list, q], drafts, currentId, sent).get(q.id) ?? visibilityOf(q)
 
+// An open list as orch will print it once `answers` are on disk: their questions are gone, and a follow-up they show is
+// shown. One they rule out is left to orch to say (it may match a loosely typed label), so no draft of it is dropped on
+// this list's word. `drawn`: the list is only drawn and sent from, never kept; there such a follow-up counts as not
+// needed until orch has spoken, or the drafts of its other parents would offer it once its parent has left the list.
+export function afterAnswers(list: readonly StatusQuestion[], answers: Record<string, string> | undefined,
+  sent: readonly StatusQuestion[] = [], drawn = false): StatusQuestion[] {
+  const isIn = (q: StatusQuestion) => answers?.[q.id] !== undefined
+  if (!list.some(isIn)) return [...list]
+  const taken = Object.fromEntries(Object.entries(answers ?? {}).map(([id, answer]) => [id, { ...NO_DRAFT, confirmed: true, answer }]))
+  const states = paneStates(list, taken, null, sent)
+  return list.filter(q => !isIn(q)).map(q => {
+    const state = states.get(q.id)
+    return state === 'shown' || (drawn && state === 'not_needed') ? { ...q, visibility: state } : q
+  })
+}
+
+// The written answers a status read that began with `seen` has not covered.
+export const withoutWritten = (now: QState['written'], seen: QState['written']): QState['written'] =>
+  Object.fromEntries(Object.entries(now).flatMap(([taskId, answers]) => {
+    const left = Object.entries(answers).filter(([id, text]) => seen[taskId]?.[id] !== text)
+    return left.length > 0 ? [[taskId, Object.fromEntries(left)]] : []
+  }))
+
+// Whether `text`, as typed, is the `stored` answer: orch maps a loosely typed label to the label (case, spacing, a final
+// `.` or `!`), and the status clips a long answer with an ellipsis.
+export function sameAnswer(stored: string | null | undefined, text: string): boolean {
+  if (!stored) return false
+  const key = (a: string) => a.split(/\s+/).filter(Boolean).join(' ').toLowerCase()
+  const bare = (a: string) => a.replace(/[.!\s]+$/, '')
+  const [a, b] = [key(stored), key(text)]
+  return bare(a) === bare(b) || (a.endsWith('…') && b.startsWith(a.slice(0, -1)))
+}
+
 // How many of a group's newest sent questions the list always holds.
 export const SENT_ROWS = 5
 
@@ -1270,6 +1307,11 @@ export function freshStepKey(t: StatusTask): string {
   const cur = t.steps.current?.filter(Boolean) ?? []
   return `fresh:${t.id}:${cur.length > 0 ? cur.join('+') : `${t.state}-${t.steps.done ?? 0}`}`
 }
+
+// The session ids a fresh start replaced, newest last, as `$.store` keeps them; anything else stored reads as none.
+export const FRESH_REPLACED_MAX = 50
+export const replacedList = (stored: unknown): string[] => (Array.isArray(stored) ? stored.filter((x): x is string => typeof x === 'string') : [])
+export const withReplaced = (stored: unknown, id: string) => [...replacedList(stored).filter(x => x !== id), id].slice(-FRESH_REPLACED_MAX)
 
 // One text cut to `max` characters, the cut marked.
 export const cutText = (text: string, max = FRESH_CUT) => text.length <= max ? text : `${text.slice(0, max - 1)}…`

@@ -376,6 +376,17 @@ class TestEnd(FlowBase):
         self.assertIn("agent tokens reported: 3500 over 2 returns (reported context sizes, not spend)", out)
         self.assertIn("5h 20%→92%, 7d 50%→61%", out)
 
+    def test_digest_shows_a_changed_assumed_answer_with_its_present_value(self):
+        self.write_retro()
+        for i in range(4):
+            self.ok("ask", "Colour %d?" % i, "--options", "red :: warm|blue :: cool", "--recommended", "blue",
+                    "--reversible", "yes", "--assume", "blue", "-t", T)
+        self.ok("answer", "4", "red", "--change", "-t", T)
+        out, _ = self.ok("end", "merged", "--force", "-t", T)
+        self.assertIn("assumed decisions: 4", out)
+        self.assertIn("  red (orchestrator, reversible true) (changed by the user)\n", out)
+        self.assertEqual(out.count("(changed by the user)"), 1)
+
     def test_digest_has_no_token_line_when_no_return_reports_tokens(self):
         self.write_retro()
         self.ok("return", "implementer", "--outcome", "done", "-t", T)

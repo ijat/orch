@@ -781,7 +781,7 @@ export function drawPlaceholder(el: ElementTable<'terminal'>, frame: FmtFrame, s
 function inlineOf(el: ElementTable<'terminal'>, text: string, force?: Kind): RenderChildren[] {
   const { Text } = el
   return text.split(TOKEN).filter(Boolean).map((t, n) => {
-    if (t.startsWith('**') && t.endsWith('**') && t.length > 4) return <Text key={`t${n}`} bold color="#ffffff">{inlineOf(el, t.slice(2, -2), force)}</Text>
+    if (t.startsWith('**') && t.endsWith('**') && t.length > 4) return <Text key={`t${n}`} bold color="text">{inlineOf(el, t.slice(2, -2), force)}</Text>
     const isCode = t.startsWith('`') && t.endsWith('`') && t.length > 2
     if (!isCode && !IS_HEX.test(t)) return t
     const value = isCode ? t.slice(1, -1) : t

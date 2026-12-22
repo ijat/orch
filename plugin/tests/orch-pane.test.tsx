@@ -10,12 +10,12 @@ import {
   MEMORY_PROMPT, WAKE_TEXT, doctorAutoCount, doctorCouldNot, doctorProblems, doctorUnfixed, memoryStateOf, parseDoctor, acceptable, answerOf, answersArgv, autoPairs, historyRows, isCritical, metaText, nextInQueue, optionNote,
   pageCount, pickCurrent, pickedLabel, staleQuestion, togglePick, isChosen, isMulti, needsHoldRow, openListOf, skipFor,
   COMPACT_TOOL_FULL, COMPACT_WAKE_TEXT, busyReason,
-  FRESH_TOOL_FULL, FRESH_WAKE_TEXT, freshMode, lastTalkAt, freshStepKey, lastUserTexts, seedText, NO_FRESH,
+  FRESH_TOOL_FULL, FRESH_WAKE_TEXT, freshMode, lastTalkAt, freshStepKey, lastUserTexts, seedText, NO_FRESH, replacedList, withReplaced,
   BOUNDARY_CARRY_ON, boundaryWake, freshThreshold, parseFreshDue, freshDueFile, BOUNDARY_NOT_NOW,
   HOLD_TEXT, holdPassThrough, rowTimes, rowsAfter,
   PROMOTE_TEXT, SESSIONS_SHOWN, splitSessions,
   CHANGE_WAKE_TEXT, asksBecause, changeAnswerOf, changeArgv, changeEffects, differs, kindOf, listWindow, navList, paneVisibility, sendPairs,
-  sentEntry, staleChange, isLastToAsk,
+  sentEntry, staleChange, isLastToAsk, afterAnswers, sameAnswer, withoutWritten,
 } from '../hooks/pane/lib'
 import type { FreshDue, ItemState, MdLine } from '../hooks/pane/lib'
 import type { DoctorReport, Draft, IndexStatus, StatusQuestion, StatusRole, StatusSession, StatusTask } from '../types'
@@ -125,6 +125,12 @@ type World = {
   // The verbs of the actions (close, focus, release, adopt, open, check ask|override), answered by this when set; it may return a
   // promise (a call that waits) or throw (a call that times out). Recorded in `paRuns` like the reads.
   paDo?: (args: string[]) => Ran | Promise<Ran>
+  // A wake (`prompt.submit`) does not resolve until this settles: the turn it started is still running.
+  submitHang?: Promise<unknown>
+  // The pane's `orch status` reads started while this is set answer only when it settles, with what was on disk then.
+  statusHang?: Promise<unknown>
+  // `orch answers` and `orch answer --change` runs started while this is set write and answer only when it settles.
+  writeHang?: Promise<unknown>
 }
 
 const INDEX: IndexStatus = {
@@ -298,14 +304,20 @@ function world(on: On, result: Ran = { exitCode: 0, stdout: OUTPUT, stderr: '' }
     if (e.argv.includes('answers')) {
       w.answers.push([...e.argv])
       w.order.push('answers')
-      if (w.answered.exitCode === 0) w.onAnswers([...e.argv])
-      return { value: { ...w.answered, isStdoutTruncated: false, isStderrTruncated: false } }
+      const write = () => {
+        if (w.answered.exitCode === 0) w.onAnswers([...e.argv])
+        return { value: { ...w.answered, isStdoutTruncated: false, isStderrTruncated: false } }
+      }
+      return w.writeHang ? w.writeHang.then(write) : write()
     }
     if (e.argv.includes('answer') && e.argv.includes('--change')) {
       w.changes.push([...e.argv])
       w.order.push('change')
-      if (w.changed.exitCode === 0) w.onChange()
-      return { value: { ...w.changed, isStdoutTruncated: false, isStderrTruncated: false } }
+      const write = () => {
+        if (w.changed.exitCode === 0) w.onChange()
+        return { value: { ...w.changed, isStdoutTruncated: false, isStderrTruncated: false } }
+      }
+      return w.writeHang ? w.writeHang.then(write) : write()
     }
     if (e.argv.includes('--question-ids')) {
       w.idRuns.push([...e.argv])
@@ -324,7 +336,8 @@ function world(on: On, result: Ran = { exitCode: 0, stdout: OUTPUT, stderr: '' }
     const ran = isIndex ? w.index
       : w.refuseSession && e.argv.includes('--session') ? { exitCode: 1, stdout: '', stderr: "orch: unrecognized argument '--session'" }
       : w.result
-    return { value: { ...ran, isStdoutTruncated: false, isStderrTruncated: false } }
+    const read = () => ({ value: { ...ran, isStdoutTruncated: false, isStderrTruncated: false } })
+    return !isIndex && w.statusHang ? w.statusHang.then(read) : read()
   })
   on('turn.complete', () => ({ text: '' }))
   on('prompt.read', () => ({ value: { text: w.box, cursor: w.box.length } }))
@@ -333,10 +346,11 @@ function world(on: On, result: Ran = { exitCode: 0, stdout: OUTPUT, stderr: '' }
     w.box = e.text
     return { isFilled: true } as never
   })
-  on('prompt.submit', (_, e) => {
+  on('prompt.submit', async (_, e) => {
     w.submits.push({ ...e })
     w.wakes.push(e.text)
     w.order.push('wake')
+    await w.submitHang
     return { text: e.text }
   })
   on('ui.notify', (_, e) => {
@@ -2067,9 +2081,13 @@ function haiku(on: On, reply: (prompt: string) => string | { reason: 'api-error'
 }
 
 // $.store in memory, in insertion order, as the engine keeps it.
+// An `Error` as a stored value makes reading that key fail.
 function memStore(on: On, seed: Record<string, unknown> = {}) {
   const map = new Map<string, unknown>(Object.entries(seed))
-  on('store.get', (_, e) => ({ value: map.get(e.key) }))
+  on('store.get', (_, e) => {
+    const value = map.get(e.key)
+    return value instanceof Error ? { deny: value.message } : { value }
+  })
   on('store.set', (_, e) => {
     map.set(e.key, e.value)
     return { value: undefined }
@@ -2863,6 +2881,962 @@ test('an answer travels as one argv element after `--`, never through a shell', 
   await ui.unmount()
 })
 
+// -- typed text -----------------------------------------------------------------------------------
+// What the field shows is what an action acts on. `kind: 'change'` is a keystroke: it reaches `onInput`, never Enter.
+
+const sentArgs = (w: World, n = 0) => (w.answers[n] ?? []).slice(7)
+
+test('typed text goes with Send in place of the preselection, and typing alone changes nothing', async ($, on) => {
+  const { ui, w, store } = await pane($, on, [withQs(PROGRAM, [mkq(1)])])
+  await ui.input({ key: 'app/build:Q1:own', text: 'my words', kind: 'change' })
+  expect(draftsKept(store)).toEqual({})
+  expect(w.answers).toEqual([])
+  await ui.press({ key: 'send:app/build' })
+  expect(sentArgs(w)).toEqual(['Q1', 'my words'])
+  await ui.unmount()
+})
+
+test('Next and Previous take the typed text of the question they leave', async ($, on) => {
+  const { ui, w, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), mkq(3)])])
+  await ui.input({ key: 'app/build:Q1:own', text: 'first words', kind: 'change' })
+  await ui.press({ key: 'nav-next:app/build' })
+  expect(draftsKept(store).Q1?.answer).toBe('first words')
+  await ui.input({ key: 'app/build:Q2:own', text: 'second words', kind: 'change' })
+  await ui.press({ key: 'nav-prev:app/build' })
+  expect(await allText(ui)).toContain('Should item 1 change?')
+  await ui.press({ key: 'send:app/build' })
+  expect(sentArgs(w)).toEqual(['Q1', 'first words', 'Q2', 'second words'])
+  await ui.unmount()
+})
+
+test('Skip keeps the typed text and does not send it', async ($, on) => {
+  const { ui, w, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2)])])
+  await ui.input({ key: 'app/build:Q1:own', text: 'kept words', kind: 'change' })
+  await ui.press({ key: 'skip:app/build' })
+  expect(draftsKept(store).Q1).toMatchObject({ custom: 'kept words', confirmed: false, skipped: true })
+  await ui.press({ key: 'app/build:Q2:o1' })
+  await ui.press({ key: 'send:app/build' })
+  expect(sentArgs(w)).toEqual(['Q2', 'Change'])
+  await ui.unmount()
+})
+
+test('a click after typing wins over the text, and typing after the click wins again', async ($, on) => {
+  const { ui, w, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2)])])
+  await ui.input({ key: 'app/build:Q1:own', text: 'some words', kind: 'change' })
+  await ui.press({ key: 'app/build:Q1:o1' })
+  expect(draftsKept(store).Q1).toMatchObject({ custom: null, answer: 'Change' })
+  await ui.input({ key: 'app/build:Q1:own', text: 'other words', kind: 'change' })
+  await ui.press({ key: 'send:app/build' })
+  expect(sentArgs(w)).toEqual(['Q1', 'other words'])
+  await ui.unmount()
+})
+
+test('a typed answer cleared to nothing is taken back, and a clicked option stays', async ($, on) => {
+  const { ui, w } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2)])])
+  await ui.press({ key: 'app/build:Q1:o1' })
+  await ui.input({ key: 'app/build:Q1:own', text: 'old words' })
+  await ui.input({ key: 'app/build:Q1:own', text: '', kind: 'change' })
+  await ui.press({ key: 'nav-next:app/build' })
+  await ui.input({ key: 'app/build:Q2:own', text: 'old words too' })
+  await ui.input({ key: 'app/build:Q2:own', text: '  ', kind: 'change' })
+  await ui.press({ key: 'send:app/build' })
+  expect(sentArgs(w)).toEqual(['Q1', 'Change', 'Q2', 'Keep'])
+  await ui.unmount()
+})
+
+test('another row and Accept recommended take the typed text before they act', async ($, on) => {
+  const { ui, w, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), mkq(3)])])
+  await ui.input({ key: 'app/build:Q1:own', text: 'row words', kind: 'change' })
+  await ui.press({ key: 'row:app/build:Q2' })
+  expect(draftsKept(store).Q1?.answer).toBe('row words')
+  await ui.input({ key: 'app/build:Q2:own', text: 'accept words', kind: 'change' })
+  await ui.press({ key: 'accept:app/build' })
+  await ui.press({ key: 'send:app/build' })
+  expect(sentArgs(w)).toEqual(['Q1', 'row words', 'Q2', 'accept words', 'Q3', 'Keep'])
+  await ui.unmount()
+})
+
+test('another group takes the typed text, and folding the section keeps it in the field', async ($, on) => {
+  const { ui, store } = await pane($, on, [withQs(PROGRAM, [mkq(1, { group: 'look' }), mkq(2, { group: 'api' })])])
+  await ui.input({ key: 'app/build:Q1:own', text: 'group words', kind: 'change' })
+  await ui.press({ key: 'group:app/build:api' })
+  expect(draftsKept(store).Q1?.answer).toBe('group words')
+  await ui.press({ key: 'group:app/build:look' })
+  await ui.press({ key: 'row:app/build:Q1' })
+  await ui.input({ key: 'app/build:Q1:own', text: 'folded words', kind: 'change' })
+  await ui.press({ key: 'needs-fold:app/build' })
+  await ui.press({ key: 'needs-fold:app/build' })
+  expect(await allText(ui)).toContain('● Your answer: folded words')
+  await ui.unmount()
+})
+
+test('Change answer sends what the change field holds', async ($, on) => {
+  const sent = q7Sent('my own way', { detail: 'full', options: Q7_OPTIONS })
+  const task = withQs(PROGRAM, [mkq(9)], [sent], 1)
+  const { ui, w } = await pane($, on, [task])
+  w.ids = extraOut(task, q7Full('my own way'))
+  await ui.press({ key: 'nav-prev:app/build' })
+  await ui.press({ key: 'chg:app/build:Q7:o1' })
+  await ui.input({ key: 'chg:app/build:Q7:own', text: 'another way', kind: 'change' })
+  await ui.press({ key: 'chg-send:app/build' })
+  expect((w.changes[0] ?? []).slice(-2)).toEqual(['Q7', 'another way'])
+  await ui.unmount()
+})
+
+test('a second Send while the first wake is still running writes its answers, and the first clears nothing of it', async ($, on) => {
+  const { ui, w, clock } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), mkq(3)])])
+  let release = () => {}
+  w.submitHang = new Promise<void>(done => { release = done })
+  await ui.press({ key: 'app/build:Q1:o1' })
+  const first = ui.press({ key: 'send:app/build' })
+  await clock.settle()
+  expect(w.wakes).toHaveLength(1)
+  await ui.press({ key: 'row:app/build:Q2' })
+  await ui.press({ key: 'app/build:Q2:o1' })
+  w.answered = { exitCode: 1, stdout: '', stderr: 'orch: boom' }
+  await ui.press({ key: 'send:app/build' })
+  expect(w.answers).toHaveLength(2)
+  expect(await allText(ui)).toContain('orch answers failed: orch: boom')
+  release()
+  await first
+  expect(await allText(ui)).toContain('orch answers failed: orch: boom')
+  await ui.unmount()
+})
+
+// -- what a writer of answers knows while its wake is still running ----------------------------------
+
+const gone = (n: number, over: Partial<StatusQuestion> = {}) =>
+  mkq(n, { status: 'answered', answer: 'Change', answered: '2026-10-29T10:31Z', ...over })
+// The next `orch answers` leaves `open` (and `sent` in the history) on disk.
+const writes = (w: World, open: StatusQuestion[], sent: StatusQuestion[]) => {
+  w.onAnswers = () => { w.result = { exitCode: 0, stdout: output(withQs(PROGRAM, open, sent, sent.length)), stderr: '' } }
+}
+// Every wake from here stays unresolved until the returned call.
+const holdWake = (w: World) => {
+  let release = () => {}
+  w.submitHang = new Promise<void>(done => { release = done })
+  return () => release()
+}
+const lastPairs = (w: World) => {
+  const argv = w.answers.at(-1) ?? []
+  return argv.slice(argv.indexOf('--') + 1)
+}
+
+test('with the wake held, a sent question is not offered, counted or sent again', async ($, on) => {
+  const { ui, w, clock } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2)])])
+  writes(w, [mkq(2)], [gone(1)])
+  const release = holdWake(w)
+  await ui.press({ key: 'app/build:Q1:o1' })
+  const first = ui.press({ key: 'send:app/build' })
+  await clock.settle()
+  expect(w.wakes).toHaveLength(1)
+  expect(await buttonText(ui, 'needs-fold:app/build')).toMatch(/· 1 (open|ready to send) /)
+  expect(await allText(ui)).toContain('Should item 2 change?')   // the next open one comes into view
+  writes(w, [], [gone(1), gone(2)])
+  await ui.press({ key: 'app/build:Q2:o1' })
+  const second = ui.press({ key: 'send:app/build' })
+  await clock.settle()
+  expect(lastPairs(w)).toEqual(['Q2', 'Change'])
+  release()
+  await first
+  await second
+  await ui.unmount()
+})
+
+test('a sent question of a loaded second group is not offered again, also when its group cannot be read again', async ($, on) => {
+  const open = [mkq(1, { group: 'look' }), mkq(3, { group: 'api' }), mkq(4, { group: 'api' })]
+  const api = (ids: StatusQuestion[]) => output({ ...withQs(PROGRAM, open), questions: { ...qblock(open), open_group: 'api', open: ids } })
+  const { ui, w, clock } = await pane($, on, [withQs(PROGRAM, open)])
+  w.groups.api = api(open.slice(1))
+  const release = holdWake(w)
+  w.onAnswers = () => {
+    w.groups = {}   // the group read after the write fails: what was fetched before is all the pane holds
+    w.result = { exitCode: 0, stdout: output(withQs(PROGRAM, [open[0]!, open[2]!], [gone(3, { group: 'api' })], 1)), stderr: '' }
+  }
+  await ui.press({ key: 'group:app/build:api' })
+  await ui.press({ key: 'app/build:Q3:o1' })
+  const first = ui.press({ key: 'send:app/build' })
+  await clock.settle()
+  expect(w.wakes).toHaveLength(1)
+  expect(await allText(ui)).toContain('Should item 4 change?')
+  expect(await buttonText(ui, 'row:app/build:Q3') ?? '').not.toMatch(/(open|ready to send)$/)
+  expect(await ui.find({ type: 'Button', key: 'app/build:Q3:o0' })).toBeUndefined()
+  await ui.press({ key: 'app/build:Q4:o1' })
+  const second = ui.press({ key: 'send:app/build' })
+  await clock.settle()
+  expect(lastPairs(w)).toEqual(['Q4', 'Change'])
+  release()
+  await first
+  await second
+  await ui.unmount()
+})
+
+test('a poll in flight since before the write is waited out, then the status is read again', async ($, on) => {
+  const { ui, w, clock } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2)])])
+  let answer = () => {}
+  w.statusHang = new Promise<void>(done => { answer = done })
+  await clock.advance(8000)   // the poll starts and reads the file as it is now
+  w.statusHang = undefined
+  writes(w, [mkq(2)], [gone(1)])
+  const release = holdWake(w)
+  await ui.press({ key: 'app/build:Q1:o1' })
+  const first = ui.press({ key: 'send:app/build' })
+  await clock.settle()
+  expect(w.wakes).toHaveLength(0)   // waiting for the poll
+  answer()
+  await clock.advance(200)
+  expect(w.wakes).toHaveLength(1)
+  expect(await buttonText(ui, 'needs-fold:app/build')).toMatch(/· 1 (open|ready to send) /)
+  expect(await allText(ui)).toContain('Should item 2 change?')
+  release()
+  await first
+  await ui.unmount()
+})
+
+test('a failed read after the write frees Send and still wakes once', async ($, on) => {
+  const { ui, w, clock } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2)])])
+  w.onAnswers = () => { w.result = { exitCode: 1, stdout: '', stderr: 'orch: boom' } }
+  const release = holdWake(w)
+  await ui.press({ key: 'app/build:Q1:o1' })
+  const reads = w.runs.length
+  const first = ui.press({ key: 'send:app/build' })
+  await clock.settle()
+  expect(w.runs.length).toBe(reads + 1)   // the read after the write was tried
+  expect(w.wakes).toHaveLength(1)
+  expect(await allText(ui)).not.toContain('sending…')
+  release()
+  await first
+  expect(w.wakes).toHaveLength(1)
+  await ui.unmount()
+})
+
+test('a changed answer shows as changed while its wake is held', async ($, on) => {
+  const sent = (answer: string) => q7Sent(answer, { detail: 'full', options: Q7_OPTIONS })
+  const task = (answer: string) => withQs(PROGRAM, [mkq(9)], [sent(answer)], 1)
+  const { ui, w, clock } = await pane($, on, [task('Add a limit')])
+  w.ids = extraOut(task('Add a limit'), q7Full('Add a limit'))
+  w.onChange = () => {
+    w.ids = extraOut(task('No limit'), q7Full('No limit'))
+    w.result = { exitCode: 0, stdout: output(task('No limit')), stderr: '' }
+  }
+  const release = holdWake(w)
+  await ui.press({ key: 'nav-prev:app/build' })
+  await ui.press({ key: 'chg:app/build:Q7:o1' })
+  const change = ui.press({ key: 'chg-send:app/build' })
+  await clock.settle()
+  expect(w.wakes).toHaveLength(1)
+  expect(await buttonText(ui, 'chg:app/build:Q7:o1')).toMatch(/^● No limit +your answer$/)
+  release()
+  await change
+  await ui.unmount()
+})
+
+test('with Auto-answer on, a Send wakes once, also when the write brings up a question it could answer', async ($, on) => {
+  const { ui, w, clock } = await pane($, on, [withQs(PROGRAM, [critical(1)])])
+  await ui.press({ key: 'tab:more' })
+  await ui.press({ key: 'opt-auto' })
+  await ui.press({ key: 'tab:more' })   // and back
+  writes(w, [mkq(2)], [gone(1, { answer: 'Delete' })])
+  const release = holdWake(w)
+  await ui.press({ key: 'app/build:Q1:o0' })
+  const send = ui.press({ key: 'send:app/build' })
+  await clock.settle()
+  expect(w.answers).toHaveLength(1)
+  expect(w.wakes).toHaveLength(1)
+  expect(await allText(ui)).toContain('Should item 2 change?')
+  release()
+  await send
+  await ui.unmount()
+})
+
+test('what Auto-answer has answered is not offered while its wake is held', async ($, on) => {
+  const { ui, w, clock } = await pane($, on, [withQs(PROGRAM, [mkq(1), critical(2)])])
+  writes(w, [critical(2)], [gone(1, { status: 'assumed', answer: 'Keep' })])
+  const release = holdWake(w)
+  await ui.press({ key: 'tab:more' })
+  const auto = ui.press({ key: 'opt-auto' })
+  await clock.settle()
+  expect(w.wakes).toHaveLength(1)
+  await ui.press({ key: 'tab:more' })   // and back
+  expect(await buttonText(ui, 'needs-fold:app/build')).toContain('· 1 open ')
+  expect(await allText(ui)).toContain('Delete item 2 for good?')
+  expect(await ui.find({ type: 'Button', key: 'app/build:Q1:o0' })).toBeUndefined()
+  release()
+  await auto
+  await ui.unmount()
+})
+
+// -- what a person does while answers are being written ---------------------------------------------
+// The pane stays live from the press on Send until the status has been read back. `holdWrite`: the `orch answers` started
+// from here writes and returns only at the returned call.
+
+const holdWrite = (w: World) => {
+  let release = () => {}
+  w.writeHang = new Promise<void>(done => { release = done })
+  return () => { w.writeHang = undefined; release() }
+}
+const typeIn = (ui: Ui, n: number, text: string) => ui.input({ key: `app/build:Q${n}:own`, text, kind: 'change' })
+const unusedToasts = (w: World) => w.toasts.filter(t => t.includes('not used'))
+// Presses Send on a clicked Q1 and leaves it held in `orch answers`; the write leaves `open` on disk.
+async function sendQ1(p: { ui: Ui; w: World; clock: MockClock }, open: StatusQuestion[], sent = [gone(1)]) {
+  await p.ui.press({ key: 'app/build:Q1:o1' })
+  writes(p.w, open, sent)
+  const release = holdWrite(p.w)
+  const done = p.ui.press({ key: 'send:app/build' })
+  await p.clock.settle()
+  expect(await allText(p.ui)).toContain('sending…')
+  return async () => {
+    release()
+    await done
+    await p.clock.settle()
+  }
+}
+
+// Every way the late text of the sent question leaves its field: none makes it an answer.
+const LATE: [string, (ui: Ui) => Promise<unknown>][] = [
+  ['left in the field', async () => {}],
+  ['submitted with Enter', ui => ui.input({ key: 'app/build:Q1:own', text: 'late words' })],
+  ['left by Next', ui => ui.press({ key: 'nav-next:app/build' })],
+  ['left by a row', ui => ui.press({ key: 'row:app/build:Q3' })],
+  ['left by Skip', ui => ui.press({ key: 'skip:app/build' })],
+  ['left by Accept recommended', ui => ui.press({ key: 'accept:app/build' })],
+  ['left by folding the section', async ui => {
+    await ui.press({ key: 'needs-fold:app/build' })
+    await ui.press({ key: 'needs-fold:app/build' })
+  }],
+  ['left by the scope switch', ui => ui.press({ key: 'scope' })],
+]
+for (const [how, act] of LATE) {
+  test(`text typed for a question while it is being sent, ${how}, is told as unused and joins no later Send`, async ($, on) => {
+    const p = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), mkq(3)])])
+    const { ui, w, store } = p
+    const finish = await sendQ1(p, [mkq(2), mkq(3)])
+    await typeIn(ui, 1, 'late words')
+    await act(ui)
+    await finish()
+    expect(sentArgs(w)).toEqual(['Q1', 'Change'])
+    expect(draftsKept(store).Q1).toBeUndefined()
+    await ui.press({ key: 'row:app/build:Q2' })
+    await ui.press({ key: 'app/build:Q2:o1' })
+    expect(await buttonText(ui, 'send:app/build')).toBe(how.includes('Accept') ? 'Send 2 answers' : 'Send 1 answer')
+    writes(w, [mkq(3)], [gone(1), gone(2)])
+    await ui.press({ key: 'send:app/build' })
+    expect(lastPairs(w)).toEqual(how.includes('Accept') ? ['Q2', 'Change', 'Q3', 'Keep'] : ['Q2', 'Change'])
+    expect(unusedToasts(w)).toHaveLength(1)
+    expect(unusedToasts(w)[0]).toContain('Question 1 is no longer open')
+    await ui.unmount()
+  })
+}
+
+test('text typed in another open question during a Send stays in view, and is sent with the next one', async ($, on) => {
+  const p = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), mkq(3)])])
+  const { ui, w, store } = p
+  const finish = await sendQ1(p, [mkq(2), mkq(3)])
+  await ui.press({ key: 'row:app/build:Q3' })
+  await typeIn(ui, 3, 'half a sen')
+  await finish()
+  expect(await allText(ui)).toContain('Should item 3 change?')
+  expect(draftsKept(store)).toEqual({})   // still only in the field
+  await typeIn(ui, 3, 'half a sentence')
+  await ui.press({ key: 'row:app/build:Q3' })
+  await ui.press({ key: 'send:app/build' })
+  expect(lastPairs(w)).toEqual(['Q3', 'half a sentence'])
+  expect(unusedToasts(w)).toEqual([])
+  await ui.unmount()
+})
+
+test('a Send pressed with an unsent question in view leaves that one in view', async ($, on) => {
+  const p = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), mkq(3)])])
+  const { ui, w, clock } = p
+  await ui.press({ key: 'app/build:Q1:o1' })
+  await ui.press({ key: 'row:app/build:Q3' })
+  writes(w, [mkq(2), mkq(3)], [gone(1)])
+  const release = holdWrite(w)
+  const send = ui.press({ key: 'send:app/build' })
+  await clock.settle()
+  await typeIn(ui, 3, 'half a sen')
+  release()
+  await send
+  expect(sentArgs(w)).toEqual(['Q1', 'Change'])
+  expect(await allText(ui)).toContain('Should item 3 change?')
+  await ui.unmount()
+})
+
+// Where a press during a Send takes the view, with four questions of which Q1 is being sent.
+const MOVES: [string, (ui: Ui) => Promise<unknown>, string][] = [
+  ['a click on an option of a later question', async ui => {
+    await ui.press({ key: 'row:app/build:Q3' })
+    await ui.press({ key: 'app/build:Q3:o1' })
+  }, 'Should item 3 change?'],
+  ['Enter in a later question', async ui => {
+    await ui.press({ key: 'row:app/build:Q3' })
+    await ui.input({ key: 'app/build:Q3:own', text: 'my words' })
+  }, 'Should item 3 change?'],
+  ['Skip on a later question', async ui => {
+    await ui.press({ key: 'row:app/build:Q3' })
+    await ui.press({ key: 'skip:app/build' })
+  }, 'Should item 4 change?'],
+  ['Previous from a later question', async ui => {
+    await ui.press({ key: 'row:app/build:Q4' })
+    await ui.press({ key: 'nav-prev:app/build' })
+  }, 'Should item 3 change?'],
+  ['folding with text in a later question', async ui => {
+    await ui.press({ key: 'row:app/build:Q3' })
+    await typeIn(ui, 3, 'my words')
+    await ui.press({ key: 'needs-fold:app/build' })
+    await ui.press({ key: 'needs-fold:app/build' })
+  }, 'Should item 3 change?'],
+  ['a click on another option of the sent question', ui => ui.press({ key: 'app/build:Q1:o0' }), 'Should item 2 change?'],
+  ['the way back to the sent question', async ui => {
+    await ui.press({ key: 'row:app/build:Q3' })
+    await ui.press({ key: 'row:app/build:Q1' })
+  }, 'Should item 2 change?'],
+]
+for (const [how, act, shown] of MOVES) {
+  test(`the view after a Send, with ${how} meanwhile`, async ($, on) => {
+    const p = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), mkq(3), mkq(4)])])
+    const finish = await sendQ1(p, [mkq(2), mkq(3), mkq(4)])
+    await act(p.ui)
+    await finish()
+    expect(await allText(p.ui)).toContain(shown)
+    await p.ui.unmount()
+  })
+}
+
+test('another group and a sent question from History stay in view when a Send ends', async ($, on) => {
+  const [a, b] = [mkq(3, { group: 'api' }), mkq(4, { group: 'api' })]
+  const old = sentQ(9, 'Keep', { group: 'look' })
+  const open = [mkq(1, { group: 'look' }), mkq(2, { group: 'look' }), a, b]
+  const p = await pane($, on, [withQs(PROGRAM, open, [old], 1)])
+  const { ui, w } = p
+  const task = withQs(PROGRAM, open)
+  w.groups.api = output({ ...task, questions: { ...qblock(open), open_group: 'api', open: [a, b] } })
+  const finish = await sendQ1(p, open.slice(1), [gone(1, { group: 'look' }), old])
+  await ui.press({ key: 'group:app/build:api' })
+  await ui.press({ key: 'row:app/build:Q4' })
+  await typeIn(ui, 4, 'half a sen')
+  await finish()
+  expect(await allText(ui)).toContain('Should item 4 change?')
+
+  // The same, with the change view of an old answer.
+  await ui.press({ key: 'group:app/build:look' })
+  await ui.press({ key: 'app/build:Q2:o1' })
+  w.onAnswers = () => {
+    const left = withQs(PROGRAM, [a, b], [gone(2, { group: 'look' }), gone(1, { group: 'look' }), old], 3)
+    // The CLI lists a group whose questions are all answered too.
+    const groups = [...left.questions.groups, { group: 'look', label: 'look', counts: counts(0, 3) }]
+    w.result = { exitCode: 0, stdout: output({ ...left, questions: { ...left.questions, groups } }), stderr: '' }
+  }
+  const release = holdWrite(w)
+  const send = ui.press({ key: 'send:app/build' })
+  await p.clock.settle()
+  await ui.press({ key: 'tab:history' })
+  await ui.press({ key: 'hist:Q9' })
+  await ui.press({ key: 'hist-change:Q9' })
+  release()
+  await send
+  expect(await allText(ui)).toContain('Question 9: Item 9')
+  expect(await buttonText(ui, 'chg-keep:app/build')).toBe('Keep it')
+  await ui.unmount()
+})
+
+test('text typed for a question while Auto-answer takes it is told as unused and joins no later Send', async ($, on) => {
+  const { ui, w, clock, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), critical(2)])])
+  writes(w, [critical(2)], [gone(1, { status: 'assumed', answer: 'Keep' })])
+  const release = holdWrite(w)
+  await ui.press({ key: 'tab:more' })
+  const auto = ui.press({ key: 'opt-auto' })
+  await clock.settle()
+  expect(w.answers).toHaveLength(1)
+  await ui.press({ key: 'tab:more' })   // and back
+  await typeIn(ui, 1, 'late words')
+  release()
+  await auto
+  await clock.settle()
+  expect(unusedToasts(w)).toHaveLength(1)
+  expect(unusedToasts(w)[0]).toContain('Question 1 is no longer open')
+  await ui.press({ key: 'app/build:Q2:o1' })
+  await ui.press({ key: 'send:app/build' })
+  expect(lastPairs(w)).toEqual(['Q2', 'Keep it'])
+  expect(draftsKept(store).Q1).toBeUndefined()
+  await ui.unmount()
+})
+
+test('Auto-answer leaves what the person answered while it wrote another task\'s answers', async ($, on) => {
+  const other = withQs({ ...OTHER, in_cwd: true }, [mkq(1), mkq(2)])
+  const { ui, w, clock } = await pane($, on, [withQs(PROGRAM, [mkq(1)]), other])
+  const release = holdWrite(w)
+  await ui.press({ key: 'tab:more' })
+  const auto = ui.press({ key: 'opt-auto' })
+  await clock.settle()
+  await ui.press({ key: 'tab:more' })   // and back
+  await ui.press({ key: 'other/fix:Q1:o1' })
+  release()
+  await auto
+  await clock.settle()
+  expect(w.answers.map(a => a.slice(a.indexOf('-t') + 1).filter(x => !/^-|^orch-pane$/.test(x))))
+    .toEqual([['app/build', 'Q1', 'Keep'], ['other/fix', 'Q2', 'Keep']])
+  await ui.unmount()
+})
+
+test('text for a question answered elsewhere is told as unused and joins no Send, in its field or already taken', async ($, on) => {
+  const { ui, w, clock, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), mkq(3), mkq(4)])])
+  await typeIn(ui, 1, 'taken words')
+  await ui.press({ key: 'nav-next:app/build' })
+  await typeIn(ui, 2, 'field words')
+  w.result = { exitCode: 0, stdout: output(withQs(PROGRAM, [mkq(3), mkq(4)], [gone(1), gone(2)], 2)), stderr: '' }
+  await clock.advance(8000)
+  expect(unusedToasts(w)).toHaveLength(1)
+  expect(unusedToasts(w)[0]).toContain('Questions 1, 2 are no longer open')
+  await ui.press({ key: 'app/build:Q3:o1' })
+  await ui.press({ key: 'send:app/build' })
+  expect(sentArgs(w)).toEqual(['Q3', 'Change'])
+  expect(draftsKept(store)).toEqual({})
+  await ui.unmount()
+})
+
+test('an answer of a group out of view goes once the history has its question', async ($, on) => {
+  const open = [mkq(1, { group: 'look' }), mkq(3, { group: 'api' }), mkq(4, { group: 'api' })]
+  const { ui, w, clock } = await pane($, on, [withQs(PROGRAM, open)])
+  w.groups.api = output({ ...withQs(PROGRAM, open), questions: { ...qblock(open), open_group: 'api', open: open.slice(1) } })
+  await ui.press({ key: 'group:app/build:api' })
+  await typeIn(ui, 3, 'my words')
+  await ui.press({ key: 'group:app/build:look' })
+  w.result = { exitCode: 0, stdout: output(withQs(PROGRAM, [open[0]!, open[2]!], [gone(3, { group: 'api' })], 1)), stderr: '' }
+  await clock.advance(8000)
+  expect(unusedToasts(w)).toHaveLength(1)
+  await ui.press({ key: 'app/build:Q1:o1' })
+  await ui.press({ key: 'send:app/build' })
+  expect(sentArgs(w)).toEqual(['Q1', 'Change'])
+  await ui.unmount()
+})
+
+test('an answer this session or another one sent as typed is not called unused', async ($, on) => {
+  const { ui, w, clock } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), mkq(3)])])
+  await typeIn(ui, 1, 'my words')
+  await ui.press({ key: 'nav-next:app/build' })
+  const release = holdWrite(w)
+  const send = ui.press({ key: 'send:app/build' })
+  await clock.settle()
+  // On disk, and seen by a poll, before `orch answers` returns.
+  w.result = { exitCode: 0, stdout: output(withQs(PROGRAM, [mkq(2), mkq(3)], [gone(1, { answer: 'my wo…' })], 1)), stderr: '' }
+  await clock.advance(8000)
+  release()
+  await send
+  await typeIn(ui, 2, 'keep.')
+  await ui.press({ key: 'nav-next:app/build' })
+  w.result = { exitCode: 0, stdout: output(withQs(PROGRAM, [mkq(3)], [gone(2, { answer: 'Keep' }), gone(1)], 2)), stderr: '' }
+  await clock.advance(8000)
+  expect(w.answers).toHaveLength(1)
+  expect(unusedToasts(w)).toEqual([])
+  await ui.unmount()
+})
+
+test('a refused Send leaves what was typed while it ran in the fields, and the next one sends it', async ($, on) => {
+  const { ui, w, clock } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), mkq(3)])])
+  await ui.press({ key: 'app/build:Q1:o1' })
+  w.answered = { exitCode: 1, stdout: '', stderr: 'orch: boom' }
+  const release = holdWrite(w)
+  const send = ui.press({ key: 'send:app/build' })
+  await clock.settle()
+  await typeIn(ui, 1, 'late words')
+  release()
+  await send
+  expect(await allText(ui)).toContain('orch answers failed: orch: boom')
+  expect(await allText(ui)).toContain('Should item 1 change?')
+  expect(unusedToasts(w)).toEqual([])
+  w.answered = { exitCode: 0, stdout: 'ok', stderr: '' }
+  await ui.press({ key: 'send:app/build' })
+  expect(lastPairs(w)).toEqual(['Q1', 'late words'])
+  await ui.unmount()
+})
+
+test('a Send refused for one question keeps the text of the others, and the text of that one is told as unused', async ($, on) => {
+  const { ui, w, clock } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), mkq(3), mkq(4)])])
+  await ui.press({ key: 'app/build:Q1:o1' })
+  await ui.press({ key: 'row:app/build:Q2' })
+  await ui.press({ key: 'app/build:Q2:o1' })
+  w.answered = { exitCode: 1, stdout: '', stderr: 'orch: Q2 is answered, not open; nothing written' }
+  const release = holdWrite(w)
+  const send = ui.press({ key: 'send:app/build' })
+  await clock.settle()
+  await typeIn(ui, 2, 'late words')
+  release()
+  await send
+  expect(await allText(ui)).toContain('The draft for Q2 was dropped; send again.')
+  expect(unusedToasts(w)).toHaveLength(1)
+  expect(unusedToasts(w)[0]).toContain('Question 2 is no longer open')
+  w.answered = { exitCode: 0, stdout: 'ok', stderr: '' }
+  await ui.press({ key: 'send:app/build' })
+  expect(lastPairs(w)).toEqual(['Q1', 'Change'])
+  await ui.unmount()
+})
+
+test('with no read back, a sent question is not offered again and late text for it is told as unused', async ($, on) => {
+  const p = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), mkq(3)])])
+  const { ui, w } = p
+  const finish = await sendQ1(p, [])
+  w.onAnswers = () => { w.result = { exitCode: 1, stdout: '', stderr: 'orch: boom' } }
+  await typeIn(ui, 1, 'late words')
+  await finish()
+  expect(unusedToasts(w)).toHaveLength(1)
+  expect(await allText(ui)).toContain('Should item 2 change?')
+  expect(await ui.find({ type: 'Button', key: 'row:app/build:Q1' })).toBeUndefined()
+  expect(await buttonText(ui, 'needs-fold:app/build')).toContain('· 2 open ')
+  await ui.press({ key: 'app/build:Q2:o1' })
+  await ui.press({ key: 'send:app/build' })
+  expect(lastPairs(w)).toEqual(['Q2', 'Change'])
+  await ui.unmount()
+})
+
+test('a poll that began before the write and lands long after it does not bring the sent question back', async ($, on) => {
+  const { ui, w, clock } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2)])])
+  let answer = () => {}
+  w.statusHang = new Promise<void>(done => { answer = done })
+  await clock.advance(8000)
+  w.statusHang = undefined
+  writes(w, [mkq(2)], [gone(1)])
+  await ui.press({ key: 'app/build:Q1:o1' })
+  const send = ui.press({ key: 'send:app/build' })
+  await clock.advance(3000)   // longer than the Send waits for a poll
+  await send
+  answer()
+  await clock.settle()
+  expect(await ui.find({ type: 'Button', key: 'app/build:Q1:o0' })).toBeUndefined()
+  expect(await buttonText(ui, 'needs-fold:app/build')).toMatch(/· 1 (open|ready to send) /)
+  await clock.advance(8000)
+  expect(await buttonText(ui, 'row:app/build:Q1')).toMatch(/sent$/)
+  await ui.unmount()
+})
+
+test('a follow-up in view stays there while its parent is sent and read back', async ($, on) => {
+  const q8 = follow(8, 7, ['Add a limit'])
+  const { ui, w, clock } = await pane($, on, [withQs(PROGRAM, [limit(), q8, mkq(9)])])
+  await ui.press({ key: 'app/build:Q7:o0' })
+  await ui.press({ key: 'nav-next:app/build' })
+  writes(w, [{ ...q8, visibility: 'shown' }, mkq(9)], [gone(7, { answer: 'Add a limit' })])
+  let answer = () => {}
+  const send = ui.press({ key: 'send:app/build' })
+  w.statusHang = new Promise<void>(done => { answer = done })
+  await clock.settle()
+  expect(sentArgs(w)).toEqual(['Q7', 'Add a limit'])
+  expect(await allText(ui)).toContain('sending…')
+  expect(await ui.find({ type: 'Button', key: 'row:app/build:Q7' })).toBeUndefined()   // written: gone at once
+  expect(await allText(ui)).toContain('Should item 8 change?')
+  await typeIn(ui, 8, 'half a sen')
+  answer()
+  await send
+  expect(await allText(ui)).toContain('Should item 8 change?')
+  await ui.press({ key: 'nav-next:app/build' })
+  await ui.press({ key: 'send:app/build' })
+  expect(lastPairs(w)).toEqual(['Q8', 'half a sen', 'Q9', 'Keep'])
+  await ui.unmount()
+})
+
+test('a change typed while the one before it is written is kept as the next change', async ($, on) => {
+  const own = (answer: string) => q7Sent(answer, { detail: 'full', options: Q7_OPTIONS })
+  const task = (answer: string) => withQs(PROGRAM, [mkq(9)], [own(answer)], 1)
+  const { ui, w, clock } = await pane($, on, [task('my own way')])
+  w.ids = extraOut(task('my own way'), q7Full('my own way'))
+  w.onChange = () => {
+    w.ids = extraOut(task('another way'), q7Full('another way'))
+    w.result = { exitCode: 0, stdout: output(task('another way')), stderr: '' }
+  }
+  await ui.press({ key: 'nav-prev:app/build' })
+  await ui.input({ key: 'chg:app/build:Q7:own', text: 'another way' })
+  const release = holdWrite(w)
+  const change = ui.press({ key: 'chg-send:app/build' })
+  await clock.settle()
+  await ui.input({ key: 'chg:app/build:Q7:own', text: 'a third way', kind: 'change' })
+  await ui.press({ key: 'nav-next:app/build' })
+  release()
+  await change
+  await ui.press({ key: 'nav-prev:app/build' })
+  expect(await allText(ui)).toContain('● Your answer: a third way')
+  await ui.press({ key: 'chg-send:app/build' })
+  expect((w.changes[1] ?? []).slice(-2)).toEqual(['Q7', 'a third way'])
+  await ui.unmount()
+})
+
+test('afterAnswers, withoutWritten and sameAnswer', () => {
+  const list = [limit(), follow(8, 7, ['Add a limit']), follow(9, 7, ['No limit']), mkq(10)]
+  const after = (answers: Record<string, string>) => afterAnswers(list, answers).map(q => `${q.id} ${q.visibility ?? 'shown'}`)
+  expect(after({})).toEqual(['Q7 shown', 'Q8 hidden', 'Q9 hidden', 'Q10 shown'])
+  // A follow-up the answer rules out stays hidden: only orch says that it is not needed.
+  expect(after({ Q7: 'Add a limit' })).toEqual(['Q8 shown', 'Q9 hidden', 'Q10 shown'])
+  expect(after({ Q7: '' })).toEqual(['Q8 hidden', 'Q9 hidden', 'Q10 shown'])
+  // For the rows only, until orch has spoken: what the answers rule out, or cannot be known to show, is kept out.
+  const drawn = (answers: Record<string, string>) => afterAnswers(list, answers, [], true).map(q => `${q.id} ${q.visibility ?? 'shown'}`)
+  expect(drawn({ Q7: 'Add a limit' })).toEqual(['Q8 shown', 'Q9 not_needed', 'Q10 shown'])
+  expect(drawn({ Q7: '' })).toEqual(['Q8 not_needed', 'Q9 not_needed', 'Q10 shown'])
+  expect(drawn({})).toEqual(['Q7 shown', 'Q8 hidden', 'Q9 hidden', 'Q10 shown'])
+  expect(withoutWritten({ a: { Q1: 'x', Q2: 'y' }, b: { Q1: 'z' } }, { a: { Q1: 'x', Q2: 'older' }, b: { Q1: 'z' } })).toEqual({ a: { Q2: 'y' } })
+  expect(sameAnswer('Keep', ' keep. ')).toBe(true)
+  expect(sameAnswer('a long ans…', 'a long  answer')).toBe(true)
+  expect(sameAnswer('Keep', 'Keep it')).toBe(false)
+  expect(sameAnswer(null, 'x')).toBe(false)
+})
+
+// -- another session's drafts: one is deleted here only on evidence that its question closed ---------------
+// The store is shared, and any draft write here takes the other session's drafts in. A list this pane read before it
+// held a draft says nothing about that draft's question by leaving it out.
+
+// What a second session on the same store drafts for a question of app/build.
+const theirDraft = (store: Map<string, unknown>, n: number, group: string = UNG) => {
+  const stored = (store.get('drafts') ?? {}) as Record<string, Record<string, Draft>>
+  const theirs = draft({ custom: 'their words', confirmed: true, answer: 'their words', group })
+  store.set('drafts', { ...stored, 'app/build': { ...stored['app/build'], [`Q${n}`]: theirs } })
+}
+const status = (...tasks: object[]): Ran => ({ exitCode: 0, stdout: output(...tasks), stderr: '' })
+
+test('a draft another session stored for a question asked in a group out of view survives the polls here', async ($, on) => {
+  const open = [mkq(1, { group: 'look' }), mkq(2, { group: 'look' }), mkq(3, { group: 'api' })]
+  const inApi = (list: StatusQuestion[]) =>
+    output({ ...withQs(PROGRAM, list), questions: { ...qblock(list), open_group: 'api', open: list.filter(q => q.group === 'api') } })
+  const { ui, w, clock, store } = await pane($, on, [withQs(PROGRAM, open)])
+  w.groups.api = inApi(open)
+  await ui.press({ key: 'group:app/build:api' })   // its list is loaded here once
+  await ui.press({ key: 'group:app/build:look' })
+  // Question 9 is asked in `api`, and another session drafts an answer to it.
+  const more = [...open, mkq(9, { group: 'api' })]
+  w.result = status(withQs(PROGRAM, more))
+  w.groups.api = inApi(more)
+  theirDraft(store, 9, 'api')
+  await ui.press({ key: 'app/build:Q1:o1' })   // a draft write here takes theirs in
+  await clock.advance(8000)
+  await clock.advance(8000)
+  expect(draftsKept(store).Q9?.answer).toBe('their words')
+  expect(unusedToasts(w)).toEqual([])
+  // Sent there: the history has it, and the draft goes without a word about unused text.
+  w.result = status(withQs(PROGRAM, open, [gone(9, { group: 'api', answer: 'their words' })], 1))
+  await clock.advance(8000)
+  expect(draftsKept(store).Q9).toBeUndefined()
+  expect(draftsKept(store).Q1?.answer).toBe('Change')
+  expect(unusedToasts(w)).toEqual([])
+  await ui.unmount()
+})
+
+test('a Send leaves a draft another session stored for a question asked since the last poll', async ($, on) => {
+  const { ui, w, clock, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2)])])
+  await ui.press({ key: 'app/build:Q1:o1' })
+  theirDraft(store, 9)
+  writes(w, [mkq(2), mkq(9)], [gone(1)])
+  await ui.press({ key: 'send:app/build' })
+  expect(sentArgs(w)).toEqual(['Q1', 'Change'])
+  expect(draftsKept(store).Q9?.answer).toBe('their words')
+  expect(unusedToasts(w)).toEqual([])
+  await clock.advance(8000)
+  expect(draftsKept(store).Q9?.answer).toBe('their words')
+  // Withdrawn: a read that began with the draft held here no longer lists its question.
+  w.result = status(withQs(PROGRAM, [mkq(2)], [gone(1)], 1))
+  await clock.advance(8000)
+  expect(draftsKept(store).Q9).toBeUndefined()
+  expect(unusedToasts(w)).toHaveLength(1)
+  expect(unusedToasts(w)[0]).toContain('Question 9 is no longer open')
+  await ui.unmount()
+})
+
+test('a Send leaves a draft another session stored for a question in a group this pane has never seen', async ($, on) => {
+  const { ui, w, clock, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2)])])
+  await ui.press({ key: 'app/build:Q1:o1' })
+  theirDraft(store, 9, 'api')
+  writes(w, [mkq(2), mkq(9, { group: 'api' })], [gone(1)])
+  await ui.press({ key: 'send:app/build' })
+  expect(sentArgs(w)).toEqual(['Q1', 'Change'])
+  expect(draftsKept(store).Q9?.answer).toBe('their words')
+  await clock.advance(8000)   // the group is known now, and its list was never loaded here
+  await clock.advance(8000)
+  expect(draftsKept(store).Q9?.answer).toBe('their words')
+  expect(unusedToasts(w)).toEqual([])
+  await ui.unmount()
+})
+
+test('Accept recommended leaves a draft another session stored for a question asked since the last poll', async ($, on) => {
+  const { ui, w, clock, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2)])])
+  theirDraft(store, 9)
+  await ui.press({ key: 'accept:app/build' })
+  expect(Object.keys(draftsKept(store)).sort()).toEqual(['Q1', 'Q2', 'Q9'])
+  expect(unusedToasts(w)).toEqual([])
+  w.result = status(withQs(PROGRAM, [mkq(1), mkq(2), mkq(9)]))
+  await clock.advance(8000)
+  expect(draftsKept(store).Q9?.answer).toBe('their words')
+  expect(unusedToasts(w)).toEqual([])
+  await ui.unmount()
+})
+
+test('a poll that began before another session\'s draft was taken in here does not delete it', async ($, on) => {
+  const { ui, w, clock, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2)])])
+  let answer = () => {}
+  w.statusHang = new Promise<void>(done => { answer = done })
+  await clock.advance(8000)   // the poll starts and reads the file as it is now
+  w.statusHang = undefined
+  w.result = status(withQs(PROGRAM, [mkq(1), mkq(2), mkq(9)]))
+  theirDraft(store, 9)
+  await ui.press({ key: 'app/build:Q1:o1' })
+  answer()
+  await clock.settle()
+  expect(draftsKept(store).Q9?.answer).toBe('their words')
+  expect(unusedToasts(w)).toEqual([])
+  await clock.advance(8000)
+  expect(draftsKept(store).Q9?.answer).toBe('their words')
+  expect(unusedToasts(w)).toEqual([])
+  await ui.unmount()
+})
+
+test('Auto-answer does not take a question the person sent while it wrote another task\'s answers', async ($, on) => {
+  const other = (open: StatusQuestion[], sent: StatusQuestion[] = []) => withQs({ ...OTHER, in_cwd: true }, open, sent, sent.length)
+  const { ui, w, clock } = await pane($, on, [withQs(PROGRAM, [mkq(1)]), other([mkq(1), mkq(2)])])
+  let release = () => {}
+  w.writeHang = new Promise<void>(done => { release = done })
+  await ui.press({ key: 'tab:more' })
+  const auto = ui.press({ key: 'opt-auto' })
+  await clock.settle()   // Auto-answer is writing app/build's answer
+  w.writeHang = undefined
+  await ui.press({ key: 'tab:more' })   // and back
+  await ui.press({ key: 'other/fix:Q1:o1' })
+  w.onAnswers = () => { w.result = status(withQs(PROGRAM, [mkq(1)]), other([mkq(2)], [gone(1)])) }
+  await ui.press({ key: 'send:other/fix' })   // written and read back
+  w.onAnswers = () => {}
+  release()
+  await auto
+  await clock.settle()
+  expect(w.answers.map(a => [a[a.indexOf('-t') + 1], ...a.slice(a.indexOf('--') + 1)]))
+    .toEqual([['app/build', 'Q1', 'Keep'], ['other/fix', 'Q1', 'Change'], ['other/fix', 'Q2', 'Keep']])
+  await ui.unmount()
+})
+
+test('with no read back, a question sent from a group the status block does not print is not counted as open', async ($, on) => {
+  const open = [mkq(1, { group: 'look' }), mkq(3, { group: 'api' }), mkq(4, { group: 'api' })]
+  const { ui, w } = await pane($, on, [withQs(PROGRAM, open)])
+  w.groups.api = output({ ...withQs(PROGRAM, open), questions: { ...qblock(open), open_group: 'api', open: open.slice(1) } })
+  await ui.press({ key: 'group:app/build:api' })
+  await ui.press({ key: 'app/build:Q3:o1' })
+  w.onAnswers = () => {
+    w.groups = {}
+    w.result = { exitCode: 1, stdout: '', stderr: 'orch: boom' }
+  }
+  await ui.press({ key: 'send:app/build' })
+  expect(sentArgs(w)).toEqual(['Q3', 'Change'])
+  // Question 4 is the last one to ask in its group, so its preselection counts; question 1 is the other one left.
+  expect(await buttonText(ui, 'needs-fold:app/build')).toContain('· 1 ready to send, 1 open ')
+  expect(await allText(ui)).toContain('Should item 4 change?')
+  await ui.unmount()
+})
+
+test('a question the status already counts as sent is not taken off the count again while an older list of its group lasts', async ($, on) => {
+  const open = [mkq(1, { group: 'look' }), mkq(3, { group: 'api' }), mkq(4, { group: 'api' })]
+  const { ui, w, clock } = await pane($, on, [withQs(PROGRAM, open)])
+  w.groups.api = output({ ...withQs(PROGRAM, open), questions: { ...qblock(open), open_group: 'api', open: open.slice(1) } })
+  await ui.press({ key: 'group:app/build:api' })
+  await ui.press({ key: 'app/build:Q3:o1' })
+  const release = holdWrite(w)
+  const send = ui.press({ key: 'send:app/build' })
+  await clock.settle()
+  // On disk, and seen by a poll, before `orch answers` returns; the group cannot be read again, and no read follows.
+  w.groups = {}
+  w.result = status(withQs(PROGRAM, [open[0]!, open[2]!], [gone(3, { group: 'api' })], 1))
+  await clock.advance(8000)
+  w.onAnswers = () => { w.result = { exitCode: 1, stdout: '', stderr: 'orch: boom' } }
+  release()
+  await send
+  expect(await ui.find({ type: 'Button', key: 'app/build:Q3:o0' })).toBeUndefined()
+  expect(await buttonText(ui, 'needs-fold:app/build')).toContain('· 1 ready to send, 1 open ')
+  await ui.unmount()
+})
+
+test('a held draft goes when a list of its group read since no longer has its question, or its group has none left', async ($, on) => {
+  const open = [mkq(1, { group: 'look' }), mkq(2, { group: 'look' }), mkq(3, { group: 'api' }), mkq(4, { group: 'api' })]
+  const inApi = (list: StatusQuestion[]) =>
+    output({ ...withQs(PROGRAM, list), questions: { ...qblock(list), open_group: 'api', open: list.filter(q => q.group === 'api') } })
+  const { ui, w, clock, store } = await pane($, on, [withQs(PROGRAM, open)])
+  w.groups.api = inApi(open)
+  await ui.press({ key: 'group:app/build:api' })
+  await ui.press({ key: 'app/build:Q3:o1' })
+  await ui.press({ key: 'row:app/build:Q4' })
+  await ui.press({ key: 'app/build:Q4:o1' })
+  // Question 3 is withdrawn (no history entry): the list of `api`, read again while it is in view, has left it out.
+  const less = open.filter(q => q.id !== 'Q3')
+  w.result = status(withQs(PROGRAM, less))
+  w.groups.api = inApi(less)
+  await clock.advance(8000)
+  expect(Object.keys(draftsKept(store))).toEqual(['Q4'])
+  // Question 4 is withdrawn while `look` is in view: the list kept for `api` is old, and its counts say none is left.
+  await ui.press({ key: 'group:app/build:look' })
+  const look = withQs(PROGRAM, open.slice(0, 2))
+  w.result = status({ ...look, questions: { ...look.questions, groups: [...look.questions.groups, { group: 'api', label: 'api', counts: counts(0) }] } })
+  await clock.advance(8000)
+  expect(draftsKept(store)).toEqual({})
+  await ui.unmount()
+})
+
+test('a draft goes when orch lists its question as not needed in the group in view', async ($, on) => {
+  const q8 = follow(8, 7, ['Add a limit'], { group: 'api' })
+  const open = [mkq(1, { group: 'look' }), mkq(4, { group: 'api' }), limit({ group: 'api' }), q8]
+  const inApi = (list: StatusQuestion[], sent: StatusQuestion[] = []) =>
+    output({ ...withQs(PROGRAM, list, sent, sent.length), questions: { ...qblock(list, sent, sent.length), open_group: 'api', open: list.filter(q => q.group === 'api') } })
+  const { ui, w, clock, store } = await pane($, on, [withQs(PROGRAM, open)])
+  w.groups.api = inApi(open)
+  await ui.press({ key: 'group:app/build:api' })
+  await ui.press({ key: 'row:app/build:Q7' })
+  await ui.press({ key: 'app/build:Q7:o0' })
+  await ui.press({ key: 'row:app/build:Q8' })
+  await ui.press({ key: 'app/build:Q8:o1' })
+  expect(Object.keys(draftsKept(store)).sort()).toEqual(['Q7', 'Q8'])
+  // Question 7 is answered elsewhere with the other option.
+  const left = [open[0]!, open[1]!, { ...q8, visibility: 'not_needed' as const }]
+  const sent = [gone(7, { group: 'api', answer: 'No limit' })]
+  w.result = status(withQs(PROGRAM, left, sent, 1))
+  w.groups.api = inApi(left, sent)
+  await clock.advance(8000)
+  expect(draftsKept(store)).toEqual({})
+  expect(await allText(ui)).toContain('Should item 4 change?')
+  await ui.unmount()
+})
+
+test('a follow-up of two questions that the one just sent rules out is not offered when the other one fits, and its draft waits for orch', async ($, on) => {
+  const q9 = mkq(9, { show_if: [{ id: 'Q7', any: ['Add a limit'] }, { id: 'Q8', any: ['Change'] }], visibility: 'hidden' })
+  const seed = { drafts: { 'app/build': { Q9: draft({ pick: 'Keep', confirmed: true, answer: 'Keep', group: UNG }) } } }
+  const { ui, w, clock, store } = await pane($, on, [withQs(PROGRAM, [limit(), mkq(8), q9])], seed)
+  await ui.press({ key: 'app/build:Q7:o1' })
+  w.onAnswers = () => { w.result = { exitCode: 1, stdout: '', stderr: 'orch: boom' } }   // no read back
+  await ui.press({ key: 'send:app/build' })
+  expect(sentArgs(w)).toEqual(['Q7', 'No limit'])
+  await ui.press({ key: 'app/build:Q8:o1' })
+  expect(await listed(ui)).toEqual(['Q8'])
+  expect(await buttonText(ui, 'send:app/build')).toBe('Send 1 answer')
+  expect(draftsKept(store).Q9?.answer).toBe('Keep')
+  // orch has spoken: not needed.
+  w.result = status(withQs(PROGRAM, [mkq(8), { ...q9, visibility: 'not_needed' }], [gone(7, { answer: 'No limit' })], 1))
+  await clock.advance(8000)
+  expect(await listed(ui)).toContain('Q8')
+  expect(draftsKept(store).Q9).toBeUndefined()
+  await ui.unmount()
+})
+
+test('drafts another session stored for other questions and tasks survive this session\'s writes', async ($, on) => {
+  const { ui, store } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), mkq(3)])])
+  await ui.press({ key: 'app/build:Q1:o1' })
+  // What a second session on the same store writes.
+  const stored = store.get('drafts') as Record<string, Record<string, Draft>>
+  const theirs = draft({ pick: 'Change', confirmed: true, answer: 'Change', group: UNG })
+  store.set('drafts', { ...stored, 'app/build': { ...stored['app/build'], Q3: theirs }, 'other/fix': { Q1: theirs } })
+  await ui.press({ key: 'row:app/build:Q2' })
+  await ui.press({ key: 'app/build:Q2:o1' })
+  const after = store.get('drafts') as Record<string, Record<string, Draft>>
+  expect(Object.keys(after['app/build'] ?? {}).sort()).toEqual(['Q1', 'Q2', 'Q3'])
+  expect(after['other/fix']?.Q1?.answer).toBe('Change')
+  await ui.unmount()
+})
+
+test('Auto-answer leaves a question whose field holds typed text', async ($, on) => {
+  const { ui, w } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2)])])
+  await ui.input({ key: 'app/build:Q1:own', text: 'mine', kind: 'change' })
+  await ui.press({ key: 'tab:more' })
+  await ui.press({ key: 'opt-auto' })
+  expect(w.answers).toEqual([[ORCH, 'answers', '-t', 'app/build', '--auto', '--as', 'orch-pane', '--', 'Q2', 'Keep']])
+  await ui.unmount()
+})
+
 test('Accept confirms the recommended answers and leaves a critical question open', async ($, on) => {
   const { ui, w } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2), critical(3), mkq(4, { options: [qopt('A', 'first'), qopt('B', 'second')] })])])
   expect(await buttonText(ui, 'accept:app/build')).toBe('Accept all recommended (2)')
@@ -2937,6 +3911,40 @@ test('a Send for another folder\'s task records the answers, says so, and neithe
   expect(w.toasts.join(' ')).not.toContain('woken')
   await ui.unmount()
 })
+
+// Two sessions in one folder see the same task; the status each reads differs only in `this_session`. `driver_live` is
+// what `orch status` says of the driving session; a key left out is an older orch.
+const DRIVEN: [string, Partial<StatusTask>, boolean][] = [
+  ['the driving session', { this_session: true, driver_live: true }, true],
+  ['another session while the driver is live', { this_session: false, driver_live: true }, false],
+  ['a session in the folder once the driver is gone', { this_session: false, driver_live: false }, true],
+  ['a task nobody is known to drive', { this_session: false, driver_live: null }, true],
+  ['an orch without the key', { this_session: false }, true],
+]
+for (const [who, flags, woken] of DRIVEN) {
+  test(`a Send by ${who}: the answers are written, ${woken ? 'it is woken' : 'nobody is woken or compacted'}`, async ($, on) => {
+    const { ui, w } = await pane($, on, [withQs({ ...IDLE_PROGRAM, ...flags }, [mkq(1)])])   // idle: a compaction can run
+    await ui.press({ key: 'tab:more' })
+    await ui.press({ key: 'opt-compact-send' })
+    expect((await allText(ui)).includes("saved for that task's session")).toBe(!woken)
+    await ui.press({ key: 'send:app/build' })
+    expect(w.answers).toEqual([[ORCH, 'answers', '-t', 'app/build', '--via', 'pane', '--', 'Q1', 'Keep']])
+    expect(w.wakes).toEqual(woken ? [WAKE_TEXT] : [])
+    expect(w.compacts).toHaveLength(woken ? 1 : 0)
+    expect(w.toasts.join(' ').includes('next checkpoint')).toBe(!woken)
+    await ui.unmount()
+  })
+
+  test(`Auto-answer in ${who}: ${woken ? 'answers and wakes' : 'takes nothing and wakes nobody'}`, async ($, on) => {
+    const { ui, w, clock } = await pane($, on, [withQs({ ...PROGRAM, ...flags }, [mkq(1)])])
+    await ui.press({ key: 'tab:more' })
+    await ui.press({ key: 'opt-auto' })
+    await clock.advance(16000)
+    expect(w.answers.length > 0).toBe(woken)
+    expect(w.wakes.length > 0).toBe(woken)
+    await ui.unmount()
+  })
+}
 
 test('the Needs you section folds to its divider', async ($, on) => {
   const { ui } = await pane($, on, [withQs(PROGRAM, [mkq(1)])])
@@ -5405,6 +6413,126 @@ test('fresh: a resume from the in-session picker (no session.start) is found whe
   await afterStart(clock)
   expect(env.loads).toHaveLength(1)
   expect(env.loads[0]![0]!.text).toContain('(session sess-R, 300K tokens, cache expired)')
+})
+
+// A conversation a fresh start replaced is the user's when they resume it: no swap, button or toast, here or in a new process
+// (the ids are in `$.store`, which `seed` fills as an earlier process left it).
+for (const mode of ['auto', 'suggest']) {
+  test(`fresh on resume (${mode}) of a replaced conversation, cold and big: left as it is, and the debug log says why`, async ($, on) => {
+    const { env, clock, ui, w } = await freshPane($, on, [FRESH_TASK], { settings: { fresh_resume: mode } }, { 'fresh-replaced': ['sess-0', 'sess-A'] })
+    await afterStart(clock)
+    expect(env.loads).toHaveLength(0)
+    expect(await buttonText(ui, 'fresh-start')).toBeUndefined()
+    expect(w.toasts).toEqual([])
+    expect(w.logs.join('\n')).toContain('replaced sess-A before')
+  })
+}
+
+test('fresh: the picker resumes a replaced conversation untouched; another one still swaps', async ($, on) => {
+  const { env, clock, w } = await freshPane($, on, [FRESH_TASK], { tokens: 30000 }, { 'fresh-replaced': ['sess-R'], 'cache:sess-R': NOW - 1, 'cache:sess-S': NOW - 1 })
+  await afterStart(clock)
+  await $.session.state({ status: 'idle' })
+  await clock.settle()
+  env.id = 'sess-R'
+  env.tokens = 300000
+  await $.session.state({ status: 'idle' })
+  await afterStart(clock)
+  expect(env.loads).toHaveLength(0)
+  expect(w.toasts).toEqual([])
+  env.id = 'sess-S'
+  env.tokens = 310000
+  await $.session.state({ status: 'idle' })
+  await afterStart(clock)
+  expect(env.loads).toHaveLength(1)
+  expect(env.loads[0]![0]!.text).toContain('(session sess-S,')
+})
+
+test('fresh: a replaced conversation still swaps when asked for at a checkpoint or by the button', async ($, on) => {
+  const { env, clock } = await freshPane($, on, [FRESH_TASK], {}, { 'fresh-replaced': ['sess-A'] })
+  await afterStart(clock)
+  expect(env.loads).toHaveLength(0)
+  await askFresh($)
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(1)
+})
+
+test('fresh, no task: the button after a turn works in a replaced conversation', async ($, on) => {
+  const { env, clock, ui } = await freshPane($, on, [OTHER], {}, { 'fresh-replaced': ['sess-A'] })
+  await afterStart(clock)
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(0)
+  await ui.press({ key: 'fresh-start' })
+  await clock.settle()
+  expect(env.loads).toHaveLength(1)
+})
+
+test('fresh on resume: a stored list that cannot be read counts as not stored', async ($, on) => {
+  const { env, clock } = await freshPane($, on, [FRESH_TASK], {}, { 'fresh-replaced': new Error('store: unreadable') })
+  await afterStart(clock)
+  expect(env.loads).toHaveLength(1)
+})
+
+// The kit's `session.load` never binds (see freshPane), so what a swap stores is checked on the list's own function.
+test('fresh: the replaced ids are kept newest last, each once, at most 50', () => {
+  const many = Array.from({ length: 50 }, (_, i) => `s${i}`)
+  expect(withReplaced(undefined, 'a')).toEqual(['a'])
+  expect(withReplaced(['a', 'b'], 'a')).toEqual(['b', 'a'])
+  expect(withReplaced(many, 'new')).toEqual([...many.slice(1), 'new'])
+  expect(withReplaced({ junk: true }, 'a')).toEqual(['a'])
+  expect(replacedList(['a', 3, null, 'b'])).toEqual(['a', 'b'])
+})
+
+// -- Esc: what was asked for in a turn the user stopped ------------------------------------------------------
+
+const STOPPED = { reason: 'aborted', isAborted: true }
+
+test('Esc drops a requested fresh start, with one toast; no later turn end runs it', async ($, on) => {
+  const { env, clock, w } = await freshPane($, on, [FRESH_TASK], { settings: { fresh_resume: 'off' } })
+  await askFresh($)
+  await endTurn($, clock, STOPPED)
+  await endTurn($, clock)
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(0)
+  expect(w.toasts).toEqual([expect.stringContaining('Turn stopped: the requested fresh start was cancelled.')])
+})
+
+test('Esc drops a requested compaction, with one toast; no later turn end runs it', async ($, on) => {
+  const { w, clock } = await pane($, on, [IDLE_PROGRAM])
+  await askCompact($)
+  await endTurn($, clock, STOPPED)
+  await endTurn($, clock)
+  expect(w.compacts).toEqual([])
+  expect(w.wakes).toEqual([])
+  expect(w.toasts).toEqual([expect.stringContaining('Turn stopped: the requested compaction was cancelled.')])
+})
+
+test('Esc with nothing asked for says nothing; a subagent\'s stopped turn cancels nothing', async ($, on) => {
+  const { w, clock } = await pane($, on, [IDLE_PROGRAM])
+  await endTurn($, clock, STOPPED)
+  expect(w.toasts).toEqual([])
+  await askCompact($)
+  await endTurn($, clock, { ...STOPPED, agentId: 'a1' })
+  await endTurn($, clock)
+  expect(w.compacts).toHaveLength(1)
+  expect(w.toasts).toEqual([])
+})
+
+for (const reason of ['refusal', 'error']) {
+  test(`a turn that ended in ${reason} still runs the requested compaction`, async ($, on) => {
+    const { w, clock } = await pane($, on, [IDLE_PROGRAM])
+    await askCompact($)
+    await endTurn($, clock, { reason })
+    expect(w.compacts).toHaveLength(1)
+  })
+}
+
+test('Esc leaves a boundary marker for the next turn end', async ($, on) => {
+  const { env, clock, w } = await boundaryPane($, on, [FRESH_TASK], due('approved'))
+  await endTurn($, clock, STOPPED)
+  expect(env.loads).toHaveLength(0)
+  expect(doneOf(w)).toEqual([])
+  await endTurn($, clock)
+  expect(env.loads).toHaveLength(1)
 })
 
 test('fresh: a dialog open (state waiting) is not idle: the resume offers instead of swapping under it', async ($, on) => {

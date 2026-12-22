@@ -546,6 +546,27 @@ class TestSet(Base):
         self.refuse(1, "set", "mode=lite", "oops", "-t", "myapp/add-login")
         self.assertEqual(tree_hash(d), before)
 
+    def test_log_alone_appends_and_leaves_status_alone(self):
+        d = self.init()
+        before = sha(os.path.join(d, "status.md"))
+        with mock.patch.object(cli, "refresh_index") as refresh:
+            self.ok("set", "--log", "a note only", "-t", "myapp/add-login")
+        refresh.assert_not_called()
+        self.assertEqual(sha(os.path.join(d, "status.md")), before)
+        self.assertTrue(self.read(d, "log.md").decode().endswith(" orchestrator: a note only\n"))
+
+    def test_neither_field_nor_log_still_refused(self):
+        self.init()
+        err = self.refuse(1, "set", "-t", "myapp/add-login")
+        self.assertIn("--log", err)
+
+    def test_log_with_field_behaves_as_before(self):
+        d = self.init()
+        self.ok("set", "usage_override=x", "--log", "tweak", "-t", "myapp/add-login")
+        s = st.Status.load(os.path.join(d, "status.md"))
+        self.assertEqual(s.get("usage_override"), "x")
+        self.assertTrue(self.read(d, "log.md").decode().endswith(" orchestrator: tweak\n"))
+
     def test_multiline_value_refused(self):
         d = self.init()
         before = sha(os.path.join(d, "status.md"))

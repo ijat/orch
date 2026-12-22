@@ -93,6 +93,8 @@ export type StatusTask = {
   this_session?: boolean | null
   // Absent on an orch older than project agents; the driving session's UUID (lowercase) when the task has one, else null.
   driver?: string | null
+  // Whether that session is live in Claude Code's registry: null with no driver or an unknown registry; absent on an older orch.
+  driver_live?: boolean | null
   state: string
   state_words: string | null
   mode: string | null
@@ -262,6 +264,9 @@ export type QState = {
   changes: Record<string, ChangeDraft>
   sending: Record<string, boolean>
   error: Record<string, string | null>
+  // Answers this session wrote, by task and question, until a status read that began after the write has landed: those
+  // questions are closed whatever the last read says. '' for one orch refused as answered elsewhere.
+  written: Record<string, Record<string, string>>
 }
 
 // ---- orch-pane: the Project agents card

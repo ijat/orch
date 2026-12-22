@@ -64,7 +64,7 @@ class Base(unittest.TestCase):
         return res.stdout
 
     def repo(self, name, origin=None, files=None, commit=True):
-        d = os.path.join(self.tmp, name)
+        d = os.path.normpath(os.path.join(self.tmp, name))
         os.makedirs(d)
         self.git(d, "init", "-q", "-b", "main")
         if origin:
@@ -253,14 +253,14 @@ class TestNames(Base):
         a = self.repo("alpha", "git@github.com:Own/Thing.git")
         self.ok(a, "init")
         b = self.repo("other-dir-name", "https://GitHub.com/own/thing")
-        self.assertEqual(docs.repo_name(b, self.store), "alpha")
+        self.assertEqual(docs.resolve_entry(b, self.store)[0], "alpha")
         c = self.repo("unrelated", "https://github.com/own/else")
-        self.assertEqual(docs.repo_name(c, self.store), "unrelated")
-        self.assertEqual(docs.repo_name(a, self.store), "alpha")
+        self.assertEqual(docs.resolve_entry(c, self.store)[0], "unrelated")
+        self.assertEqual(docs.resolve_entry(a, self.store)[0], "alpha")
         # an .agent link in the main checkout names the entry for a worktree
         wt = os.path.join(self.tmp, "wt-of-alpha")
         self.git(a, "worktree", "add", "-q", "-b", "w2", wt)
-        self.assertEqual(docs.repo_name(wt, self.store), "alpha")
+        self.assertEqual(docs.resolve_entry(wt, self.store)[0], "alpha")
 
     def test_norm_url(self):
         for u in ("git@github.com:o/r.git", "https://github.com/o/R.git", "ssh://git@github.com/o/r/",
@@ -274,9 +274,9 @@ class TestNames(Base):
         rc, out, err = self.docs(b, "init", "--name", "one")
         self.assertEqual(rc, 1)
         self.assertIn("belongs to git@github.com:own/one.git", err)
-        # the same repo under another spelling of its URL is not refused (compared normalised, as repo_name matches it)
+        # the same repo under another spelling of its URL is not refused (compared normalised, as resolve_entry matches it)
         c = self.repo("one-https", "https://github.com/Own/one")
-        self.assertEqual(docs.repo_name(c, self.store), "one")
+        self.assertEqual(docs.resolve_entry(c, self.store)[0], "one")
         self.ok(c, "init")
         self.assertEqual(shexec.readlink(os.path.join(c, ".agent")), os.path.join(self.store, "one"))
         self.assertFalse(os.path.lexists(os.path.join(b, ".agent")))
@@ -287,6 +287,237 @@ class TestNames(Base):
         self.assertIn("not a symlink", err)
         rc, out, err = self.docs(c, "init", "--name", "../x")
         self.assertEqual(rc, 1)
+
+
+class TestIdentity(Base):
+    """Which store entry is a checkout's: the .agent link, an equal origin, the recorded folder (.home), and the bare folder name only when neither side knows anything else."""
+
+    def write(self, root, rel, text):
+        p = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        return p
+
+    def entry(self, name):
+        return os.path.join(self.store, name)
+
+    def home(self, name):
+        return slurp(os.path.join(self.entry(name), ".home"))
+
+    def first_repo(self, name="work/api", origin=None):
+        a = self.repo(name, origin)
+        self.write(a, "CLAUDE.md", "WORK rules\n")
+        self.ok(a, "adopt", "CLAUDE.md")
+        return a
+
+    def assert_refused_everywhere(self, b):
+        """init, adopt, add change nothing and exit 1; link and status leave the checkout alone."""
+        before = tree_state(self.entry("api"))
+        self.write(b, "notes.md", "client\n")
+        for argv in (["init"], ["adopt", "notes.md"], ["add", "CLAUDE.md"]):
+            rc, out, err = self.docs(b, *argv)
+            self.assertEqual(rc, 1, argv)
+            self.assertIn("'api'", err, argv)
+            self.assertIn("init --name api", err, argv)
+            self.assertIn("init --name <", err, argv)
+        self.assertIn("'api'", self.ok(b, "link"))
+        out = self.ok(b, "status")
+        self.assertIn("another repo's", out)
+        self.assertIn("init --name api", out)
+        self.assertFalse(os.path.lexists(os.path.join(b, ".agent")))
+        self.assertFalse(os.path.lexists(os.path.join(b, "CLAUDE.md")))
+        self.assertEqual(slurp(os.path.join(b, "notes.md")), "client\n")
+        self.assertEqual(tree_state(self.entry("api")), before)
+
+    def test_a_same_named_repo_with_another_origin_is_refused(self):
+        self.first_repo(origin="git@example.com:work/api.git")
+        self.assert_refused_everywhere(self.repo("client/api", "git@example.com:client/api.git"))
+
+    def test_a_same_named_repo_without_an_origin_is_refused(self):
+        self.first_repo(origin="git@example.com:work/api.git")
+        self.assert_refused_everywhere(self.repo("client/api"))
+
+    def test_without_any_origin_the_second_repo_is_refused_once_the_first_has_a_home(self):
+        a = self.first_repo()
+        self.assertEqual(self.home("api"), a + "\n")
+        self.assert_refused_everywhere(self.repo("client/api"))
+
+    def test_a_repo_without_an_origin_finds_its_entry_again_by_its_folder(self):
+        r = self.repo("solo")
+        self.ok(r, "init")
+        self.assertEqual(self.home("solo"), r + "\n")
+        os.unlink(os.path.join(r, ".agent"))
+        self.ok(r, "link")
+        self.assertEqual(shexec.readlink(os.path.join(r, ".agent")), self.entry("solo"))
+
+    def test_an_entry_that_records_nothing_resolves_by_name_and_gains_a_home(self):
+        r = self.repo("old")
+        self.ok(r, "init")                      # an entry in the shell tool's layout: files and .links only
+        os.unlink(os.path.join(r, ".agent"))
+        os.unlink(os.path.join(self.entry("old"), ".home"))
+        self.write(self.entry("old"), "CLAUDE.md", "rules\n")
+        self.write(self.entry("old"), ".links", "CLAUDE.md\n")
+        self.ok(r, "link")
+        self.assertTrue(os.path.islink(os.path.join(r, "CLAUDE.md")))
+        self.assertEqual(self.home("old"), r + "\n")
+        # with a remote the name alone is not enough for such an entry
+        os.unlink(os.path.join(self.entry("old"), ".home"))
+        other = self.repo("elsewhere/old", "git@example.com:x/old.git")
+        self.assertIn("records no", self.ok(other, "link"))
+        self.assertFalse(os.path.lexists(os.path.join(other, ".agent")))
+
+    def test_an_entry_named_by_hand_is_found_again_by_its_folder(self):
+        r = self.repo("named")
+        self.ok(r, "init")
+        self.ok(r, "init", "--name", "chosen")
+        os.unlink(os.path.join(r, ".agent"))
+        self.ok(r, "link")
+        self.assertEqual(shexec.readlink(os.path.join(r, ".agent")), self.entry("chosen"))
+
+    def test_a_moved_checkout_records_its_new_folder(self):
+        r = self.repo("before")
+        self.ok(r, "init")
+        moved = os.path.join(self.tmp, "after")
+        os.rename(r, moved)
+        self.ok(moved, "link")
+        self.assertEqual(shexec.readlink(os.path.join(moved, ".agent")), self.entry("before"))
+        self.assertEqual(self.home("before"), moved + "\n")
+
+    def test_a_link_to_a_recorded_entry_fills_in_the_origin_once(self):
+        r = self.repo("late")
+        self.ok(r, "init")
+        self.assertFalse(os.path.exists(os.path.join(self.entry("late"), ".origin")))
+        self.git(r, "remote", "add", "origin", "git@example.com:me/late.git")
+        os.unlink(os.path.join(r, ".agent"))
+        self.ok(r, "link")
+        self.assertEqual(slurp(os.path.join(self.entry("late"), ".origin")), "git@example.com:me/late.git\n")
+
+    def test_a_claim_is_refused_only_when_both_origins_are_known_and_differ(self):
+        a = self.first_repo(origin="git@example.com:work/api.git")
+        b = self.repo("client/api", "git@example.com:client/api.git")
+        rc, out, err = self.docs(b, "init", "--name", "api")
+        self.assertEqual(rc, 1)
+        self.assertIn(os.path.join(self.entry("api"), ".origin"), err)
+        c = self.repo("third/api")               # no remote: the claim is the user's to make
+        self.ok(c, "init", "--name", "api")
+        self.assertEqual(self.home("api"), c + "\n")
+        self.assertEqual(slurp(os.path.join(self.entry("api"), ".origin")), "git@example.com:work/api.git\n")
+        self.assertTrue(os.path.isdir(a))
+
+    def test_a_link_to_an_entry_of_another_origin_warns_is_followed_and_keeps_its_identity(self):
+        a = self.first_repo(origin="git@example.com:work/api.git")
+        self.git(a, "remote", "set-url", "origin", "git@example.com:moved/api.git")
+        os.unlink(os.path.join(a, "CLAUDE.md"))
+        os.unlink(os.path.join(self.entry("api"), ".home"))
+        for argv in (["link"], ["status"]):
+            out = self.ok(a, *argv)
+            self.assertEqual(out.count("warning:"), 1, out)
+            self.assertIn("work/api", out)
+        self.assertTrue(os.path.islink(os.path.join(a, "CLAUDE.md")))
+        self.write(a, "notes.md", "n\n")
+        out = self.ok(a, "adopt", "notes.md")                 # a verb that writes into the entry says it too
+        self.assertEqual(out.count("warning:"), 1, out)
+        self.assertIn("work/api", out)
+        os.unlink(os.path.join(a, "notes.md"))
+        out = self.ok(a, "add", "notes.md")
+        self.assertEqual(out.count("warning:"), 1, out)
+        self.assertIn("work/api", out)
+        self.assertTrue(os.path.islink(os.path.join(a, "notes.md")))
+        self.assertEqual(slurp(os.path.join(self.entry("api"), ".origin")), "git@example.com:work/api.git\n")
+        self.assertFalse(os.path.exists(os.path.join(self.entry("api"), ".home")))
+
+    def test_submodules_are_named_after_their_own_folders(self):
+        lib = self.repo("lib")
+        sup = self.repo("super")
+        for rel in ("libs/one", "libs/two"):
+            self.git(sup, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", lib, rel)
+        one, two = os.path.join(sup, "libs", "one"), os.path.join(sup, "libs", "two")
+        for d in (one, two):
+            self.git(d, "remote", "remove", "origin")     # both clones of one library: the folders tell them apart
+        self.write(one, "CLAUDE.md", "one rules\n")
+        self.ok(one, "adopt", "CLAUDE.md")
+        self.assertIn("no store entry 'two'", self.ok(two, "link"))
+        self.ok(two, "init")
+        self.assertEqual(shexec.readlink(os.path.join(two, ".agent")), self.entry("two"))
+        self.assertEqual(self.home("one"), one + "\n")
+        wt = os.path.join(self.tmp, "wt-of-one")
+        self.git(one, "worktree", "add", "-q", "-b", "w", wt)
+        self.ok(wt, "link")
+        self.assertEqual(shexec.readlink(os.path.join(wt, ".agent")), self.entry("one"))
+
+    def test_bare_repositories_side_by_side_stay_apart(self):
+        seed = self.repo("seed")
+        trees = []
+        for name in ("a", "b"):
+            bare = os.path.join(self.tmp, "bares", name + ".git")
+            self.git(self.tmp, "clone", "-q", "--bare", seed, bare)
+            self.git(bare, "remote", "remove", "origin")
+            trees.append(os.path.join(self.tmp, "trees", name))
+            self.git(bare, "worktree", "add", "-q", "-b", "t", trees[-1])
+        self.ok(trees[0], "init")
+        self.assertEqual(shexec.readlink(os.path.join(trees[0], ".agent")), self.entry("bares"))
+        self.assertIn("belongs to", self.ok(trees[1], "link"))
+        self.assertFalse(os.path.lexists(os.path.join(trees[1], ".agent")))
+
+    def test_the_post_checkout_hook_leaves_a_foreign_repo_untouched(self):
+        self.first_repo(origin="git@example.com:work/api.git")
+        b = self.repo("client/api", "git@example.com:client/api.git")
+        before = tree_state(self.entry("api"))
+        res = self.sh(b, sys.executable, LAUNCHER, "docs", "hook", "post-checkout", "0" * 40, "0" * 40, "1")   # git runs a hook in the checkout
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(sorted(os.listdir(b)), [".git", "README.md"])
+        self.assertEqual(tree_state(self.entry("api")), before)
+
+    def test_adopt_reads_a_path_from_the_callers_folder(self):
+        r = self.repo("sub")
+        self.write(r, "CLAUDE.md", "root\n")
+        self.write(r, "pkg/CLAUDE.md", "pkg\n")
+        os.makedirs(os.path.join(r, "bare"))
+        rc, out, err = self.docs(os.path.join(r, "bare"), "adopt", "CLAUDE.md")
+        self.assertEqual(rc, 1)
+        self.assertIn("orch docs -C %s adopt CLAUDE.md" % shlex.quote(r), err)
+        self.assertFalse(os.path.islink(os.path.join(r, "CLAUDE.md")))
+        self.ok(os.path.join(r, "pkg"), "adopt", "CLAUDE.md")
+        self.assertEqual(shexec.readlink(os.path.join(r, "pkg", "CLAUDE.md")), "../.agent/pkg/CLAUDE.md")
+        self.assertFalse(os.path.islink(os.path.join(r, "CLAUDE.md")))
+        self.ok(os.path.join(r, "pkg"), "adopt", "../CLAUDE.md")
+        self.assertEqual(shexec.readlink(os.path.join(r, "CLAUDE.md")), ".agent/CLAUDE.md")
+        rc, out, err = self.docs(os.path.join(r, "pkg"), "adopt", "../../x.md")
+        self.assertEqual(rc, 1)
+        self.assertIn("not a path inside the repo", err)
+
+    def test_adopt_and_add_take_an_absolute_path_through_a_link_to_the_checkout(self):
+        r = self.repo("real/abs")
+        os.symlink(os.path.join(self.tmp, "real"), os.path.join(self.tmp, "via"))
+        self.write(r, "docs/a.md", "a\n")
+        self.ok(r, "adopt", os.path.join(self.tmp, "via", "abs", "docs", "a.md"))
+        self.assertTrue(os.path.islink(os.path.join(r, "docs", "a.md")))
+        os.unlink(os.path.join(r, "docs", "a.md"))
+        self.ok(r, "add", os.path.join(self.tmp, "via", "abs", "docs", "a.md"))
+        self.assertTrue(os.path.islink(os.path.join(r, "docs", "a.md")))
+        if os.name == "nt":
+            os.makedirs(os.path.join(r, "docs"), exist_ok=True)
+            self.write(r, "docs/b.md", "b\n")
+            self.ok(r, "adopt", "docs\\b.md")
+
+    def test_windows_separators_are_read_as_folder_separators(self):
+        r = self.repo("win")
+        with mock.patch.object(os, "sep", "\\"):
+            self.assertEqual(docs.clean_path(r, "docs\\b.md", "pkg/"), "pkg/docs/b.md")
+            self.assertEqual(docs.clean_path(r, "..\\b.md", "pkg/"), "b.md")
+
+    def test_add_reads_a_path_from_the_callers_folder(self):
+        r = self.repo("adds")
+        self.ok(r, "init")
+        self.write(self.entry("adds"), "STATE.md", "s\n")
+        os.makedirs(os.path.join(r, "pkg"))
+        rc, out, err = self.docs(os.path.join(r, "pkg"), "add", "STATE.md")
+        self.assertEqual(rc, 1)
+        self.assertIn("add STATE.md", err)
+        self.assertFalse(os.path.lexists(os.path.join(r, "STATE.md")))
+        self.ok(os.path.join(r, "pkg"), "add", "../STATE.md")
+        self.assertTrue(os.path.islink(os.path.join(r, "STATE.md")))
 
 
 class TestStore(Base):
@@ -369,6 +600,78 @@ def commit(test, repo, rel, text, msg="c", allow=False):
         test.assertEqual(res.returncode, 0, res.stderr)
     else:
         test.git(repo, "commit", "-q", "-m", msg)
+
+
+class TestCommitHidden(Base):
+    """A global gitignore that hides agent docs, as on a real machine: commit still saves the Markdown and names the rest."""
+
+    def setUp(self):
+        Base.setUp(self)
+        ignore = os.path.join(self.tmp, "gitignore_global")
+        with open(ignore, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(".DS_Store\n**/.claude/settings.local.json\nCLAUDE.md\nCLAUDE.local.md\nAGENTS.md\nGEMINI.md\n/.agent\n.claude/\n")
+        self.git(self.tmp, "config", "--global", "core.excludesFile", ignore.replace("\\", "/"))
+        self.ok(self.repo("hid"), "init")
+        self.entry = os.path.join(self.store, "hid")
+
+    def put(self, rel, text="x\n"):
+        p = os.path.join(self.entry, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+
+    def commit(self):
+        return self.ok(self.tmp, "commit")
+
+    def test_hidden_markdown_is_saved_and_the_rest_named(self):
+        odd = [".claude/skills/a [1] \u00fc.MD"] + ([] if os.name == "nt" else [".claude/:odd.md"])
+        for rel in ["CLAUDE.md", ".claude/settings.json", ".claude/hooks/x.sh", ".claude/.DS_Store", ".claude/Thumbs.db"] + odd:
+            self.put(rel)
+        out = self.commit()
+        tracked = self.git(self.store, "-c", "core.quotePath=false", "ls-files", "-z").split("\0")
+        for rel in ["CLAUDE.md"] + odd:
+            self.assertIn("hid/" + rel, tracked)
+        for rel in (".claude/settings.json", ".claude/hooks/x.sh", ".claude/.DS_Store"):
+            self.assertNotIn("hid/" + rel, tracked)
+        line = [ln for ln in out.split("\n") if "not saved" in ln]
+        self.assertEqual(len(line), 1, out)
+        self.assertIn("2 files not saved", line[0])
+        self.assertIn("hid/.claude/settings.json", line[0])
+        self.assertIn("hid/.claude/hooks/x.sh", line[0])
+        self.assertNotIn("DS_Store", out)
+        self.assertNotIn("Thumbs", out)
+        again = self.commit()
+        self.assertEqual(again.split("\n")[0], "orch docs: store clean")
+        self.assertIn("2 files not saved", again)
+
+    def test_only_five_names_are_printed(self):
+        for n in range(7):
+            self.put(".claude/s%d.sh" % n)
+        out = self.commit()
+        self.assertIn("7 files not saved", out)
+        self.assertEqual(out.count(".sh"), 5, out)
+
+    def test_a_folders_own_ignore_wins_and_a_deleted_hidden_file_is_committed(self):
+        self.put("sub/.gitignore", "private.md\n")
+        self.put("sub/private.md")
+        self.put("CLAUDE.md")
+        out = self.commit()
+        self.assertNotIn("hid/sub/private.md", self.git(self.store, "ls-files"))
+        self.assertIn("1 file not saved", out)
+        self.assertIn("hid/sub/private.md", out)
+        os.unlink(os.path.join(self.entry, "CLAUDE.md"))
+        self.commit()
+        self.assertNotIn("hid/CLAUDE.md", self.git(self.store, "ls-files"))
+
+    def test_a_refusing_hook_fails_the_commit_with_its_message(self):
+        hook = os.path.join(self.store, ".git", "hooks", "pre-commit")
+        with open(hook, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("#!/bin/sh\necho no-thanks >&2\nexit 1\n")
+        os.chmod(hook, 0o755)
+        self.put("CLAUDE.md")
+        rc, out, err = self.docs(self.tmp, "commit")
+        self.assertEqual(rc, 1)
+        self.assertIn("no-thanks", err)
 
 
 class TestCheck(Base):
@@ -1517,6 +1820,55 @@ class TestEnable(Base):
         self.assertEqual(self.cmd("disable")[0], 0)
         self.assertEqual(self.setting(), "off")
 
+    def global_file(self, text=None):
+        path = os.path.join(self.env["HOME"], ".claude", "CLAUDE.md")
+        if text is not None:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(text)
+        return path
+
+    def mode(self, instructions):
+        with open(self.settings_file, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump({"instructions": instructions}, fh)
+
+    def injected(self):
+        res = self.sh(self.tmp, sys.executable, LAUNCHER, "session-start", os.path.join(self.tmp, "plugin-root"))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return res.stdout
+
+    def test_in_inject_mode_the_global_file_is_left_alone(self):
+        path = self.global_file("# Mine\n")
+        for argv in (["enable", "--dry-run"], ["enable"], ["disable"]):
+            rc, out, err = self.docs(None, *argv)
+            self.assertEqual(rc, 0, err)
+            self.assertNotIn("CLAUDE.md", out, argv)
+            self.assertEqual(slurp(path), "# Mine\n", argv)
+            self.assertEqual(os.listdir(os.path.dirname(path)), ["CLAUDE.md"], argv)
+            if argv == ["enable"]:
+                self.assertIn("Agent docs stay out of repos", self.injected())
+
+    def test_in_inject_mode_no_global_file_is_created(self):
+        self.assertEqual(self.docs(None, "enable")[0], 0)
+        self.assertFalse(os.path.exists(self.global_file()))
+
+    def test_a_block_already_there_or_the_file_setting_is_still_written(self):
+        path = self.global_file("# Mine\n")
+        self.mode("file")
+        self.assertEqual(self.docs(None, "enable")[0], 0)
+        self.assertIn("Agent docs stay out of repos", slurp(path))
+        self.mode("inject")                       # the block is in the file now: it is kept current
+        self.assertEqual(self.docs(None, "disable")[0], 0)
+        self.assertIn("orch:begin", slurp(path))
+        self.assertNotIn("Agent docs stay out of repos", slurp(path))
+
+    def test_damaged_markers_are_still_reported_in_inject_mode(self):
+        path = self.global_file("<!-- orch:begin (x) -->\nrules\n")
+        rc, out, err = self.docs(None, "enable")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("CLAUDE.md block not updated", out)
+        self.assertEqual(slurp(path), "<!-- orch:begin (x) -->\nrules\n")
+
     def test_enabled_hooks_block_a_commit_and_disabled_ones_do_not(self):
         r = self.repo("sw")
         self.assertEqual(self.cmd("enable")[0], 0)
@@ -1585,7 +1937,7 @@ class TestNudge(Base):
         self.assertEqual(out, "orch docs: agent docs here are not in the private store: CLAUDE.md, docs/STATE.md "
                               "\u2014 move them: orch docs adopt CLAUDE.md docs/STATE.md\n")
         sub = os.path.join(r, "src")
-        self.assertEqual(self.line(sub), out)       # found from a subdirectory
+        self.assertEqual(self.line(sub), out.replace("orch docs adopt", "orch docs -C %s adopt" % shlex.quote(r)))   # found from a subdirectory
         self.assertEqual(self.sh(r, "git", "status", "--short").stdout.count("??"), 3)   # nothing was moved or created
 
     def test_tracked_hits_add_the_commit_note(self):
@@ -1624,6 +1976,132 @@ class TestNudge(Base):
         with open(os.path.join(plain, "CLAUDE.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("x\n")
         self.assertEqual(self.line(plain), "")
+
+    # -- links that should be there and are not ---------------------------------------------------------------
+
+    def write(self, root, rel, text="x\n"):
+        p = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+
+    def adopted(self, name, *rels, **kw):
+        r = self.repo(name, **kw)
+        for rel in rels:
+            self.write(r, rel)
+        self.ok(r, "adopt", *rels)
+        self.switch("on")
+        self.assertEqual(self.line(r), "")
+        return r
+
+    def test_links_removed_by_git_clean_are_named(self):
+        r = self.adopted("gone", "CLAUDE.md", "docs/notes.md")
+        self.git(r, "clean", "-qfdx")
+        text = self.line(r)
+        self.assertIn("CLAUDE.md, docs/notes.md", text)
+        self.assertIn("orch docs link", text)
+        self.assertNotIn(" -C ", text)
+        self.assertIn("read them", text)
+        self.assertEqual(sorted(os.listdir(r)), [".git", "README.md"])      # read-only
+        self.ok(r, "link")
+        self.assertEqual(self.line(r), "")
+
+    def test_links_left_dangling_count_as_missing_and_link_repairs_them(self):
+        r = self.adopted("dangle", "CLAUDE.md", "docs/notes.md")
+        agent, own = os.path.join(r, ".agent"), os.path.join(r, "CLAUDE.md")
+
+        def lost():                             # only .agent is gone
+            os.unlink(agent)
+
+        def elsewhere():                        # .agent points at a folder that is not there
+            os.unlink(agent)
+            os.symlink(os.path.join(self.tmp, "old-store", "dangle"), agent)
+
+        def stray():                            # one listed link leads nowhere
+            os.unlink(own)
+            os.symlink("nowhere.md", own)
+
+        for damage, names in ((lost, "CLAUDE.md, docs/notes.md"), (elsewhere, "CLAUDE.md, docs/notes.md"), (stray, "CLAUDE.md \u2014")):
+            damage()
+            self.assertIn("missing here: " + names, self.line(r), damage.__name__)
+            self.ok(r, "link")
+            self.assertEqual(self.line(r), "", damage.__name__)
+            self.assertEqual(slurp(own), "x\n", damage.__name__)
+
+    def test_only_one_lost_link_beside_a_live_agent_link(self):
+        r = self.adopted("one-lost", *["d%d.md" % n for n in range(7)])
+        for n in range(7):
+            os.unlink(os.path.join(r, "d%d.md" % n))
+        text = self.line(r)
+        self.assertIn("d4.md (and 2 more)", text)
+        self.assertNotIn("d5.md", text)
+
+    def test_a_branch_that_tracks_the_file_and_back_leaves_it_named(self):
+        r = self.repo("br")
+        self.git(r, "checkout", "-q", "-b", "old")
+        self.write(r, "CLAUDE.md", "tracked\n")
+        self.git(r, "add", "CLAUDE.md")
+        self.git(r, "commit", "-q", "-m", "tracked", outside=True)
+        self.git(r, "checkout", "-q", "main")
+        self.write(r, "CLAUDE.md", "mine\n")
+        self.ok(r, "adopt", "CLAUDE.md")
+        self.switch("on")
+        self.git(r, "checkout", "-q", "old", outside=True)
+        self.git(r, "checkout", "-q", "main", outside=True)
+        self.assertIn("missing here: CLAUDE.md", self.line(r))
+
+    def test_after_merging_a_worktree_that_did_the_adopt(self):
+        r = self.repo("merged", files={"CLAUDE.md": "rules\n"})
+        wt = os.path.join(self.tmp, "merged-wt")
+        self.git(r, "worktree", "add", "-q", "-b", "w", wt)
+        self.ok(wt, "adopt", "CLAUDE.md")
+        self.git(wt, "commit", "-q", "-m", "untrack", outside=True)
+        self.git(r, "merge", "-q", "--no-ff", "-m", "m", "w", outside=True)
+        self.assertFalse(os.path.lexists(os.path.join(r, ".agent")))
+        self.switch("on")
+        self.assertIn("missing here: CLAUDE.md", self.line(r))
+
+    def test_both_lines_and_a_subfolder_start_carry_the_root(self):
+        r = self.adopted("both", "CLAUDE.md")
+        os.unlink(os.path.join(r, "CLAUDE.md"))
+        self.write(r, "AGENTS.md")
+        os.makedirs(os.path.join(r, "src"))
+        text = self.line(r)
+        self.assertIn("orch docs adopt AGENTS.md", text)
+        self.assertIn("orch docs link", text)
+        self.assertNotIn(" -C ", text)
+        text = self.line(os.path.join(r, "src"))
+        self.assertIn("orch docs -C %s adopt AGENTS.md" % shlex.quote(r), text)
+        self.assertIn("orch docs -C %s link" % shlex.quote(r), text)
+
+    def test_a_real_file_is_not_missing_and_the_exempt_and_nested_are_silent(self):
+        r = self.adopted("quiet", "CLAUDE.md")
+        os.unlink(os.path.join(r, "CLAUDE.md"))
+        self.write(r, "CLAUDE.md")
+        self.assertNotIn("missing", self.line(r))
+        os.unlink(os.path.join(r, "CLAUDE.md"))
+        nested = os.path.join(r, ".claude", "worktrees", "wt")
+        self.git(r, "worktree", "add", "-q", "-b", "wt", nested)
+        self.assertEqual(self.line(nested), "")
+        self.git(r, "config", "--bool", "agentdocs.allow", "true")
+        self.assertEqual(self.line(r), "")
+
+    def test_a_namesake_entry_gets_the_claim_command(self):
+        self.adopted("work/api", "CLAUDE.md", origin="git@example.com:work/api.git")
+        b = self.repo("client/api")
+        text = self.line(b)
+        self.assertIn("belongs to git@example.com:work/api.git", text)
+        self.assertIn("orch docs init --name api", text)
+        self.assertFalse(os.path.lexists(os.path.join(b, ".agent")))
+
+    def test_a_folder_with_no_link_and_no_entry_starts_no_process(self):
+        healthy = self.adopted("healthy", "CLAUDE.md")
+        stranger = self.repo("stranger")
+        os.makedirs(os.path.join(self.tmp, "plain"))
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(docs.subprocess, "run", side_effect=AssertionError("a process")):
+            for d in (healthy, stranger, os.path.join(self.tmp, "plain")):
+                self.assertIsNone(docs.session_nudge(d))
 
     def run_branch(self, **patches):
         """Run the launcher's session-start branch in this process; returns (exit code, stdout)."""

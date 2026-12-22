@@ -214,6 +214,15 @@ class TestKeys(unittest.TestCase):
         self.assertFalse(k.matches("nothing"))
 
 
+class TestNamedPath(unittest.TestCase):
+    def test_none_before_punctuation_is_no_file_and_backticks_come_off(self):
+        for value in ("none", "none.", "n/a.", "None, see the step", "-"):
+            self.assertIsNone(pl.named_path(value), value)
+        self.assertEqual(pl.named_path("none.md"), "none.md")
+        for value in ("`guides/a.md`,", "`guides/a.md`.", "`guides/a.md.`", "guides/a.md;"):
+            self.assertEqual(pl.named_path(value), "guides/a.md", value)
+
+
 class TestUnits(unittest.TestCase):
     def units(self, text):
         p = pl.parse_plan(text)
@@ -306,8 +315,8 @@ class TestCheck(unittest.TestCase):
     def test_depends_unknown_and_later(self):
         text = fixture("standard.md").replace("- depends: 3\n", "- depends: 7\n")
         self.assertIn("step 3a depends on unknown step 7", self.fails(text))
-        text = fixture("standard.md").replace("- depends: none\n", "- depends: 2\n")
-        self.assertIn("step 1 depends on step 2, which is not earlier", self.fails(text))
+        text = fixture("standard.md").replace("- depends: none\n", "- depends: 3\n")
+        self.assertIn("step 1 depends on step 3, which is not earlier", self.fails(text))
         text = fixture("standard.md").replace("- depends: none\n", "- depends: 1\n")
         self.assertIn("step 1 depends on step 1, which is not earlier", self.fails(text))
         text = fixture("standard.md").replace("- depends: 1-3\n", "- depends: 1-4\n")
@@ -318,7 +327,11 @@ class TestCheck(unittest.TestCase):
         self.assertEqual([m for m in self.fails(text) if "depends" in m], [])
 
     def test_warn_non_absolute_paths(self):
-        text = fixture("standard.md").replace("/home/u/Projects/myapp/src/session.py\n- depends: 1\n- do: cookie", "src/session.py\n- depends: 1\n- do: cookie")
+        original = "/home/u/Projects/myapp/src/session.py\n- depends: 1\n- do: cookie"
+        superseded = fixture("standard.md").replace(original, "src/session.py\n- depends: 1\n- do: cookie")
+        self.assertEqual([m for m in self.warns(superseded) if "non-absolute" in m], [])   # a revision restates step 2
+        binding = "/home/u/Projects/myapp/src/session.py\n- depends: 1\n- do: signed"
+        text = fixture("standard.md").replace(binding, "src/session.py\n- depends: 1\n- do: signed")
         self.assertTrue(any("step 2: non-absolute" in m and "src/session.py" in m for m in self.warns(text)))
         self.assertEqual([m for m in self.warns(fixture("standard.md")) if "non-absolute" in m], [])
 
@@ -852,6 +865,32 @@ class TestGuides(core.Base):
         self.assertEqual(rc, 0)
         self.assertEqual(lines, ["WARN: step 1: guide paths not checked (no worktree or repo to check against)"])
 
+    def test_the_binding_block_is_checked_and_counted(self):
+        self.guide(GUIDE_OK)
+        with open(self.plan, encoding="utf-8") as fh:
+            text = fh.read()
+        with open(self.plan, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text + "\n## Revision 9\n\n### Step 12 — added\n\n- size: S\n- files: /a/c.py\n- do: z\n"
+                     "- contract: c\n- done when: d\n- guide: guides/step-12.md\n- sketch: sketches/step-12.md\n")
+        rc, out, err = self.run_orch("plan-check", self.plan, "--repo", self.repo)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("FAIL: step 12: guide guides/step-12.md does not exist", out)
+        self.assertIn("WARN: step 12: sketch sketches/step-12.md", out)
+        self.assertIn("6 step(s))", out.splitlines()[-1])
+
+    def test_a_sketch_beside_the_plan_or_in_the_task_dir_is_found(self):
+        self.guide(GUIDE_OK)
+        plan = os.path.join(self.pdir, "m01-x", "plan.md")
+        os.makedirs(os.path.dirname(plan))
+        with open(plan, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(fixture("standard.md").replace("- sketch: none", "- sketch: m01-x/sketches/step-1.md", 1))
+        rc, out, err = self.run_orch("plan-check", plan)
+        self.assertIn("WARN: step 1: sketch m01-x/sketches/step-1.md", out)
+        os.makedirs(os.path.join(self.pdir, "m01-x", "sketches"))
+        open(os.path.join(self.pdir, "m01-x", "sketches", "step-1.md"), "w", encoding="utf-8", newline="\n").close()
+        rc, out, err = self.run_orch("plan-check", plan)
+        self.assertNotIn("sketch", out)
+
     def test_guide_none_is_ignored_and_long_guides_warn(self):
         with open(self.plan, encoding="utf-8") as fh:
             text = fh.read()
@@ -864,6 +903,91 @@ class TestGuides(core.Base):
         rc, lines = self.check("--repo", self.repo)
         self.assertEqual(rc, 0)
         self.assertTrue(any(l.startswith("WARN: step 1: guide is ") for l in lines), lines)
+
+
+class TestSuffixedRevisionHeadings(unittest.TestCase):
+    """`Step <id> (…)` headings, amendments beside the step, and plan-check over the binding blocks."""
+
+    BLOCK = "### %s\n\n- size: S\n- files: /a/b.py\n- depends: %s\n- do: %s\n- contract: c\n- done when: d\n\n"
+
+    def plan(self, steps, *revisions):
+        text = "# Plan\n\n- planned against: 0123abc\n\n## Summary\n\n- steps: 1. a 2. b\n\n## Steps\n\n" + "".join(
+            self.BLOCK % s for s in steps)
+        for n, body in enumerate(revisions, 1):
+            text += "## Revision %d\n\n%s" % (n, body)
+        return text
+
+    def fails(self, text):
+        return [m for level, m in pl.check_plan(pl.parse_plan(text)) if level == "FAIL"]
+
+    def warns(self, text):
+        return [m for level, m in pl.check_plan(pl.parse_plan(text)) if level == "WARN"]
+
+    def test_the_heading_forms_parse_with_their_suffix(self):
+        heads = (("Step 1 (rev 1) — Alpha", "1", "rev 1", "Alpha"), ("Step 0 (rev 1)", "0", "rev 1", ""),
+                 ("Step 9 (R2 amendment)", "9", "R2 amendment", ""), ("Step 15 (amended)", "15", "amended", ""),
+                 ("Step 4 (Revision 1, supersedes Step 4) — Beta", "4", "Revision 1, supersedes Step 4", "Beta"),
+                 ("Step 11 (R1) — Gamma", "11", "R1", "Gamma"), ("Step 3: Delta (with a note)", "3", "", "Delta (with a note)"),
+                 ("Step 5 — Epsilon", "5", "", "Epsilon"), ("Step 6", "6", "", ""))
+        for head, sid, suffix, title in heads:
+            p = pl.parse_plan("# P\n\n## Steps\n\n### %s\n\n- do: x\n" % head)
+            step = p.step(sid)
+            self.assertIsNotNone(step, head)
+            self.assertEqual((step.suffix, step.title), (suffix, title), head)
+        for head in ("Step 2 (a (nested) one)", "Step 2 (unclosed", "Step 2 (a) (b)", "Step 2 and then"):
+            self.assertEqual(pl.parse_plan("# P\n\n## Steps\n\n### %s\n\n- do: x\n" % head).ids(), [], head)
+
+    def test_a_suffixed_block_replaces_the_step_unless_it_amends(self):
+        steps = [("Step 1 — one", "none", "old one"), ("Step 2 — two", "none", "old two")]
+        rev = self.BLOCK % ("Step 1 (rev 1) — one again", "none", "new one") + \
+            self.BLOCK % ("Step 2 (R1 amendment)", "none", "more two")
+        p = pl.parse_plan(self.plan(steps, rev))
+        self.assertEqual(p.step("1").field_text("do"), "new one")
+        self.assertEqual(p.step("2").field_text("do"), "old two")
+        self.assertEqual([(n, s.id) for n, s in p.amendments("2")], [(1, "2")])
+        self.assertEqual(p.amendments("1"), [])
+
+    def test_a_revision_added_step_without_contract_and_done_when_fails(self):
+        text = self.plan([("Step 1 — a", "none", "x"), ("Step 2 — b", "1", "y")],
+                         "### Step 3 — added\n\n- size: S\n- files: /a/c.py\n- do: z\n")
+        self.assertIn("step 3 lacks: contract, done when", self.fails(text))
+
+    def test_unknown_depends_and_cycles(self):
+        steps = [("Step 1 — a", "none", "x"), ("Step 2 — b", "1", "y")]
+        added = self.BLOCK % ("Step 3 — c", "2", "z")
+        self.assertIn("step 3 depends on unknown step 9",
+                      self.fails(self.plan(steps, self.BLOCK % ("Step 3 — c", "9", "z"))))
+        # a restated step may depend on a step added later: no cycle, no fail
+        self.assertEqual(self.fails(self.plan(steps, self.BLOCK % ("Step 3 — c", "1", "z") +
+                                              self.BLOCK % ("Step 2 — b again", "3", "y2"))), [])
+        cycle = self.fails(self.plan(steps, added + self.BLOCK % ("Step 1 — a again", "3", "x2")))
+        self.assertEqual(len(cycle), 1, cycle)
+        self.assertIn("cycle", cycle[0])
+        self.assertIn("cycle", self.fails(self.plan(steps, self.BLOCK % ("Step 2 — b again", "2", "y2")))[0])
+        # two blocks of the Steps section keep the older rule
+        early = self.fails(self.plan([("Step 1 — a", "2", "x"), ("Step 2 — b", "none", "y")]))
+        self.assertEqual(early, ["step 1 depends on step 2, which is not earlier"])
+
+    def test_summary_matches_the_steps_section_or_the_whole_plan(self):
+        steps = [("Step 1 — a", "none", "x"), ("Step 2 — b", "none", "y")]
+        text = self.plan(steps, self.BLOCK % ("Step 3 — c", "none", "z"))
+        self.assertFalse([w for w in self.warns(text) if "Summary lists" in w])
+        self.assertFalse([w for w in self.warns(text.replace("2. b", "2. b 3. c")) if "Summary lists" in w])
+
+    def test_points_back(self):
+        for text in ("as the original step 6, with one change", "keep the original step 10 contract",
+                     "unchanged from Revision 1", "as in step 8", "Edge cases as in the original.",
+                     "unchanged since the original block", "- files: as Revision 1's step 8"):
+            self.assertTrue(pl.points_back(text), text)
+        for text in ("the file stays unchanged", "unchanged", "the original file is kept", "as in the code today",
+                     "run it as the original caller did"):
+            self.assertFalse(pl.points_back(text), text)
+
+    def test_a_restated_step_that_points_back_warns_once(self):
+        steps = [("Step 1 — a", "none", "x")]
+        text = self.plan(steps, self.BLOCK % ("Step 1 — a again", "none", "as the original step 1, and y"))
+        self.assertEqual(len([w for w in self.warns(text) if "points back" in w]), 1)
+        self.assertFalse([w for w in self.warns(self.plan([("Step 1 — a", "none", "as in step 8")])) if "points back" in w])
 
 
 class TestRevisionReplacesStep(unittest.TestCase):

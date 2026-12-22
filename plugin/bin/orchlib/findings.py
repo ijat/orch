@@ -611,7 +611,7 @@ def finding_resolve(ns):
     text = ns.text if ns.text is not None else read_stdin()
     text = one_line_arg(text, "the resolution text")
     with TaskLock(c.task_dir):
-        parsed = parse(path, security)
+        parsed = parse(path, security, lenient_heads=True)      # the headings `brief fix` accepts
         f = parsed.get(ns.fid)
         if f is None:
             raise OrchError("finding %s not found in %s" % (ns.fid, path), 1)

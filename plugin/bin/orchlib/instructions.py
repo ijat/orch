@@ -78,6 +78,20 @@ def session_text():
     return "\n".join(block_lines())
 
 
+def left_to_user():
+    """True when the global CLAUDE.md stays the user's: `instructions` is `inject` and the file, or its absence, holds no
+    block. A file that cannot be read or has damaged markers is not: install-instructions then reports it."""
+    if settings.get("instructions") != "inject":
+        return False
+    try:
+        with open(default_file(), encoding="utf-8") as fh:
+            return block_span(fh.read().split("\n")) is None
+    except FileNotFoundError:
+        return True
+    except (OSError, UnicodeDecodeError, OrchError):
+        return False
+
+
 def block_span(lines):
     """(start, end) line indexes of the marked block, end exclusive; None when there is none."""
     begins = [i for i, l in enumerate(lines) if l.startswith(BEGIN)]

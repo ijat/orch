@@ -41,7 +41,7 @@ def step_text(plan, sid):
     if step is None:
         raise OrchError("unknown step %r (plan steps: %s)" % (sid, ", ".join(plan.ids()) or "none"), 1)
     sup, _ = brief.revision_parts(plan, pl.Keys([sid], []), [sid])
-    return "\n\n".join(sup + [step.text()])
+    return "\n\n".join(sup + [brief.current_text(plan, sid)] + brief.amendment_texts(plan, sid))
 
 
 def section_text(plan, name):
@@ -58,7 +58,9 @@ def decision_scopes(plan):
     scopes = [(plan.lines[s.start].rstrip(), s.start + 1, s.end) for s in plan.decision_sections()]
     for rev in plan.revisions():
         for sub in rev.subs:
-            if re.search(r"decision", sub.title, re.I):
+            if pl.DECISION_HEAD_RE.match(sub.title):      # the heading is the entry itself
+                scopes.append((plan.lines[rev.start].rstrip(), sub.start, sub.end))
+            elif re.search(r"decision", sub.title, re.I):
                 label = "%s / %s" % (plan.lines[rev.start].rstrip(), plan.lines[sub.start].rstrip())
                 scopes.append((label, sub.start + 1, sub.end))
     return sorted(scopes, key=lambda sc: sc[1])
@@ -123,7 +125,7 @@ def step_paths(c, sid):
     root = c.repo_path if c.repo_path != "unknown" else None
     rels, outside = [], []
     for p in step.files(root):
-        rel = pl.relative_to(p, root)
+        rel = brief.repo_rel(c, p)
         if rel is None:
             outside.append(p)
         elif rel not in rels:
@@ -141,7 +143,7 @@ def cmd_diff(ns, extra):
     if wd is None:
         raise OrchError("no worktree or repo to diff in (worktree: %s, repo: %s)" % (c.wt_value, c.repo_path), 1)
     if ns.range is not None:
-        left, op, _, sha = brief.check_range(c.repo_path, ns.range)
+        left, op, _, sha = brief.check_range(wd, ns.range)
         rng = "%s%s%s" % (left, op, sha)
     else:
         for label, value in (("base_branch", c.base), ("task_branch", c.branch)):
@@ -185,6 +187,7 @@ def register(add):
     g = sp.add_mutually_exclusive_group()
     g.add_argument("--stat", action="store_true")
     g.add_argument("--name-only", action="store_true")
-    sp.add_argument("--range", default=None, metavar="A..B", help="the range, checked as `orch brief review --range` checks it")
+    sp.add_argument("--range", default=None, metavar="A..B",
+                    help="the range, its names read as `orch brief review --range` reads them (HEAD is the worktree's)")
     sp.add_argument("--step", action="append", default=None, metavar="ID", help="the step's files (repeatable)")
     sp.add_argument("paths", nargs="*", metavar="PATH", help="pathspecs (after --)")

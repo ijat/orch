@@ -289,8 +289,8 @@ def cmd_route(ns, extra):
 def cmd_set(ns, extra):
     require_write_allowed()
     pairs = list(ns.items) + extra
-    if not pairs:
-        raise OrchError("set needs at least one FIELD=VALUE", 1)
+    if not pairs and ns.log is None:
+        raise OrchError("set needs at least one FIELD=VALUE or --log", 1)
     task_dir = get_task(ns)
     ts = now()
     line = log_line(ts, ns.as_role or "orchestrator", ns.log) if ns.log is not None else None
@@ -587,7 +587,7 @@ def build_parser():
     sp = add("set", cmd_set, "set status.md fixed fields")
     sp.add_argument("items", nargs="*", metavar="FIELD=VALUE")
     sp.add_argument("--add", action="store_true")
-    sp.add_argument("--log", default=None)
+    sp.add_argument("--log", default=None, help="append a log.md line; works with no FIELD=VALUE")
     sp.add_argument("--as", dest="as_role", default=None)
 
     sp = add("role", cmd_role, "update a role's table row")

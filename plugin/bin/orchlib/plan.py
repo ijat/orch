@@ -15,7 +15,16 @@ from .paths import BIN_DIR, OrchError, decode_text, resolve_task
 FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 HEAD_RE = re.compile(r"^(#{1,6})[ \t]+(.*?)[ \t]*$")
 ID = r"\d+[a-z]?(?![A-Za-z0-9])"
-STEP_HEAD_RE = re.compile(r"^step\s+(\d+[a-z]?)(?![A-Za-z0-9])\s*(?:[—–:.-]+\s*(.*))?$", re.I)
+# `Step <id>`, then optionally one `(…)` without nested brackets, then an optional separator and title
+STEP_HEAD_RE = re.compile(r"^step\s+(\d+[a-z]?)(?![A-Za-z0-9])\s*(?:\(([^()]*)\)\s*)?(?:[—–:.-]+\s*(.*))?$", re.I)
+DECISION_HEAD_RE = re.compile(r"^D\d+(?![A-Za-z0-9_])")     # a `### D<n> — …` heading directly under a revision
+# a restated step that leans on text it does not carry; "unchanged" alone says nothing about earlier text
+POINTS_BACK_RE = re.compile(
+    r"\boriginal\s+(?:step\s+\d|(?:contract|block|done[ -]when)\b)"
+    r"|\b(?:as|per)\s+(?:in\s+)?the\s+original(?=\s*(?:[.,;:)]|$|step\b|contract\b|plan\b|block\b))"
+    r"|\bunchanged\s+(?:from|since|as|in)\s+(?:in\s+)?(?:the\s+)?(?:original|revision|step\s+\d)"
+    r"|\bas\s+(?:in|for)\s+(?:the\s+)?(?:original\s+)?step\s+\d"
+    r"|\bas\s+(?:in\s+)?revision\s+\d", re.I | re.M)
 REVISION_RE = re.compile(r"^revision\s+(\d+)\b", re.I)
 AMEND_RE = re.compile(r"\bamend", re.I)
 SEP = r"\s*(?:[,/&–—-]|\band\b|\bor\b)\s*"
@@ -59,8 +68,44 @@ class Sub(object):
 
 def restates(step):
     """True for a revision's `### Step N` block that replaces the step rather than amends it: it carries its
-    own `do` and `done when`, and its title doesn't call it an amendment."""
-    return "do" in step.fields and "done when" in step.fields and not AMEND_RE.search(step.title)
+    own `do` and `done when`, and neither its `(…)` suffix nor its title calls it an amendment."""
+    return "do" in step.fields and "done when" in step.fields and not AMEND_RE.search(step.suffix + " " + step.title)
+
+
+def points_back(text):
+    """The phrase with which `text` points back to earlier plan text ("as the original step 6"), or None."""
+    m = POINTS_BACK_RE.search(text)
+    return m.group(0) if m else None
+
+
+NO_FILE_RE = re.compile(r"^(?:none|n/a|-)(?!\.?[\w/])", re.I)
+
+
+def named_path(value):
+    """The file a `sketch:` or `guide:` value names (its first word), or None for empty, `none`, `n/a` or `-`."""
+    value = (value or "").strip()
+    if not value or NO_FILE_RE.match(value):
+        return None
+    return value.split()[0].rstrip(".,;:)").strip("`").rstrip(".,;:)") or None
+
+
+def looks_like_file(rel):
+    """False for a value that is prose ("see Approach"), not a file name."""
+    return "/" in rel or bool(re.search(r"\.\w{1,6}$", rel))
+
+
+def find_named(rel, plan_dir, task_dir=None):
+    """(path, found) of a named sketch or guide, for plan-check and the briefs alike: absolute as given; else beside the
+    plan, then in the task dir (for a milestone plan also the folder above). Not found: the path beside the plan."""
+    full = expanduser(rel)
+    if os.path.isabs(full):
+        return full, os.path.isfile(full)
+    dirs = [plan_dir, task_dir]
+    if re.match(r"m\d+-", os.path.basename(plan_dir)):
+        dirs.append(os.path.dirname(plan_dir))
+    cands = [os.path.join(d, native(rel)) for d in dirs if d]
+    hit = next((c for c in cands if os.path.isfile(c)), None)
+    return hit or cands[0], hit is not None
 
 
 class Sec(object):
@@ -79,8 +124,9 @@ class Sec(object):
 
 
 class Step(object):
-    def __init__(self, sid, title, start, end, heading, plan):
+    def __init__(self, sid, title, start, end, heading, plan, suffix=""):
         self.id, self.title, self.start, self.end, self.heading = sid, title, start, end, heading
+        self.suffix = suffix
         self.plan = plan
         self.fields = {}      # name -> (first line index, end index exclusive)
         self.order = []
@@ -167,7 +213,7 @@ class Plan(object):
             if not m:
                 continue
             end = l3[k + 1][0] if k + 1 < len(l3) else n
-            step = Step(m.group(1), (m.group(2) or "").strip(), i, end, title, self)
+            step = Step(m.group(1), (m.group(3) or "").strip(), i, end, title, self, (m.group(2) or "").strip())
             self._fields(step)
             owner = None
             for sec in self.sections:
@@ -247,6 +293,34 @@ class Plan(object):
     def current_steps(self):
         """Every step in plan order, each as its binding block."""
         return [self.step(s.id) for s in self.steps + self.extra_steps]
+
+    def binding_blocks(self):
+        """current_steps() with each id once: what plan-check tests."""
+        return [self.step(i) for i in dict.fromkeys(self.ids())]
+
+    def amendments(self, sid):
+        """(revision number, block) of the revision blocks that add to a step's binding block: those after it."""
+        own = self.step(sid)
+        return [(n, s) for n, s in self.rev_steps if own is not None and s.id == sid and s.start > own.start]
+
+    def earlier(self, sid):
+        """The blocks a step's binding block leans on, newest first: while a block points back, the one it replaced, up
+        to the original."""
+        first = next((s for s in self.steps + self.extra_steps if s.id == sid), None)
+        if first is None:
+            return []
+        chain = [first] + [s for _, s in sorted(self.rev_steps, key=lambda r: r[1].start)
+                           if s.id == sid and s is not first and restates(s)]
+        i = chain.index(self.step(sid))
+        out = []
+        while i and points_back(self.block(chain[i].start + 1, chain[i].end)):
+            i -= 1
+            out.append(chain[i])
+        return out
+
+    def revision_of(self, step):
+        """The number of the revision that holds this block, or None for a block of the Steps section."""
+        return next((n for n, s in self.rev_steps if s is step), None)
 
     def real_steps(self):
         """current_steps() without placeholder steps (an unfilled `<title>` block): what counts as progress."""
@@ -589,6 +663,20 @@ def reused_gate_command(text, gate):
     return None
 
 
+def depends_cycle(edges, start):
+    """The ids along a `depends` path from `start` back to itself, or None."""
+    stack, seen = [(start, [start])], set()
+    while stack:
+        node, path = stack.pop()
+        for d in edges.get(node, ()):
+            if d == start:
+                return path
+            if d not in seen:
+                seen.add(d)
+                stack.append((d, path + [d]))
+    return None
+
+
 def check_plan(plan, lite=False):
     """[(level, message)] with level FAIL or WARN."""
     out = []
@@ -605,10 +693,11 @@ def check_plan(plan, lite=False):
             out.append(("FAIL", "duplicate step id %s (blocks at lines %d and %d)" % (st.id, seen[st.id], st.start + 1)))
         else:
             seen[st.id] = st.start + 1
-    order = {}
-    for pos, st in enumerate(plan.steps):
-        order.setdefault(st.id, pos)
-    for pos, st in enumerate(plan.steps):
+    order = {sid: pos for pos, sid in enumerate(dict.fromkeys(plan.ids()))}
+    listed = set(plan.steps)      # the blocks of the Steps section
+    edges = {}
+    for st in plan.binding_blocks():
+        pos = order[st.id]
         missing = [f for f in REQUIRED if st.field_text(f) is None or not st.field_text(f)]
         if missing:
             out.append(("FAIL", "step %s lacks: %s" % (st.id, ", ".join(missing))))
@@ -621,7 +710,10 @@ def check_plan(plan, lite=False):
             for d in sorted(set(names)):
                 if d not in order:
                     out.append(("FAIL", "step %s depends on unknown step %s" % (st.id, d)))
-                elif order[d] >= pos:
+                    continue
+                edges.setdefault(st.id, []).append(d)
+                # a revision's block may name a step added after it, so there only a cycle is wrong
+                if st in listed and plan.step(d) in listed and order[d] >= pos:
                     out.append(("FAIL", "step %s depends on step %s, which is not earlier" % (st.id, d)))
         files = st.field_text("files") or ""
         bad = []
@@ -633,6 +725,17 @@ def check_plan(plan, lite=False):
                 bad.append(tok)
         if bad:
             out.append(("WARN", "step %s: non-absolute path(s) in files: %s" % (st.id, ", ".join(bad[:4]) + (" …" if len(bad) > 4 else ""))))
+        phrase = points_back(plan.block(st.start + 1, st.end)) if st in plan.replacements.values() else None
+        if phrase:
+            out.append(("WARN", "step %s: the restated block points back to earlier text (\"%s\"); write out what it "
+                        "refers to" % (st.id, " ".join(phrase.split()))))
+    reported = set()
+    for sid in order:
+        path = depends_cycle(edges, sid)
+        # a cycle of Steps blocks alone already failed as "not earlier"
+        if path and reported.isdisjoint(path) and not all(plan.step(i) in listed for i in path):
+            reported.update(path)
+            out.append(("FAIL", "depends cycle: step %s" % " -> step ".join(path + [sid])))
     gate = final_gate_commands(plan)
     # the binding block of every step: a revision that restates a step, or adds one, replaces the original text
     for st in plan.current_steps():
@@ -667,7 +770,8 @@ def check_plan(plan, lite=False):
         out.append(("WARN", "no `planned against:` header (brief freshness checks will say unknown)"))
     if summary is not None and plan.steps:
         indexed = _summary_index(plan, summary)
-        if indexed is not None and indexed != len(plan.steps):
+        # the Summary may list the Steps section alone or with the steps revisions added
+        if indexed is not None and indexed not in (len(plan.steps), plan.step_count()):
             out.append(("WARN", "Summary lists %d step(s), Steps has %d block(s)" % (indexed, len(plan.steps))))
     for key, title in STANDARD_SECTIONS:
         sec = plan.find(key)
@@ -741,6 +845,16 @@ def _path_known(path, files):
     return any(os.path.basename(f) == p for f in files)
 
 
+def check_sketches(plan, plan_dir, task_dir=None):
+    """A WARN for every step whose named `sketch:` file is neither beside the plan nor in the task dir."""
+    out = []
+    for st in plan.binding_blocks():
+        rel = named_path(st.field_text("sketch"))
+        if rel and looks_like_file(rel) and not find_named(rel, plan_dir, task_dir)[1]:
+            out.append(("WARN", "step %s: sketch %s does not exist beside the plan or in the task dir" % (st.id, rel)))
+    return out
+
+
 def check_guides(plan, plan_dir, task_dir=None, roots=()):
     """[(level, message)] for every step with a `guide:` file: exists, four sections, size, cited paths exist."""
     out = []
@@ -749,14 +863,12 @@ def check_guides(plan, plan_dir, task_dir=None, roots=()):
         files = _repo_files(r)
         if files is not None:
             break
-    for st in plan.steps:
-        g = st.field_text("guide")
-        if not g or re.match(r"^(?:none|n/a|-)\b", g.strip(), re.I):
+    for st in plan.binding_blocks():
+        rel = named_path(st.field_text("guide"))
+        if not rel:
             continue
-        rel = g.split()[0].strip("`")
-        cands = [rel] if os.path.isabs(rel) else [os.path.join(d, rel) for d in (plan_dir, task_dir) if d]
-        gp = next((c for c in cands if os.path.isfile(c)), None)
-        if gp is None:
+        gp, found = find_named(rel, plan_dir, task_dir)
+        if not found:
             out.append(("FAIL", "step %s: guide %s does not exist" % (st.id, rel)))
             continue
         text = open(gp, encoding="utf-8", errors="replace").read()
@@ -872,12 +984,13 @@ def cmd_plan_check(ns, extra):
             pass
     if plan.header.get("repo"):
         roots.append(plan.header.get("repo").strip())
-    findings += check_guides(plan, os.path.dirname(os.path.abspath(path)), task_dir, roots)
+    plan_dir = os.path.dirname(os.path.abspath(path))
+    findings += check_sketches(plan, plan_dir, task_dir) + check_guides(plan, plan_dir, task_dir, roots)
     for level, msg in findings:
         print("%s: %s" % (level, msg))
     fails = sum(1 for l, _ in findings if l == "FAIL")
     warns = len(findings) - fails
-    print("plan-check: %s (%d fail, %d warn; %d step(s))" % ("FAIL" if fails else "OK", fails, warns, len(plan.steps)))
+    print("plan-check: %s (%d fail, %d warn; %d step(s))" % ("FAIL" if fails else "OK", fails, warns, plan.step_count()))
     return 1 if fails else 0
 
 
