@@ -240,7 +240,8 @@ These apply to every `orch:*` role. Where your own sections are stricter, they w
 - **When the orchestrator messages you to checkpoint and return**, finish the current tool call. Write
   where you are to your deliverable or `notes.md`, set your row `blocked` with the reason it gave,
   and return. Don't start anything new first.
-- **When a lesson line in your brief changes what you do**, run `orch cite <id> --for "<what it changed>" --as <role>` (`<id>` is `global/<file name>` or `<repo>/<file name>` without `.md`); a line that changes nothing needs no call.
+- **When a lesson line in your brief changes what you do**, run `orch cite <id> --for "<what it changed>" --as <role>` (`<id>` is `global/<file name>` or `<repo>/<file name>` without `.md`); a line that changes nothing needs no call. The same goes for older work, from a brief line or `orch map`: its id is
+  `map/<project>/<slug>[/<mNN-name>][/<id>]`.
 - **Need a rule from `SKILL.md`?** It is the orchestrator's procedure, split into `SKILL.md` and side files beside it.
   `grep -n <topic> ${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/SKILL.md ${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/REVIEW.md ${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/CHECKIN.md ${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/LESSON-WRITING.md` finds it; read that section only, not the whole file.
 - **Wait on your own work so the harness can wake you.** A turn ended with only a `Monitor` running makes the harness

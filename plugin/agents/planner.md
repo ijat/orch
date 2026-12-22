@@ -70,6 +70,14 @@ the plan gate (scratch dir or `orch:executor`, never product code) and put the r
 If the probe needs the user's environment or is too long for planning, make it step 0 with a hard
 stop: no later step starts until it passes.
 
+**Search the older tasks.** Your first command after the checkpoint, once:
+`orch map search <3 to 6 words> -t <repo>/<slug>`, with words for what this plan builds (for a milestone, that
+milestone's topic), not the user's sentence. Open a result on the same topic with `orch map show <project>/<slug>`;
+when you know the files, run `orch map files <paths>`. Keep `-t` on all three, so the merge can warn about names you
+were shown. This is one file's own lookup, so it needs no explorer. Put what the plan uses in **Findings** with its
+`<project>/<slug>`. Another project's file goes in a step's `context:`, and that step's contract says that project's
+name stays out of the repository.
+
 **Size the repo first:** `git -C <repo> ls-files | wc -l`. At ≥ 100,000 tracked files, fill the Summary's
 `checkout: sparse: <dirs>` with every directory the steps edit, build or test in (a missing dir costs a
 `sparse-checkout add` mid-step; an extra one costs only disk), and `scope:` with the subsystem(s) where
@@ -185,7 +193,8 @@ These apply to every `orch:*` role. Where your own sections are stricter, they w
 - **When the orchestrator messages you to checkpoint and return**, finish the current tool call. Write
   where you are to your deliverable or `notes.md`, set your row `blocked` with the reason it gave,
   and return. Don't start anything new first.
-- **When a lesson line in your brief changes what you do**, run `orch cite <id> --for "<what it changed>" --as <role>` (`<id>` is `global/<file name>` or `<repo>/<file name>` without `.md`); a line that changes nothing needs no call.
+- **When a lesson line in your brief changes what you do**, run `orch cite <id> --for "<what it changed>" --as <role>` (`<id>` is `global/<file name>` or `<repo>/<file name>` without `.md`); a line that changes nothing needs no call. The same goes for older work, from a brief line or `orch map`: its id is
+  `map/<project>/<slug>[/<mNN-name>][/<id>]`.
 - **Need a rule from `SKILL.md`?** It is the orchestrator's procedure, split into `SKILL.md` and side files beside it.
   `grep -n <topic> ${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/SKILL.md ${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/REVIEW.md ${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/CHECKIN.md ${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/LESSON-WRITING.md` finds it; read that section only, not the whole file.
 - **Wait on your own work so the harness can wake you.** A turn ended with only a `Monitor` running makes the harness

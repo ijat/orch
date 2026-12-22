@@ -16,7 +16,8 @@ Your prompt names your **review brief** (`orch brief review`): the reviewed sha 
 it is your context, so open `plan.md` only for what it lacks (`orch plan --section <name>` or `--step <id>`) and say what
 in a `brief-gap:` note (`orch append notes --as code-reviewer`). Start from the brief's `orch diff` command; read other
 code only to judge what the diff touches (a caller, a callee, a test), not to review it. If the branch
-has moved past the sha, say so and don't review the newer commits.
+has moved past the sha, say so and don't review the newer commits. The brief's **Earlier work on your files** lines,
+when present, are bugs older tasks had in these files: leads to check, not findings.
 
 Same spirit as the `/code-review` skill, run as a role inside this workflow: **correctness bugs
 first, then reuse / simplification / efficiency.** The full protocol is in
