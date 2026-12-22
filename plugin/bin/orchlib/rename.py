@@ -392,17 +392,14 @@ def find_repos(disk):
     return sorted(repos), sorted(linked)
 
 
-def worktree_paths(repo):
-    """The worktrees of `repo` except its main checkout, as git records them."""
-    out = git_output(repo, "worktree", "list", "--porcelain")
-    if out is None:
-        return []
-    return [line[len("worktree "):] for line in out.splitlines() if line.startswith("worktree ")][1:]
-
-
 def common_git_dir(repo):
     dotgit = os.path.join(repo, ".git")
     return dotgit if os.path.isdir(dotgit) else linked_gitdir(repo)
+
+
+def recorded_dotgit(gitdir):
+    """The `.git` file of the worktree that `gitdir` (`<repository>/worktrees/<id>`) records, as git wrote it, or ""."""
+    return (read_bytes(os.path.join(gitdir, "gitdir")) or b"").decode("utf-8", "surrogateescape").strip()
 
 
 def status_field(text, name):
@@ -448,7 +445,8 @@ class Survey(object):
         self.by_hand = self.undo = False
         self.refusals, self.notes, self.yours = [], [], []
         self.repos, self.roots, self.all_roots = [], [], []
-        self.worktrees = []         # dicts: old (path before), new, disk, inside, missing
+        self.worktrees = []         # dicts: old (path before), new, disk, inside, repo, linked,
+                                    # missing (why it is skipped), lost
         self.tasks = []             # FolderMove
         self.docs = None            # (old entry, new entry, done)
         self.docs_entries = []      # entries whose texts are searched
@@ -497,12 +495,34 @@ class Survey(object):
         mine = self.recorded(back=False)
         return bool(mine) and not mine[-1].get("finished")
 
+    @property
+    def stopped(self):
+        """The last run between these two folders, in either direction, did not finish. A finished one says nothing
+        about a folder that stands at OLD: a newer project may have come there since."""
+        runs = self.recorded()
+        return bool(runs) and not runs[-1].get("finished")
+
     def missing_links(self):
         return [k for k in self.keep_links if not os.path.lexists(k[0])]
 
     def at(self, path):
         """Where `path` is once the folder has moved."""
         return swap(path, self.old, self.new)
+
+    def places(self, path):
+        """`path` as it is, and where it was before and is after the move."""
+        return list(dict.fromkeys((path, swap(path, self.new, self.old), swap(path, self.old, self.new))))
+
+    def moved_places(self):
+        """[(old, new)] of the project folder, its docs entry and its task folders, under every name their roots have."""
+        out = [(self.old, self.new)]
+        if self.docs:
+            for root in dict.fromkeys((docs_store(), os.path.realpath(docs_store()))):
+                out.append(tuple(os.path.join(root, os.path.basename(p)) for p in self.docs[:2]))
+        moved = [m for m in self.tasks if m.old_name != m.new_name]
+        for root in tasks_root_names() if moved else ():
+            out += [(os.path.join(root, m.old_name), os.path.join(root, m.new_name)) for m in moved]
+        return out
 
     @property
     def merged(self):
@@ -531,7 +551,7 @@ class Survey(object):
             if gitdir is None or not os.path.isdir(gitdir):
                 out.append(wt)
                 continue
-            back = os.path.join(gitdir, read_text(os.path.join(gitdir, "gitdir")).strip())
+            back = os.path.join(gitdir, recorded_dotgit(gitdir))
             if (not same_file(back, os.path.join(wt["disk"], ".git")) or crosses(gitdir, self.old)
                     or crosses(back, self.old)):
                 out.append(wt)
@@ -670,6 +690,70 @@ def device(path):
     return os.stat(path).st_dev
 
 
+TAKEN = "another repository is in its folder now"
+
+
+def worktree_state(s, folder, gitdir):
+    """What stands at `folder`, where git records the worktree of `gitdir`: gone | bare (a folder without .git) | repo
+    (with its own repository) | other (a worktree or submodule of another repository) | ours."""
+    dotgit = os.path.join(folder, ".git")
+    if not os.path.isdir(folder):
+        return "gone"
+    if not os.path.lexists(dotgit):
+        return "bare"
+    if os.path.isdir(dotgit):
+        return "repo"
+    named = linked_gitdir(folder)
+    if named is None or not os.path.isdir(named) or s.place(named) in s.places(gitdir) or same_file(named, gitdir):
+        return "ours"
+    back = recorded_dotgit(named)
+    return "other" if not back or same_file(os.path.join(named, back), dotgit) else "ours"
+
+
+def survey_worktrees(s, repo):
+    """The linked worktrees of `repo`, from git's own records. `git worktree list` reads a relative one only from where
+    the repository stands now; one written before the folder moved by hand or in a stopped run leads elsewhere."""
+    common = common_git_dir(repo)
+    real_disk = os.path.realpath(s.disk)
+    ran = any(m.get("kind") == "folder" for r in s.recorded() for m in r["moves"])
+    out = []
+    for name in listdir(os.path.join(common, "worktrees")) if common else ():
+        gitdir = os.path.join(common, "worktrees", name)
+        text = recorded_dotgit(gitdir)
+        if not text:
+            continue
+        read = [os.path.dirname(os.path.normpath(os.path.join(place, text))) for place in s.places(gitdir)]
+        found = next((p for p in read if s.place(linked_gitdir(p) or "") in s.places(gitdir)), None)
+        path = s.place(found or read[-1 if s.by_hand or s.stopped else 0])      # else as it was when git wrote it
+        rel_from = next((p for p in (s.old, s.new, s.disk, real_disk) if under(path, p)), None)
+        if rel_from is None:
+            wt = {"old": path, "new": path, "disk": path, "inside": False}
+        else:
+            wt = {"old": swap(path, rel_from, s.old), "new": swap(path, rel_from, s.new),
+                  "disk": swap(path, rel_from, s.disk), "inside": True}
+        state = worktree_state(s, wt["disk"], gitdir)
+        # who moved the folder by hand may have moved it more than once, and then neither place tells
+        wt["lost"] = not (found or os.path.isabs(text) or ran or not s.by_hand)
+        wt["repo"], wt["linked"] = repo, state in ("ours", "bare")      # linked: an .agent link there is the project's
+        wt["missing"] = (
+            "git records it as %s, which leads to it neither from the old nor from the new place" % os.path.dirname(text)
+            if wt["lost"] else
+            {"gone": "its folder is already gone", "repo": TAKEN,
+             "bare": "its folder has no .git file (`git worktree prune` in the project takes it off git's list; if you "
+                     "leave it there, git may write that file again)"}.get(state))
+        # `git worktree repair` looks at every worktree on the list and takes over what it finds in their folders
+        later = os.path.dirname(os.path.normpath(os.path.join(s.at(gitdir), text)))
+        strange = [wt["disk"]] if state == "other" else []
+        if wt["missing"] and not wt["inside"] and os.path.isdir(later) and not same_file(later, wt["disk"]):
+            strange.append(later)
+        for folder in strange:
+            s.refuse("Git still lists %s as a worktree of this project, but something else is there now, which git's "
+                     "repair would take over. Remove %s first, if that worktree is not needed any more."
+                     % (tilde(folder), tilde(gitdir)))
+        out.append(wt)
+    return sorted(out, key=lambda wt: wt["old"])
+
+
 def survey_repos(s):
     """Repositories, their worktrees, their roots, and locks."""
     repos, linked = find_repos(s.disk)
@@ -691,16 +775,7 @@ def survey_repos(s):
         s.all_roots.extend(roots)
         if repo == s.disk:
             s.roots = roots
-        for path in map(s.place, worktree_paths(repo)):
-            rel_from = next((p for p in (s.old, s.new, s.disk, real_disk) if under(path, p)), None)
-            if rel_from is None:
-                wt = {"old": path, "new": path, "disk": path, "inside": False}
-            else:
-                wt = {"old": swap(path, rel_from, s.old), "new": swap(path, rel_from, s.new),
-                      "disk": swap(path, rel_from, s.disk), "inside": True}
-            wt["repo"] = repo
-            wt["missing"] = not os.path.isdir(wt["disk"])
-            s.worktrees.append(wt)
+        s.worktrees += survey_worktrees(s, repo)
         common = common_git_dir(repo)
         if common:
             locks = [os.path.join(common, "index.lock")]
@@ -774,7 +849,7 @@ def survey_tasks(s):
         return commit in s.roots or records_path(s, os.path.join(root, name), s.old, s.new)
 
     taken = set()
-    for name in names:
+    for name in sorted(names, key=lambda n: os.path.join(root, n) not in targets):     # what an earlier run moved first
         if not is_folder_of(name, base):
             continue
         commit = recorded_root(name)
@@ -947,15 +1022,14 @@ def led_to(s, base, target):
     stopped leave the text made for the other place. A docs entry is there under its old or its new name, what lies
     in the project folder at its old or its new place, and an .agent link when it leads somewhere itself."""
     def there(path):
-        after = moved_target(s, path, [(s.old, s.new)]) or path
+        after = moved_target(s, path, s.moved_places()) or path
         if after in s.agent_led or os.path.exists(after):
             return True
         folder, name = os.path.split(path)
         both = name in (s.old_name, s.new_name) and os.path.realpath(folder) == os.path.realpath(docs_store())
         return any(os.path.exists(os.path.join(folder, n)) for n in ((s.old_name, s.new_name) if both else (name,)))
 
-    places = dict.fromkeys((base, swap(base, s.new, s.old), swap(base, s.old, s.new)))
-    paths = [os.path.normpath(os.path.join(place, target)) for place in places]
+    paths = [os.path.normpath(os.path.join(place, target)) for place in s.places(base)]
     return next(((path, True) for path in paths if there(path)), (paths[0], False))
 
 
@@ -963,7 +1037,7 @@ def survey_agent_links(s):
     """The .agent links whose text must change to lead where they led: the docs entry or the project folder on the way
     moves, or a relative link itself stands elsewhere afterwards."""
     store = os.path.realpath(docs_store())
-    for base in s.repos + [w["disk"] for w in s.worktrees if not w["missing"]]:
+    for base in s.repos + [w["disk"] for w in s.worktrees if w["linked"]]:
         link = os.path.join(base, ".agent")
         if not is_link(link):
             continue
@@ -978,7 +1052,7 @@ def survey_agent_links(s):
             there = os.path.join(folder, s.new_name)
             text = os.path.join(os.path.dirname(target.rstrip("/\\")), s.new_name)
         else:
-            there = moved_target(s, full, [(s.old, s.new)]) or full
+            there = moved_target(s, full, s.moved_places()) or full
         if os.path.normpath(os.path.join(s.at(base), text)) != there:
             text = there if os.path.isabs(target) else os.path.relpath(there, s.at(base))
         if text != target:
@@ -1003,7 +1077,8 @@ def survey_docs(s):
             if os.path.realpath(expanduser(docs.entry_home(old_entry) or os.sep)) == os.path.realpath(s.old):
                 name, how = s.old_name, "home"
         if s.old_name != s.new_name:
-            ours_already = (s.by_hand or s.recorded()) and not os.path.isdir(old_entry) and name in (s.old_name, s.new_name)
+            ours_already = ((s.by_hand or s.stopped or (how == "link" and s.recorded()))
+                            and not os.path.isdir(old_entry) and name in (s.old_name, s.new_name))
             if (name == s.new_name and not os.path.lexists(new_entry) and real_dir(old_entry)
                     and docs_move_recorded(s, old_entry, new_entry)):
                 s.docs = (old_entry, new_entry, False)      # undoing a run that stopped before it changed the link
@@ -1026,18 +1101,19 @@ def survey_docs(s):
     survey_agent_links(s)
 
 
-def chat_name(s, folder_name, cwds):
-    """(new name of a Claude data folder, whether it has moved already); (None, False) when its name fits none of the
-    folders `cwds` that its chats started in."""
-    for cwd in cwds:
-        if under(s.place(cwd), s.old) and folder_name == encode(cwd):
-            return encode(swap(s.place(cwd), s.old, s.new)), False
-        if under(cwd, s.new) and folder_name == encode(cwd):
-            return folder_name, True
-    old_name = encode(s.old)
-    if under(s.place(cwds[0]), s.old) and (folder_name == old_name or folder_name.startswith(old_name + "-")):
-        return encode(s.new) + folder_name[len(old_name):], False
-    return None, False
+def chat_home(s, folder_name, cwds):
+    """The one of `cwds`, the places its first chat's folder has had, that a Claude data folder is named after, itself
+    or for a folder in it; the longest that fits. A folder that stands beside OLD counts too when its name fits
+    better. None: no place fits."""
+    def best(paths):
+        return max((p for p in paths if (folder_name + "-").startswith(encode(p) + "-")), key=lambda p: len(encode(p)),
+                   default=None)
+
+    home = best(cwds)
+    if home is not None and folder_name != encode(home):
+        parent = os.path.dirname(s.old)
+        home = best([home] + [os.path.join(parent, n) for n in listdir(parent)])
+    return home
 
 
 def movable(src, dst):
@@ -1077,18 +1153,24 @@ def survey_chats(s):
             if isinstance(r.get("new"), str):
                 cwds += [swap(c, r["old"], r["new"]) for c in list(cwds) if under(c, r["old"])]
         cwds = list(dict.fromkeys(cwds))
-        target, moved = chat_name(s, name, cwds)
-        if target is None:
+        home = chat_home(s, name, cwds)
+        if home is None:
             if under(s.place(cwd), s.old) or name == encode(s.old):
                 s.left_chats.append((folder, "its name does not fit the folder it records"))
             continue
-        new_folder = os.path.join(projects, target)
-        if moved:
-            before = next(c for c in cwds if under(c, s.new) and encode(c) == name)
-            moved_already(os.path.join(projects, encode(swap(before, s.new, s.old))), folder)
-        elif target == name:
+        rest = name[len(encode(home)):]
+        if under(home, s.new):
+            moved_already(os.path.join(projects, encode(swap(home, s.new, s.old)) + rest), folder)
             continue
-        elif len(target) > ENCODED_LIMIT:
+        if not under(s.place(home), s.old):     # another project's, also of one that stood at OLD earlier
+            if name == encode(s.old):
+                s.left_chats.append((folder, "it also holds chats of %s" % tilde(home)))
+            continue
+        target = encode(swap(s.place(home), s.old, s.new)) + rest
+        new_folder = os.path.join(projects, target)
+        if target == name:
+            continue
+        if len(target) > ENCODED_LIMIT:
             s.left_chats.append((folder, "the new name is too long for this tool to make"))
         elif is_link(new_folder) and os.path.realpath(new_folder) != os.path.realpath(folder):
             s.left_chats.append((folder, "a link to something else has the new name"))
@@ -1110,7 +1192,7 @@ def survey_chats(s):
 
 def survey_home_links(s):
     home = claude_home()
-    moved = [(s.old, s.new)] + [(a, b) for a, b, merge, _ in s.chats if not merge]
+    moved = s.moved_places() + [(a, b) for a, b, merge, _ in s.chats if not merge]
     moved += [(a, b) for a, b in s.done_chats if not real_dir(a)]
 
     def look(path):
@@ -1158,7 +1240,7 @@ def survey_sessions(s, keep_sessions):
                  "(--keep-sessions goes ahead).")
     roots = [s.old, s.new] + ([s.disk] if s.disk else [])
     for wt in s.worktrees:
-        roots += [wt["old"], wt["new"], wt["disk"]]
+        roots += [wt["old"], wt["new"], wt["disk"]] if wt["missing"] != TAKEN else []
     live_ids = s.live_ids = frozenset(e.session_id for e in facts.live)
     caller = os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
     drivers, working = set(), []
@@ -1364,7 +1446,7 @@ def survey_texts(s, want_lines):
     replacer, fields = Replacer(rules), journal_repo(s)
     old_needles, new_needles = needles(s.old_name), needles(s.new_name)
     back = None
-    if not (s.by_hand or s.undo or s.recorded()):
+    if not (s.by_hand or s.undo or s.stopped):
         back = Replacer({text: Rule(old, rule.kind) for old, rule in rules.items() for text in [rule.new] + rule.json})
     for key, path in searched_files(s):
         data = read_bytes(path)
@@ -1440,7 +1522,7 @@ def survey_yours(s):
             path = os.path.join(hooks, name)
             if is_link(path):
                 full = led_to(s, hooks, readlink(path))[0]
-                there = moved_target(s, full, [(s.old, s.new)]) or full
+                there = moved_target(s, full, s.moved_places()) or full
                 if os.path.normpath(os.path.join(s.at(hooks), readlink(path))) != there:
                     found.append(tilde(path) + " (a link)")
     if found:
@@ -1535,7 +1617,7 @@ def report(s, old_arg, new_arg, out, applied=False, keep_sessions=False):
         say("Git worktrees repaired (%d): %s" % (len(present), ", ".join(tilde(w["new"]) for w in present)))
     for w in s.worktrees:
         if w["missing"]:
-            say("Git worktree skipped, its folder is already gone: %s" % tilde(w["old"]))
+            say("Git worktree skipped, %s: %s" % (w["missing"], tilde(w["old"])))
     for m in s.tasks:
         if m.old_name != m.new_name and not m.done:
             say("Task folder: %s -> %s%s" % (m.old_name, m.new_name, " (merged, task by task)" if m.merge else ""))
@@ -1687,7 +1769,7 @@ def move_docs(s):
         if not done:
             os.rename(old_entry, new_entry)
         s.docs_entries = [new_entry if e == old_entry else e for e in s.docs_entries]
-    for base in s.repos + [w["old"] for w in s.worktrees if not w["missing"]]:
+    for base in s.repos + [w["old"] for w in s.worktrees if w["linked"]]:
         fresh = os.path.join(s.at(base), ".agent" + FRESH)
         if is_link(fresh):                      # from a run that stopped in repoint(); this one may not point it anew
             remove_link(fresh)
@@ -1921,11 +2003,15 @@ def check(s, say):
     broken = [w["new"] for w in s.broken_worktrees()]
     broken += [w["new"] for w in present
                if w["new"] not in broken and git_output(w["new"], "rev-parse", "--show-toplevel") is None]
-    ok = ok and not broken
+    lost = [w["old"] for w in s.worktrees if w["lost"]]
+    ok = ok and not broken and not lost
     say("Worktrees: %s" % ("git cannot use %s" % some([tilde(p) for p in broken]) if broken
                            else "%d of %d work" % (len(present), len(present)) if present else "none"))
+    if lost:
+        say("Worktrees not found: %s. In the project, run `git worktree repair` with the folder of each, or `git "
+            "worktree prune` when they are gone." % some([tilde(p) for p in lost]))
     store, links, dangling = os.path.realpath(docs_store()), 0, []
-    for base in [s.at(r) for r in s.repos] + [w["new"] for w in present]:
+    for base in [s.at(r) for r in s.repos] + [w["new"] for w in s.worktrees if w["linked"]]:
         link = os.path.join(base, ".agent")
         if link in s.agent_led and (not os.path.isdir(link) or crosses(link, s.old)):   # or only through the link there
             dangling.append(tilde(link))

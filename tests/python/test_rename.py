@@ -811,6 +811,8 @@ class Apply(Base):
         self.new_chat = os.path.join(self.claude, "projects", rename.encode(self.store))
         os.makedirs(os.path.join(self.claude, "notes"))
         os.symlink(os.path.join(shop, "docs"), os.path.join(self.claude, "notes", "shopdocs"))
+        os.symlink(os.path.join(store, "shop"), os.path.join(self.claude, "notes", "private"))
+        os.symlink(os.path.join(self.claude, "orchestrations", "shop", "login"), os.path.join(self.claude, "notes", "task"))
         write(os.path.join(self.data, "cache", "usage", "checkin-shop__login.json"), "{}")
         write(os.path.join(self.data, "sessions", OTHER + ".json"), json.dumps(
             {"id": OTHER, "cwd": shop, "repo": shop, "task": "shop/login",
@@ -908,6 +910,9 @@ class Whole(Apply):
         self.assertEqual(read(os.path.join(self.data, "docs", "store", ".home")), self.store + "\n")
         self.assertEqual(git(os.path.join(self.data, "docs"), "status", "--porcelain"), "")
         self.assertEqual(os.readlink(os.path.join(self.claude, "notes", "shopdocs")), os.path.join(self.store, "docs"))
+        self.assertEqual(os.readlink(os.path.join(self.claude, "notes", "private")), os.path.join(self.data, "docs", "store"))
+        self.assertEqual(os.readlink(os.path.join(self.claude, "notes", "task")),
+                         os.path.join(self.claude, "orchestrations", "store", "login"))
         self.assertTrue(os.path.isfile(os.path.join(self.data, "cache", "usage", "checkin-store__login.json")))
         folder, record = self.record()
         self.assertEqual(os.stat(folder).st_mode & 0o777, 0o700)
@@ -1309,6 +1314,219 @@ class RelativeLinks(Apply):
         out = self.run_cli(shop, os.path.join(self.projects, "far", "shop"))[1]
         self.assertIn("hooks/pre-commit (a link)", out)
         self.assertNotIn("pre-push", out)
+
+
+class NameReused(Apply):
+    """A project moved away and a newer one stands at its old path: renaming that one takes nothing of the first."""
+
+    def first_goes(self, *names):
+        """The project with something in every store, renamed to each of `names` in turn; returns where it is."""
+        self.everything()
+        shop = here = self.shop
+        write(os.path.join(self.claude, "projects", rename.encode(shop) + "-sub", OTHER + ".jsonl"),
+              json.dumps({"cwd": shop}) + "\n")               # started in a folder of it, then recorded the project's
+        for name in names:
+            self.applied(here, name)
+            here = os.path.join(self.projects, name)
+        return here
+
+    def second_comes(self):
+        """A newer project at the first one's old path, with its own tasks, docs, chats and worktree."""
+        shop = self.repo("shop", message="second")
+        self.folder("shop", self.root_of(shop))
+        self.task("shop", "pay", shop, notes="see ~/Projects/shop/src and shop/pay\n")
+        tree = os.path.join(self.tmp, "w9")
+        git(shop, "worktree", "add", "-q", tree)
+        docs = os.path.join(self.data, "docs", "shop")
+        write(os.path.join(docs, ".home"), shop + "\n")
+        for base in (shop, tree):
+            os.symlink(docs, os.path.join(base, ".agent"))
+        self.chat(shop)
+        write(os.path.join(self.data, "cache", "usage", "checkin-shop__pay.json"), "{}")
+        self.session(os.getpid(), CALLER, self.tmp)
+        rename.regenerate(rename.survey(shop, "zz"))
+        return shop
+
+    def of_first(self, state, name):
+        """The part of `state` that is the first project's: its folders, chats and task folders, and what names it."""
+        chat = "TMP-home-Projects-" + name
+        return {k: v for k, v in state.items() if "/w2" in k or "/%s/" % name in k or k.endswith("/" + name)
+                or "/%s-aaaa" % name in k or k.split("/")[-1].startswith((chat, "checkin-%s__" % name))
+                or "/%s-" % chat in k or "/%s/" % chat in k or "/notes/" in k or OTHER + ".json" in k.split("/")[-1:]}
+
+    def test_the_first_ones_things_stay_there_and_back(self):
+        for names in (("shop-old",), ("shop-beef",), ("store",), ("cart2", "shop-old"), ("store", "stall")):
+            with self.subTest(names=names):
+                self.doCleanups()
+                self.setUp()
+                first = self.first_goes(*names)
+                shop = self.second_comes()
+                before = self.state()
+                mine = self.of_first(before, names[-1])
+                self.assertGreater(len(mine), 12)
+                goal = names[0] if len(names) > 1 else "kiosk"      # a name the first one had for a while, or a new one
+                there = os.path.join(self.projects, goal)
+                out = self.applied(shop, goal)
+                self.assertIn("Worktrees: 1 of 1 work", out)
+                self.assertNotIn("does not fit", out)
+                self.same(mine, self.of_first(self.state(), names[-1]))
+                self.assertIn("Nothing left to do.", self.applied(shop, goal))
+                self.applied(there, "shop")
+                self.same(before, self.state())
+                # and the first one still goes with all it has
+                self.applied(first, "kept")
+                kept = {k.replace("kept", names[-1]): v.replace("kept", names[-1]) if v else v
+                        for k, v in self.of_first(self.state(), "kept").items()}
+                self.same(mine, kept)
+
+
+    def test_no_record_tells_that_the_first_one_moved(self):
+        self.first_goes("shop-old")
+        shutil.rmtree(os.path.join(self.data, "backups"))
+        chats = self.survey(self.second_comes(), "kiosk").chats
+        self.assertEqual([os.path.basename(c[0]) for c in chats], [rename.encode(self.shop)])
+
+    def test_the_first_one_was_deleted_at_the_name_the_second_takes(self):
+        shutil.rmtree(self.first_goes("store"))
+        shop = self.second_comes()
+        self.assertIn("The docs store already has an entry named store.", self.applied(shop, "store", code=2))
+        for base in (shop, os.path.join(self.tmp, "w9")):       # nor is it taken by one that has no docs
+            os.unlink(os.path.join(base, ".agent"))
+        shutil.rmtree(os.path.join(self.data, "docs", "shop"))
+        self.assertIn("The docs store already has an entry named store.", self.applied(shop, "store", code=2))
+        shutil.rmtree(os.path.join(self.data, "docs", "store"))
+        self.assertIn("already name the new path or id", self.applied(shop, "store"))
+        self.applied(self.store, "shop")
+        self.assertTrue(os.path.isdir(os.path.join(self.tasks, "shop", "pay")))
+
+
+class Worktrees(Apply):
+    """Every worktree git lists is repaired, or skipped and named, or refused when it is somebody else's now."""
+
+    def relative(self):
+        self.everything(live=CALLER, relative=True)
+        write(os.path.join(self.projects, "a", "b", "keep"), "")
+        self.there = os.path.join(self.projects, "a", "b", "store")
+
+    def stopped(self, old, new, after="folder"):
+        steps = rename.STEPS[:[name for name, _ in rename.STEPS].index(after) + 1]
+        with mock.patch.object(rename, "STEPS", steps + (("stop", mock.Mock(side_effect=Stop)),)), self.assertRaises(Stop):
+            self.run_cli(old, new, "--apply")
+
+    def test_relative_paths_at_another_depth_by_hand_stopped_and_undone(self):
+        self.anew(self.relative)
+        self.applied(self.shop, self.there)
+        whole = self.state()
+        for how in ("by hand", "stopped", "undone", "undo stopped", "undo turned back"):
+            with self.subTest(how=how):
+                self.anew(self.relative)
+                first, ends = self.state(), (self.shop, self.there)
+                if how == "by hand":
+                    os.rename(self.shop, self.there)
+                elif how.startswith("undo "):
+                    self.applied(self.shop, self.there)
+                    self.stopped(self.there, self.shop)
+                    ends = ends[::-1] if how == "undo stopped" else ends
+                else:
+                    self.stopped(self.shop, self.there)
+                    ends = ends[::-1] if how == "undone" else ends
+                out = self.applied(*ends)
+                self.assertIn("Worktrees: 2 of 2 work", out)
+                self.assertNotIn("skipped", out)
+                self.assertEqual(git(self.outside, "status", "--porcelain", "draft.txt"), "?? draft.txt")
+                self.assertEqual(os.path.realpath(git(self.outside, "rev-parse", "--path-format=absolute", "--git-common-dir")),
+                                 os.path.join(ends[1], ".git"))
+                self.assertIn("Nothing left to do.", self.applied(*ends))
+                if ends[1] == self.there:
+                    self.same(whole, self.state())
+                elif how == "undone":
+                    links = ("/Projects/a/b/store", "projects/TMP-home-Projects-a-b-store")
+                    self.same(first, {k: v for k, v in self.state().items() if not k.endswith(links)})
+
+    def test_one_that_is_gone_or_cannot_be_found(self):
+        for how in ("tool", "stopped", "by hand"):
+            with self.subTest(how=how):
+                self.anew(self.relative)
+                shutil.rmtree(self.outside)
+                if how == "stopped":
+                    self.stopped(self.shop, self.there)
+                if how != "by hand":
+                    out = self.applied(self.shop, self.there)
+                    self.assertIn("skipped, its folder is already gone: %s" % self.outside, out)
+                    self.assertIn("Worktrees: 1 of 1 work", out)
+                    self.assertIn("Nothing left to do.", self.applied(self.shop, self.there))
+                    continue
+                os.rename(self.shop, self.there)
+                for _ in range(2):          # a run that did not find it does not make the next one clean
+                    out = self.applied(self.shop, self.there, code=3)
+                    self.assertIn("git records it as ../../../../../../w2, which leads to it neither", out)
+                    self.assertIn("Worktrees not found: %s." % self.outside, out)
+                git(self.there, "worktree", "prune")
+                self.assertNotIn("not found", self.applied(self.shop, self.there))
+
+    def test_one_not_found_is_repaired_as_the_output_says(self):
+        self.relative()
+        moved = os.path.join(self.tmp, "w7")
+        os.rename(self.outside, moved)
+        os.rename(self.shop, self.there)
+        self.assertIn("run `git worktree repair` with the folder of each", self.applied(self.shop, self.there, code=3))
+        git(self.there, "worktree", "repair", moved)
+        self.assertIn("Worktrees: 2 of 2 work", self.applied(self.shop, self.there))
+        self.assertEqual(git(moved, "status", "--porcelain", "draft.txt"), "?? draft.txt")
+
+    def test_a_folder_without_its_git_file_is_skipped(self):
+        for others in (True, False):
+            with self.subTest(others=others):
+                self.doCleanups()
+                self.setUp()
+                self.everything()
+                if not others:
+                    git(self.shop, "worktree", "remove", "--force", self.inside)
+                os.unlink(os.path.join(self.outside, ".git"))
+                code, out, _ = self.run_cli(self.shop, "store")
+                self.assertEqual(code, 0, out)
+                self.assertIn("skipped, its folder has no .git file (`git worktree prune`", out)
+                self.assertIn("Worktrees: %s" % ("1 of 1 work" if others else "none"), self.applied(self.shop, "store"))
+                self.assertIn("Nothing left to do.", self.applied(self.shop, "store"))
+                self.assertEqual(read(os.path.join(self.outside, "draft.txt")), "not committed\n")
+
+    def test_what_another_repository_has_there_now_is_not_taken_over(self):
+        self.everything()
+        cart = os.path.join(self.projects, "cart")
+        shutil.rmtree(self.outside)
+        git(cart, "worktree", "add", "-q", self.outside)
+        before = read(os.path.join(self.outside, ".git"))
+        out = self.applied(self.shop, "store", code=2)
+        self.assertIn("Git still lists %s as a worktree of this project, but something else is there now" % self.outside, out)
+        self.assertIn("Remove ~/Projects/shop/.git/worktrees/w2 first", out)
+        shutil.rmtree(os.path.join(self.shop, ".git", "worktrees", "w2"))       # as it says
+        self.applied(self.shop, "store")
+        self.assertEqual(read(os.path.join(self.outside, ".git")), before)
+        self.assertEqual(git(self.outside, "rev-parse", "HEAD"), git(cart, "rev-parse", "HEAD"))
+
+    def test_a_copy_of_the_project_does_not_take_its_worktrees(self):
+        self.everything()
+        copy = os.path.join(self.projects, "copy")
+        shutil.copytree(self.shop, copy, symlinks=True)
+        self.refused(copy, "store", "Git still lists %s as a worktree" % self.outside)
+
+    def test_a_repository_in_its_folder_is_left(self):
+        self.everything()
+        shutil.rmtree(self.outside)
+        git(self.projects, "init", "-q", "--template=", "-b", "main", self.outside)
+        self.session(os.getpid(), OTHER, self.outside)          # no session of this project
+        out = self.applied(self.shop, "store")
+        self.assertIn("skipped, another repository is in its folder now: %s" % self.outside, out)
+        self.assertIn("Worktrees: 1 of 1 work", out)
+        self.assertTrue(os.path.isdir(os.path.join(self.outside, ".git")))
+
+    def test_a_relative_record_that_would_name_a_strange_folder_after_the_move(self):
+        self.relative()
+        shutil.rmtree(self.outside)
+        strange = os.path.normpath(os.path.join(self.there, ".git", "worktrees", "w2", "../../../../../../w2"))
+        os.makedirs(strange)
+        self.refused(self.shop, self.there, "Git still lists %s as a worktree" % rename.tilde(strange))
+        self.assertEqual(self.survey(self.shop, "store").refusals, [])
 
 
 class Cases(Apply):
