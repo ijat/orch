@@ -1,5 +1,5 @@
-"""orch rename: what the preview finds, what it refuses, and which text it would change. Invented names only; every
-root (orch data, Claude's folder, home) is in a temp folder."""
+"""orch rename: what the preview finds, what it refuses, which text it would change, and what --apply does. Invented
+names only; every root (orch data, Claude's folder, home) is in a temp folder."""
 import contextlib
 import hashlib
 import io
@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -15,7 +16,7 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "plugin", "bin"))
 
-from orchlib import cli, rename  # noqa: E402
+from orchlib import cli, lessons, rename  # noqa: E402
 
 SCRUB = ("ORCH_DIR", "AGENTDOCS_STORE", "ORCH_USAGE_STATE", "CLAUDE_CODE_SESSION_ID", "XDG_CONFIG_HOME")
 CALLER = "00000000-0000-4000-8000-000000000001"
@@ -49,7 +50,8 @@ def read(path):
 def git(repo, *args):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t",
-               GIT_COMMITTER_EMAIL="t@example.com", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
+               GIT_COMMITTER_EMAIL="t@example.com", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull,
+               GIT_AUTHOR_DATE="2026-01-01T00:00:00Z", GIT_COMMITTER_DATE="2026-01-01T00:00:00Z")
     return subprocess.run(["git", "-C", repo] + list(args), check=True, env=env, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, encoding="utf-8").stdout.strip()
 
@@ -218,7 +220,8 @@ class Preview(Base):
             "state": "done", "repo": store, "worktree": "none", "task_dir": os.path.join(self.tasks, "store", "login"),
             "driver": "", "row": "done"})
         write(os.path.join(self.data, "backups", "rename-1", "rename.json"),
-              json.dumps({"v": 1, "old": shop, "new": store, "moves": [], "links": []}))
+              json.dumps({"v": 1, "old": shop, "new": store, "moves": [], "links": [],
+                          "finished": "2026-01-01T00:00Z"}))
         code, out, _ = self.run_cli(shop, "store")
         self.assertEqual(code, 0, out)
         self.assertIn("Nothing left to do.", out)
@@ -230,13 +233,6 @@ class Preview(Base):
         code, _, err = self.run_cli(shop, "store", "--apply")
         self.assertEqual(code, 1)
         self.assertIn("development copy", err)
-
-    def test_apply_is_not_built_yet(self):
-        shop = self.project()
-        before = tree_hash(self.tmp)
-        code, _, err = self.run_cli(shop, "store", "--apply")
-        self.assertEqual((code, before), (1, tree_hash(self.tmp)))
-        self.assertIn("not built yet", err)
 
 
 class Refusals(Base):
@@ -547,6 +543,506 @@ class Texts(Base):
     def test_new_text_already_recorded_is_noted(self):
         write(os.path.join(self.tasks, "shop", "login", "notes.md"), "the plan says %s\n" % self.store)
         self.assertEqual(self.survey(self.shop, "store").held_new, 1)
+
+    def test_names_that_json_escapes(self):
+        path = os.path.join(self.tasks, "shop", "login", "y.jsonl")
+        line = json.dumps({"a": self.shop, "b": "shop/login", "c": "\u2014shop/login \u00fcshop/login shop/login\u00fc"})
+        write(path, line + "\n")
+        for new in ("st\u00f6re", 'sto"re'):
+            data = json.loads(self.new_text(self.shop, new, path))
+            self.assertEqual(data, {"a": os.path.join(self.projects, new), "b": new + "/login",
+                                    "c": "\u2014%s/login \u00fcshop/login shop/login\u00fc" % new})
+
+
+class Stop(BaseException):
+    """The process dies here."""
+
+
+CALLS = ("rename", "replace", "symlink", "unlink", "rmdir")
+
+
+@contextlib.contextmanager
+def dying_after(number):
+    """Every call that changes a name on the disk is counted; right after call `number` the process dies. Yields the
+    list of calls."""
+    calls, patches = [], []
+
+    def counted(name, real):
+        def call(*args, **kw):
+            result = real(*args, **kw)
+            if not (calls and calls[-1] == "dead"):
+                calls.append(name)
+                if len(calls) == number:
+                    calls.append("dead")
+                    raise Stop()
+            return result
+        return call
+
+    for name in CALLS:
+        patches.append(mock.patch.object(os, name, counted(name, getattr(os, name))))
+    with contextlib.ExitStack() as held:
+        for patch in patches:
+            held.enter_context(patch)
+        yield calls
+
+
+class Apply(Base):
+    def everything(self, live=None):
+        """A project with something in every store. `live`: the id of a session that sits in it."""
+        self.shop = self.project(notes="see ~/Projects/shop/src and shop/old, tasks/shop/login\n")
+        self.store = os.path.join(self.projects, "store")
+        shop = self.shop
+        self.inside, self.outside = os.path.join(shop, ".claude", "worktrees", "w1"), os.path.join(self.tmp, "w2")
+        for tree in (self.inside, self.outside):
+            git(shop, "worktree", "add", "-q", tree)
+            write(os.path.join(tree, "draft.txt"), "not committed\n")
+        os.symlink(self.tasks, os.path.join(self.claude, "orchestrations"))
+        self.folder("shop-aaaa", "a" * 40)
+        self.task("shop-aaaa", "old", shop, worktree=self.outside)
+        journal = os.path.join(self.tasks, "shop", "login", "journal.jsonl")
+        write(journal, json.dumps({"repo": "shop", "event": "task_start", "note": shop + "\nshop/login"}) + "\n")
+        write(os.path.join(self.tasks, "shop", "lessons", "2026-01-01-note.md"),
+              "# Note\n- summary: about %s\n- status: open\n" % shop)
+        cart = self.repo("cart", message="cart")
+        self.folder("cart", self.root_of(cart))
+        self.task("cart", "pay", cart, notes="after shop/login; %s/orchestrations/shop/login/plan.md and "
+                                             "~/.claude/orchestrations/shop-aaaa/old\n" % self.claude)
+        store = os.path.join(self.data, "docs")
+        os.makedirs(os.path.join(store, "shop"))
+        git(store, "init", "-q", "-b", "main")
+        git(store, "config", "user.name", "t")
+        git(store, "config", "user.email", "t@example.com")
+        write(os.path.join(store, "shop", ".home"), shop + "\n")
+        write(os.path.join(store, "shop", "CLAUDE.md"), "docs at %s/shop\n" % store)
+        git(store, "add", "-A")
+        git(store, "commit", "-q", "-m", "docs")
+        for base in (shop, self.inside, self.outside):
+            os.symlink(os.path.join(store, "shop"), os.path.join(base, ".agent"))
+        self.old_chat = self.chat(shop)
+        self.chat(self.inside)
+        self.new_chat = os.path.join(self.claude, "projects", rename.encode(self.store))
+        os.makedirs(os.path.join(self.claude, "notes"))
+        os.symlink(os.path.join(shop, "docs"), os.path.join(self.claude, "notes", "shopdocs"))
+        write(os.path.join(self.data, "cache", "usage", "checkin-shop__login.json"), "{}")
+        write(os.path.join(self.data, "sessions", OTHER + ".json"), json.dumps(
+            {"id": OTHER, "cwd": shop, "repo": shop, "task": "shop/login",
+             "transcript": os.path.join(self.old_chat, OTHER + ".jsonl")}) + "\n")
+        write(os.path.join(self.data, "project-agents", "pa-00000001.json"), json.dumps({"repo": shop}) + "\n")
+        write(os.path.join(self.data, "deps", "deps.json"), json.dumps({"v": 1, "repos": {shop: {}}}) + "\n")
+        write(os.path.join(self.data, "logs", "map.jsonl"), json.dumps({"task": "shop/login", "shown": []}) + "\n")
+        if live:
+            self.session(os.getpid(), live, shop)
+            write(os.path.join(self.old_chat, live + ".jsonl"), json.dumps({"cwd": shop}) + "\n")
+        # what orch generates stands there before, as in real use
+        for _, scope, folder in lessons.scope_roots(self.tasks):
+            lessons.write_index(folder, scope)
+        rename.regenerate(rename.survey(shop, self.store))
+        os.utime(journal, ns=(10 ** 18, 10 ** 18 + 123))
+
+    def state(self, texts_only=False):
+        """{path: content, link target or None}, without git's insides, backups, locks and the time in ACTIVE.md; the
+        temp folder's own name is taken out, so two runs compare."""
+        out = {}
+        for folder, dirs, files in os.walk(self.tmp):
+            dirs[:] = [d for d in dirs if d not in (".git", "backups")]
+            for name in dirs + files:
+                path = os.path.join(folder, name)
+                if name in (".orch.lock", ".git"):
+                    continue
+                if os.path.islink(path):
+                    value = os.readlink(path)
+                elif os.path.isdir(path):
+                    value = None
+                else:
+                    value = "\n".join(line for line in read(path).split("\n") if not line.startswith("Generated "))
+                    if name not in ("ACTIVE.md", "map.md", "LESSONS.md"):
+                        value += "\n@%d" % os.stat(path).st_mtime_ns if name == "journal.jsonl" else ""
+                out[path] = value
+        clean = lambda text: text.replace(self.tmp, "TMP").replace(rename.encode(self.tmp), "TMP")   # noqa: E731
+        return {clean(k): v if v is None else clean(v) for k, v in out.items()}
+
+    def applied(self, old, new, *more, code=0):
+        got, out, err = self.run_cli(old, new, "--apply", *more)
+        self.assertEqual(got, code, out + err)
+        self.assertNotIn("warning", err)
+        return out
+
+    def same(self, a, b):
+        self.maxDiff = None
+        self.assertEqual({k: v for k, v in a.items() if b.get(k, 0) != v}, {k: v for k, v in b.items() if a.get(k, 0) != v})
+
+    def record(self):
+        folders = sorted(os.listdir(os.path.join(self.data, "backups")))
+        folder = os.path.join(self.data, "backups", [f for f in folders if f.startswith("rename-")][-1])
+        return folder, json.loads(read(os.path.join(folder, "rename.json")))
+
+
+class Whole(Apply):
+    def test_every_store_follows_and_the_swapped_call_gives_all_back(self):
+        self.everything()
+        first = self.state()
+        out = self.applied(self.shop, "store")
+        for word in ("Worktrees: 2 of 2 work", "Docs link: 3 work", "Tasks: 1 in store, 1 in store-aaaa",
+                     "Leftovers: none", "may need a restart", "To undo: orch rename"):
+            self.assertIn(word, out)
+        self.assertFalse(os.path.lexists(self.shop))
+        for tree in (os.path.join(self.store, ".claude", "worktrees", "w1"), self.outside):
+            self.assertEqual(git(tree, "status", "--porcelain", "draft.txt"), "?? draft.txt")
+            self.assertEqual(os.path.realpath(os.path.join(tree, ".agent")), os.path.join(self.data, "docs", "store"))
+        self.assertEqual(json.loads(read(os.path.join(self.tasks, "store", "login", "journal.jsonl"))),
+                         {"repo": "store", "event": "task_start", "note": self.store + "\nstore/login"})
+        self.assertEqual(os.stat(os.path.join(self.tasks, "store", "login", "journal.jsonl")).st_mtime_ns, 10 ** 18 + 123)
+        self.assertEqual(read(os.path.join(self.tasks, "store", "login", "notes.md")),
+                         "see ~/Projects/store/src and store/old, tasks/store/login\n")
+        self.assertEqual(read(os.path.join(self.tasks, "cart", "pay", "notes.md")),
+                         "after store/login; %s/orchestrations/store/login/plan.md and "
+                         "~/.claude/orchestrations/store-aaaa/old\n" % self.claude)
+        session = json.loads(read(os.path.join(self.data, "sessions", OTHER + ".json")))
+        self.assertEqual(session, {"id": OTHER, "cwd": self.store, "repo": self.store, "task": "store/login",
+                                   "transcript": os.path.join(self.new_chat, OTHER + ".jsonl")})
+        self.assertEqual(read(os.path.join(self.data, "docs", "store", ".home")), self.store + "\n")
+        self.assertEqual(git(os.path.join(self.data, "docs"), "status", "--porcelain"), "")
+        self.assertEqual(os.readlink(os.path.join(self.claude, "notes", "shopdocs")), os.path.join(self.store, "docs"))
+        self.assertTrue(os.path.isfile(os.path.join(self.data, "cache", "usage", "checkin-store__login.json")))
+        folder, record = self.record()
+        self.assertEqual(os.stat(folder).st_mode & 0o777, 0o700)
+        self.assertEqual(sorted(set(m["kind"] for m in record["moves"])), ["checkin", "claude", "docs", "folder", "tasks"])
+        self.assertTrue(record["finished"])
+        with tarfile.open(os.path.join(folder, "files.tgz")) as tar:
+            saved = tar.extractfile(os.path.join(self.data, "sessions", OTHER + ".json").lstrip("/")).read()
+        self.assertEqual(json.loads(saved.decode("utf-8"))["cwd"], self.shop)
+        # nothing left: no second backup
+        self.assertIn("Nothing left to do.", self.applied(self.shop, "store"))
+        self.assertEqual(self.record()[0], folder)
+        self.applied(self.store, "shop")
+        self.same(first, self.state())
+        self.assertEqual(git(self.outside, "status", "--porcelain", "draft.txt"), "?? draft.txt")
+        self.applied(self.shop, "store")                    # and once more the first way
+        self.assertFalse(os.path.lexists(self.shop))
+
+    def test_a_live_session_leaves_links_and_the_swapped_call_works_with_them(self):
+        self.everything(live=CALLER)
+        first = self.state()
+        self.applied(self.shop, "store")
+        self.assertEqual(os.readlink(self.shop), self.store)
+        self.assertEqual(os.readlink(self.old_chat), self.new_chat)
+        links = self.record()[1]["links"]
+        self.assertEqual([(k["path"], k["target"], k["serves"], k["sessions"]) for k in links],
+                         [(self.shop, self.store, self.shop, [CALLER]),
+                          (self.old_chat, self.new_chat, self.shop, [CALLER])])
+        # its hooks write the old folder again: no leftover, nothing left to do
+        path = os.path.join(self.data, "sessions", CALLER + ".json")
+        write(path, json.dumps({"id": CALLER, "cwd": self.shop, "repo": self.store,
+                                "transcript": os.path.join(self.old_chat, CALLER + ".jsonl")}))
+        self.assertIn("Nothing left to do.", self.applied(self.shop, "store"))
+        os.unlink(path)
+        self.applied(self.store, "shop")
+        self.assertFalse(os.path.islink(self.shop) or os.path.islink(self.old_chat))
+        after = {k: v for k, v in self.state().items() if not k.endswith(("/Projects/store", "projects/TMP-home-Projects-store"))}
+        self.same(first, after)
+
+    def test_stopped_after_each_step(self):
+        self.everything(live=CALLER)
+        self.applied(self.shop, "store")
+        whole = self.state()
+        for number, (name, step) in enumerate(rename.STEPS):
+            with self.subTest(step=name):
+                self.tearDownAndUp()
+                self.everything(live=CALLER)
+
+                def dies(s, step=step):
+                    step(s)
+                    raise Stop()
+                steps = list(rename.STEPS)
+                steps[number] = (name, dies)
+                with mock.patch.object(rename, "STEPS", steps), self.assertRaises(Stop):
+                    self.run_cli(self.shop, "store", "--apply")
+                self.applied(self.shop, "store")
+                self.same(whole, self.state())
+
+    def test_stopped_after_any_change_on_the_disk(self):
+        self.everything(live=CALLER)
+        with dying_after(0) as calls:
+            self.applied(self.shop, "store")
+        whole, total = self.state(), len(calls)
+        self.assertGreater(total, 20)
+        # of the many text files in a row (two replaces each) the first and the last stand for all
+        numbers = [n for n in range(1, total + 1)
+                   if set(calls[max(0, n - 4):n + 2]) != {"replace"} or os.environ.get("ORCH_TEST_EVERY_CALL")]
+        self.assertGreater(len(numbers), 12)
+        for number in numbers:
+            with self.subTest(call=number, name=calls[number - 1]):
+                self.tearDownAndUp()
+                self.everything(live=CALLER)
+                with dying_after(number), self.assertRaises(Stop):
+                    self.run_cli(self.shop, "store", "--apply")
+                self.applied(self.shop, "store")
+                self.same(whole, self.state())
+
+    def test_an_unfinished_run_can_be_undone(self):
+        self.everything()
+        first = self.state()
+        for number in range(len(rename.STEPS)):
+            with self.subTest(after=rename.STEPS[number][0]):
+                self.tearDownAndUp()
+                self.everything()
+
+                def dies(s, step=rename.STEPS[number][1]):
+                    step(s)
+                    raise Stop()
+                steps = list(rename.STEPS)
+                steps[number] = (steps[number][0], dies)
+                with mock.patch.object(rename, "STEPS", steps), self.assertRaises(Stop):
+                    self.run_cli(self.shop, "store", "--apply")
+                self.applied(self.store, "shop")
+                self.same(first, self.state())
+
+    def tearDownAndUp(self):
+        self.doCleanups()
+        self.setUp()
+
+
+class Cases(Apply):
+    def test_renamed_by_hand_with_an_empty_new_task_folder_in_between(self):
+        self.everything()
+        os.rename(self.shop, self.store)
+        self.folder("store", self.root_of(self.store))
+        out = self.applied(self.shop, "store")
+        self.assertIn("Worktrees: 2 of 2 work", out)
+        self.assertTrue(os.path.isfile(os.path.join(self.tasks, "store", "login", "status.md")))
+        self.assertFalse(os.path.lexists(os.path.join(self.tasks, "shop")))
+        self.assertEqual(self.record()[1]["moves"][0]["kind"], "tasks")
+
+    def test_by_hand_with_links_the_other_way_round(self):
+        self.everything(live=CALLER)
+        os.rename(self.shop, self.store)
+        os.symlink(self.store, self.shop)
+        os.symlink(self.old_chat, self.new_chat)            # as someone may have done to keep the chats
+        self.assertIn("Worktrees: 2 of 2 work", self.applied(self.shop, "store"))
+        self.assertEqual(os.readlink(self.old_chat), self.new_chat)
+        self.assertFalse(os.path.islink(self.new_chat))
+        self.assertEqual(self.record()[1]["links"][0]["path"], self.shop)
+        self.assertIn(self.store, read(os.path.join(self.outside, ".git")))
+
+    def test_both_task_folders_hold_tasks(self):
+        self.everything()
+        self.folder("store", self.root_of(self.shop))
+        self.task("store", "refund", self.shop)
+        write(os.path.join(self.tasks, "store", "lessons", "2026-01-02-more.md"), "# More\n- status: open\n")
+        code, out, _ = self.run_cli(self.shop, "store")
+        self.assertIn("does not split them again", out)
+        self.applied(self.shop, "store")
+        self.assertFalse(os.path.lexists(os.path.join(self.tasks, "shop")))
+        self.assertEqual(sorted(n for n in os.listdir(os.path.join(self.tasks, "store")) if not n.startswith(".")),
+                         ["LESSONS.md", "lessons", "login", "map.md", "refund", "repo.json"])
+        self.assertEqual(sorted(os.listdir(os.path.join(self.tasks, "store", "lessons"))),
+                         ["2026-01-01-note.md", "2026-01-02-more.md"])
+
+    def test_a_merge_stopped_anywhere(self):
+        def make():
+            self.everything()
+            self.folder("store", self.root_of(self.shop))
+            self.task("store", "refund", self.shop)
+        make()
+        with dying_after(0) as calls:
+            self.applied(self.shop, "store")
+        whole = self.state()
+        first = calls.index("rmdir")
+        for number in range(first - 5, first + 2):
+            with self.subTest(call=number):
+                self.doCleanups()
+                self.setUp()
+                make()
+                with dying_after(number), self.assertRaises(Stop):
+                    self.run_cli(self.shop, "store", "--apply")
+                self.applied(self.shop, "store")
+                self.same(whole, self.state())
+
+    def test_a_clash_and_a_failed_backup_change_nothing(self):
+        self.everything()
+        self.folder("store", self.root_of(self.shop))
+        self.task("store", "login", self.shop)
+        before = tree_hash(self.tmp)
+        self.applied(self.shop, "store", code=2)
+        self.assertEqual(before, tree_hash(self.tmp))
+        shutil.rmtree(os.path.join(self.tasks, "store"))
+        before = self.state()
+        with mock.patch.object(rename.tarfile, "open", side_effect=OSError("disk full")):
+            code, _, err = self.run_cli(self.shop, "store", "--apply")
+        self.assertEqual(code, 3)
+        self.assertIn("nothing was changed", err)
+        self.same(before, self.state())
+
+    def test_a_line_added_between_read_and_write_survives(self):
+        self.everything()
+        added = json.dumps({"repo": "shop", "event": "note"}) + "\n"
+        real, real_write, seen = rename.rewrite, rename.write_atomic, []
+
+        def once(kind, path):
+            if path.endswith("store/login/journal.jsonl") and kind not in seen:
+                seen.append(kind)
+                with open(path, "a", encoding="utf-8", newline="") as fh:
+                    fh.write(added)
+
+        def rewrite(s, replacer, fields, path, data):
+            changed = real(s, replacer, fields, path, data)
+            once("before the look", path)
+            return changed
+
+        def write_file(path, data, mode=None):
+            if path.endswith("/.journal.jsonl.orch-new"):
+                once("after the look", os.path.join(os.path.dirname(path), "journal.jsonl"))
+            real_write(path, data, mode)
+
+        with mock.patch.object(rename, "rewrite", rewrite), mock.patch.object(rename, "write_atomic", write_file):
+            self.applied(self.shop, "store")
+        lines = read(os.path.join(self.tasks, "store", "login", "journal.jsonl")).splitlines()
+        self.assertEqual([json.loads(line)["repo"] for line in lines], ["store"] * 3)
+        self.assertEqual(len(seen), 2)
+
+    def test_the_check_does_not_share_a_missing_pair(self):
+        self.everything()
+        real = rename.survey
+
+        def survey(*args, **kw):
+            s = real(*args, **kw)
+            s.rules.pop("~/Projects/shop", None)
+            return s
+
+        with mock.patch.object(rename, "survey", survey):
+            out = self.applied(self.shop, "store", code=3)
+        self.assertIn("still name the old path or id: ~", out.replace(self.tasks, "~"))
+        self.assertIn("login/notes.md:1", out)
+        self.assertIn("Run the same command again; the backup is in", out)
+        self.assertFalse(self.record()[1]["finished"])
+        self.applied(self.shop, "store")
+
+    def test_places_to_look_at_are_listed_and_are_no_failure(self):
+        self.everything()
+        write(os.path.join(self.tasks, "cart", "pay", "plan.md"), "in src/shop/login\n")
+        out = self.applied(self.shop, "store")
+        self.assertIn("Please look", out)
+        self.assertIn("pay/plan.md:1", out)
+
+    def test_json_that_would_break_is_left_and_named(self):
+        self.everything()
+        path = os.path.join(self.data, "logs", "map.jsonl")
+        before = read(path)
+        real = rename.rewrite
+        with mock.patch.object(rename, "rewrite", lambda s, r, f, p, d: b"{" if p == path else real(s, r, f, p, d)):
+            out = self.applied(self.shop, "store", code=3)
+        self.assertIn("no longer be valid JSON", out)
+        self.assertEqual(read(path), before)
+
+    def test_chat_folder_with_a_real_one_or_a_strange_link_at_the_new_name(self):
+        self.everything()
+        write(os.path.join(self.new_chat, "new.jsonl"), json.dumps({"cwd": self.store}) + "\n")
+        write(os.path.join(self.new_chat, "memory", "a.md"), "new\n")
+        write(os.path.join(self.old_chat, "memory", "a.md"), "old\n")
+        self.assertIn("(entries it lacks are added)", self.applied(self.shop, "store"))
+        self.assertEqual(sorted(os.listdir(self.new_chat)), sorted([OTHER + ".jsonl", "memory", "new.jsonl"]))
+        self.assertEqual(read(os.path.join(self.old_chat, "memory", "a.md")), "old\n")
+        out = self.applied(self.shop, "store")
+        self.assertIn("Nothing left to do.", out)
+        self.assertIn("entries of the same names", out)
+
+    def test_a_strange_link_at_the_new_chat_name_stays(self):
+        self.everything()
+        os.symlink(self.projects, self.new_chat)
+        self.assertIn("a link to something else", self.applied(self.shop, "store"))
+        self.assertEqual(os.readlink(self.new_chat), self.projects)
+        self.assertTrue(os.path.isdir(self.old_chat))
+        session = json.loads(read(os.path.join(self.data, "sessions", OTHER + ".json")))
+        self.assertEqual(session["transcript"], os.path.join(self.old_chat, OTHER + ".jsonl"))
+
+    def test_a_used_chat_folder_is_not_merged_while_its_session_runs(self):
+        self.everything(live=CALLER)
+        write(os.path.join(self.new_chat, "new.jsonl"), json.dumps({"cwd": self.store}) + "\n")
+        self.assertIn("run this command again when that session is closed", self.applied(self.shop, "store"))
+        self.assertTrue(os.path.isfile(os.path.join(self.old_chat, CALLER + ".jsonl")))
+        os.unlink(os.path.join(self.claude, "sessions", "%d.json" % os.getpid()))
+        self.applied(self.shop, "store")
+        self.assertTrue(os.path.isfile(os.path.join(self.new_chat, CALLER + ".jsonl")))
+
+    def test_a_new_parent_with_the_same_name(self):
+        self.everything()
+        os.makedirs(os.path.join(self.home, "other"))
+        first, there = self.state(), os.path.join(self.home, "other", "shop")
+        self.applied(self.shop, there)
+        self.assertEqual(sorted(n for n in os.listdir(self.tasks) if n.startswith("s")), ["shop", "shop-aaaa"])
+        self.assertIn("- repo: %s\n" % there, read(os.path.join(self.tasks, "shop", "login", "status.md")))
+        self.applied(there, self.shop)
+        self.same(first, self.state())
+
+    def test_there_and_back_with_awkward_names(self):
+        for new in ("my shop", "shop-app", "st\u00f6re", 'sto"re'):
+            with self.subTest(new=new):
+                self.doCleanups()
+                self.setUp()
+                self.everything()
+                first = self.state()
+                self.applied(self.shop, new)
+                there = os.path.join(self.projects, new)
+                middle = self.state()
+                self.assertEqual(json.loads(read(os.path.join(self.data, "deps", "deps.json")))["repos"], {there: {}})
+                self.applied(there, "shop")
+                self.same(first, self.state())
+                self.applied(self.shop, new)
+                self.same(middle, self.state())
+
+    def test_there_and_back_when_the_new_name_belongs_to_another_project(self):
+        self.everything()
+        self.folder("store", "c" * 40)
+        self.task("store", "stock", os.path.join(self.tmp, "gone", "store"))
+        first, name = self.state(), "store-" + self.root_of(self.shop)[:4]
+        self.applied(self.shop, "store")
+        self.assertTrue(os.path.isdir(os.path.join(self.tasks, name, "login")))
+        self.applied(self.store, "shop")
+        self.assertTrue(os.path.isdir(os.path.join(self.tasks, "shop", "login")))
+        ours = lambda st: {k: v for k, v in st.items() if not k.startswith("TMP/data/tasks/store")}    # noqa: E731
+        self.same(ours(first), ours(self.state()))
+
+    def test_a_second_run_knows_a_project_without_task_folder_and_agent_link(self):
+        shop, store = self.repo("shop"), os.path.join(self.projects, "store")
+        chat = self.chat(shop)
+        steps = [rename.STEPS[0], ("stop", mock.Mock(side_effect=Stop))]
+        with mock.patch.object(rename, "STEPS", steps), self.assertRaises(Stop):
+            self.run_cli(shop, "store", "--apply")
+        self.assertTrue(os.path.isdir(store) and os.path.isdir(chat))
+        self.applied(shop, "store")
+        self.assertFalse(os.path.lexists(chat))
+        shutil.rmtree(os.path.join(self.data, "backups"))
+        self.assertEqual(self.run_cli(shop, "store")[0], 2)     # only the record told it
+
+    def test_a_worktree_that_is_gone_is_skipped_and_never_pruned(self):
+        self.everything()
+        shutil.rmtree(self.outside)
+        out = self.applied(self.shop, "store")
+        self.assertIn("skipped, its folder is already gone: %s" % self.outside, out)
+        self.assertIn("Worktrees: 1 of 1 work", out)
+        self.assertIn(self.outside, git(self.store, "worktree", "list"))
+
+    def test_the_caller_may_stand_in_the_folder(self):
+        self.everything()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.shop)
+        self.applied(".", "../store")
+        self.assertEqual(os.getcwd(), self.store)
+
+    def test_a_second_rename_waits_for_the_first(self):
+        self.everything()
+        env = dict(os.environ, PYTHONPATH=os.path.dirname(os.path.dirname(os.path.abspath(rename.__file__))))
+        argv = [sys.executable, "-c", "import sys; from orchlib import cli; sys.exit(cli.main(sys.argv[1:]))",
+                "rename", self.shop, "store", "--apply"]
+        os.makedirs(os.path.join(self.data, "backups"))
+        with rename.TaskLock(os.path.join(self.data, "backups")):
+            procs = [subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) for _ in range(2)]
+            with self.assertRaises(subprocess.TimeoutExpired):
+                procs[0].wait(timeout=2)
+            self.assertTrue(os.path.isdir(self.shop))
+        outs = sorted((p.communicate(timeout=60)[0].decode("utf-8"), p.returncode) for p in procs)
+        self.assertEqual([code for _, code in outs], [0, 0], outs)
+        self.assertEqual(sorted("Nothing left to do." in out for out, _ in outs), [False, True])
 
 
 if __name__ == "__main__":

@@ -2,27 +2,33 @@
 
 `survey` reads everything and returns what would change and every reason to refuse; the preview prints it and writes
 nothing. A by-hand rename (OLD gone, or a link to NEW) and a half-done run are surveyed from the disk, so the same
-command finishes them.
+command finishes them. `apply` surveys, saves a backup and works through STEPS; each step looks at the disk first, so a
+run that stopped anywhere is finished by the same command, and `orch rename NEW OLD --apply` is the undo.
 
-Records of an earlier run are read from `<backups>/rename-<stamp>/rename.json`:
+Every run that changes something leaves `<backups>/rename-<stamp>/` with files.tgz (the files as they were) and
+rename.json, which later runs read:
 {"v": 1, "old": PATH, "new": PATH, "moves": [{"kind": "folder|tasks|docs|claude|checkin", "from": PATH, "to": PATH}],
- "links": [{"path": PATH, "target": PATH, "serves": PATH, "sessions": [ID]}]}
+ "links": [{"path": PATH, "target": PATH, "serves": PATH, "sessions": [ID]}], "finished": UTC or null}
+`links` are the links the run leaves for live sessions; `serves` is the project folder OLD, for a chat link too.
 """
 import contextlib
+import datetime
 import glob
+import io
 import json
 import os
 import re
 import subprocess
+import tarfile
+import types
 
-from . import deps, docs, memory, pa_store, sessionfacts, sessions, taskmap, usage
+from . import deps, docs, lessons, memory, pa_store, sessionfacts, sessions, taskmap, usage
 from . import status as st
-from .paths import (REPO_JSON, OrchError, _reserved, backups_dir, claude_home, data_root, denylist_path, docs_store,
-                    expanduser, is_link, is_live, orch_root, read_repo_json, readlink, root_commits, status_repo_path,
-                    tilde, user_home)
+from .paths import (REPO_JSON, OrchError, TaskLock, _reserved, backups_dir, claude_home, data_root, denylist_path,
+                    docs_store, expanduser, is_link, is_live, now, orch_root, read_repo_json, readlink, refresh_index,
+                    remove_link, root_commits, status_repo_path, tilde, user_home, warn_stderr, write_atomic)
 
 ON_WINDOWS = os.name == "nt"
-CHAT_LINK = True              # step 0 showed a live session keeps writing through a link at the old chat folder
 ENCODED_LIMIT = 200           # Claude Code shortens a longer folder name its own way
 REPO_DEPTH = 3
 SKIP_DIRS = (".git", "node_modules", "target")
@@ -89,11 +95,18 @@ def git_output(repo, *args):
 
 # -- replacing text -------------------------------------------------------------------------------
 
-def real_end(text, at):
+JSON_CHAR_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+JSON_CHAR_BEFORE_RE = re.compile(r"(?<!\\)(?:\\\\)*\\u([0-9a-fA-F]{4})$")
+
+
+def real_end(text, at, is_json=False):
     """A name ends at `at`: not a letter, digit, `_` or `-` next, nor a dot followed by one of these."""
     if at >= len(text):
         return True
     ch = text[at]
+    if is_json and ch == "\\":
+        escape = JSON_CHAR_RE.match(text, at)
+        ch = chr(int(escape.group(1), 16)) if escape else ch
     if ch.isalnum() or ch in "_-":
         return False
     if ch == "." and at + 1 < len(text):
@@ -108,10 +121,11 @@ BEHIND_RE = re.compile(r"(?:^|[^\w\-]|\\[nrtbf])(?:tasks|orchestrations|map)/$")
 class Rule(object):
     """One replacement. `kind`: `path` (any left neighbour), `id` (a task or lesson id, not in the middle of a longer
     name or path), `entry` (only behind tasks/, orchestrations/ or map/). `siblings`: longer strings that are another
-    name and keep their text."""
+    name and keep their text. `plain`: the new text without JSON escapes, when `new` has them."""
 
-    def __init__(self, new, kind, siblings=()):
+    def __init__(self, new, kind, siblings=(), plain=None):
         self.new, self.kind, self.siblings = new, kind, tuple(siblings)
+        self.json = [json.dumps(new if plain is None else plain, ensure_ascii=a)[1:-1] for a in (False, True)]
 
 
 def _trie(words):
@@ -147,7 +161,7 @@ class Replacer(object):
         self.rules = {old: rule for old, rule in rules.items() if old != rule.new}
         self.lengths = sorted(set(map(len, self.rules)), reverse=True)
         self.pattern = re.compile(_trie(self.rules)) if self.rules else None
-        news = sorted(set(rule.new for rule in self.rules.values()))
+        news = sorted(set(text for rule in self.rules.values() for text in [rule.new] + rule.json))
         self.done = {}
         for old, rule in self.rules.items():
             hits = []
@@ -161,12 +175,12 @@ class Replacer(object):
 
     def _fits(self, text, start, old, is_json):
         rule, end = self.rules[old], start + len(old)
-        if not real_end(text, end):
+        if not real_end(text, end, is_json):
             return False
-        if any(text.startswith(s, start) and real_end(text, start + len(s)) for s in rule.siblings):
+        if any(text.startswith(s, start) and real_end(text, start + len(s), is_json) for s in rule.siblings):
             return False
         for at, new in self.done[old]:
-            if start >= at and text.startswith(new, start - at) and real_end(text, start - at + len(new)):
+            if start >= at and text.startswith(new, start - at) and real_end(text, start - at + len(new), is_json):
                 return False
         if rule.kind == "path":
             return True
@@ -176,12 +190,15 @@ class Replacer(object):
         if start == 0:
             return True
         ch = text[start - 1]
+        escape = JSON_CHAR_BEFORE_RE.search(text[max(0, start - 20):start]) if is_json else None
+        if escape:
+            ch = chr(int(escape.group(1), 16))
         if ch.isalnum() or ch in "_./~-":
             return is_json and ch in "nrtbf" and text[start - 2:start - 1] == "\\"     # `\n` in a JSON string
         return True
 
-    def replace(self, text, is_json=False):
-        """(new text, number of replacements)."""
+    def replace(self, text, is_json=False, ascii_json=False):
+        """(new text, number of replacements). In JSON the new text is escaped as its writer does it."""
         if self.pattern is None:
             return text, 0
         out, last, pos, count = [], 0, 0, 0
@@ -194,7 +211,7 @@ class Replacer(object):
                 old = text[start:start + length]
                 if old in self.rules and self._fits(text, start, old, is_json):
                     out.append(text[last:start])
-                    out.append(self.rules[old].new)
+                    out.append(self.rules[old].json[ascii_json] if is_json else self.rules[old].new)
                     last = pos = start + length
                     count += 1
                     break
@@ -219,16 +236,24 @@ def homes():
     return list(dict.fromkeys([home, os.path.realpath(home)]))
 
 
+def spellings(old, new):
+    """[(old spelling, new spelling, new)]: as it is, and as JSON writes it when that differs."""
+    out = [(old, new, new)]
+    for ascii_only in (True, False):
+        form = json.dumps(old, ensure_ascii=ascii_only)[1:-1]
+        if form not in [o for o, _, _ in out]:
+            out.append((form, json.dumps(new, ensure_ascii=ascii_only)[1:-1], new))
+    return out
+
+
 def path_forms(old, new):
-    """[(old spelling, new spelling)]: absolute and `~/`, each also as JSON writes it."""
+    """The spellings of a path: absolute and `~/`, each also as JSON writes it."""
     forms = [(old, new)]
     for home in homes():
         if home != os.sep and under(old, home):
             new_form = "~" + new[len(home):] if under(new, home) else new
             forms.append(("~" + old[len(home):], new_form))
-    for old_form, new_form in list(forms):
-        forms.extend(zip(escaped(old_form), escaped(new_form)))
-    return forms
+    return [form for pair in forms for form in spellings(*pair)]
 
 
 def add_path(rules, old, new, parent=None):
@@ -240,9 +265,15 @@ def add_path(rules, old, new, parent=None):
     if os.path.dirname(new) == os.path.dirname(old) and os.path.basename(new).startswith(name):
         siblings.append(os.path.basename(new))
     others = [os.path.join(os.path.dirname(old), n) for n in siblings]
-    known = [form for other in others for form, _ in path_forms(other, other)]
-    for old_form, new_form in path_forms(old, new):
-        rules[old_form] = Rule(new_form, "path", known)
+    known = [form for other in others for form, _, _ in path_forms(other, other)]
+    for old_form, new_form, plain in path_forms(old, new):
+        rules[old_form] = Rule(new_form, "path", known, plain)
+
+
+def add_id(rules, old, new, kind, longer=()):
+    known = [form for other in longer for form, _, _ in spellings(other, other)]
+    for old_form, new_form, plain in spellings(old, new):
+        rules[old_form] = Rule(new_form, kind, known, plain)
 
 
 # -- what there is --------------------------------------------------------------------------------
@@ -367,10 +398,32 @@ class Survey(object):
         self.lines = []             # (path, number, before, after), only when asked
         self.held_new = 0           # files that already named the new path or id
         self.records = []
+        self.agent_links = []       # (.agent link, its target, the new target)
+        self.live_ids = frozenset() # every live session, also those elsewhere
+        self.live_only = set()      # session records whose only old text a live session writes again
+        self.rules = {}             # what the texts are changed with, built before anything moves
+        self.problems = []          # what a run could not do
 
     def refuse(self, text):
         if text not in self.refusals:
             self.refusals.append(text)
+
+    def recorded(self, back=True):
+        """The earlier runs between these two folders; `back`: those of the other direction too."""
+        ways = [(self.old, self.new)] + ([(self.new, self.old)] if back else [])
+        return [r for r in self.records if (r["old"], r.get("new")) in ways]
+
+    @property
+    def unfinished(self):
+        mine = self.recorded(back=False)
+        return bool(mine) and not mine[-1].get("finished")
+
+    def missing_links(self):
+        return [k for k in self.keep_links if not os.path.lexists(k[0])]
+
+    def at(self, path):
+        """Where `path` is once the folder has moved."""
+        return swap(path, self.old, self.new)
 
     @property
     def merged(self):
@@ -389,7 +442,7 @@ class Survey(object):
         return [{"kind": k, "from": a, "to": b} for k, a, b in out]
 
     def broken_worktrees(self):
-        """Worktrees git cannot reach from where the folder stands now."""
+        """Worktrees git cannot reach from where the folder stands now, or only through a link at OLD."""
         out = []
         for wt in self.worktrees:
             if wt["missing"]:
@@ -399,7 +452,8 @@ class Survey(object):
                 out.append(wt)
                 continue
             back = read_text(os.path.join(gitdir, "gitdir")).strip()
-            if os.path.realpath(back) != os.path.realpath(os.path.join(wt["disk"], ".git")):
+            if (os.path.realpath(back) != os.path.realpath(os.path.join(wt["disk"], ".git"))
+                    or (self.by_hand and (under(gitdir, self.old) or under(back, self.old)))):
                 out.append(wt)
         return out
 
@@ -407,7 +461,9 @@ class Survey(object):
         moving = self.by_hand is False and self.disk == self.old
         return bool(moving or any(not m.done and m.old_name != m.new_name for m in self.tasks)
                     or (self.docs and not self.docs[2]) or self.chats or self.home_links or self.checkins
-                    or any(self.files.values()) or (self.by_hand and self.broken_worktrees()))
+                    or self.agent_links or (self.by_hand and (self.broken_worktrees() or self.missing_links()))
+                    or any(p not in self.live_only for paths in self.files.values() for p in paths)
+                    or self.unfinished)
 
 
 # -- the disk state -------------------------------------------------------------------------------
@@ -485,6 +541,8 @@ def survey_repos(s):
         common = os.path.dirname(os.path.dirname(gitdir))
         if s.by_hand:
             common = swap(common, s.old, s.new)
+        elif s.recorded():                      # the undo of a run that stopped before it repaired the worktrees
+            common = swap(common, s.new, s.old)
         if folder == s.disk:
             s.refuse("%s is a linked worktree; rename its repository instead." % tilde(s.old))
         elif not under(os.path.realpath(common), real_disk):
@@ -558,8 +616,14 @@ def survey_tasks(s):
     """The task folders that belong to the project, and where each goes."""
     root = orch_root()
     base, new_base = s.old_name, s.new_name
-    old_records = [r for r in s.records if (r["old"], r.get("new")) == (s.old, s.new)]
-    recorded = {m.get("to"): m.get("from") for r in old_records for m in r["moves"] if m.get("kind") == "tasks"}
+    recorded = {}       # where a folder belongs after the rename -> its place before, from earlier runs in both ways
+    for r in s.recorded():
+        forth = r["old"] == s.old
+        for m in r["moves"]:
+            if m.get("kind") == "tasks" and isinstance(m.get("from"), str) and isinstance(m.get("to"), str):
+                a, b = (m["from"], m["to"]) if forth else (m["to"], m["from"])
+                recorded[b] = a
+    targets = dict((a, os.path.basename(b)) for b, a in recorded.items())
     names = [n for n in listdir(root) if not n.startswith(".") and n != "lessons" and real_dir(os.path.join(root, n))]
 
     def recorded_root(name):
@@ -576,7 +640,9 @@ def survey_tasks(s):
         if not is_folder_of(name, base):
             continue
         commit = recorded_root(name)
-        if not ours(name, commit):
+        known = targets.get(os.path.join(root, name))
+        emptied = known and commit is None and all(n in GENERATED for n in listdir(os.path.join(root, name)))
+        if not (ours(name, commit) or emptied):
             continue
         if base == new_base:
             s.tasks.append(FolderMove(name, name, root))
@@ -586,12 +652,14 @@ def survey_tasks(s):
         options = [new_base + suffix]
         if not suffix and first:
             options.append("%s-%s" % (new_base, first[:4]))
+        if known:
+            options = [known] + [o for o in options if o != known]
         target = merge = None
         for option in options:
             folder = os.path.join(root, option)
             if os.path.lexists(folder) and real_dir(folder):
                 state, other = read_repo_json(folder)
-                if state == "ok" and (other == commit or other in s.roots):
+                if (state == "ok" and (other == commit or other in s.roots)) or (emptied and option == known):
                     target, merge = option, True
                     break
         if target is None:
@@ -618,7 +686,8 @@ def survey_tasks(s):
         old_name = os.path.basename(before) if before else base + name[len(new_base):]
         if os.path.lexists(os.path.join(root, old_name)):
             continue
-        if before or (s.by_hand and commit in s.roots and records_path(os.path.join(root, name), s.old)):
+        if ((before and (ours(name, commit) or not task_dirs(os.path.join(root, name))))
+                or (s.by_hand and commit in s.roots and records_path(os.path.join(root, name), s.old))):
             s.tasks.append(FolderMove(old_name, name, root, done=True))
 
 
@@ -650,7 +719,7 @@ def project_tasks(s):
 
 def check_same_project(s):
     """By hand: the folder at NEW must be the one that stood at OLD."""
-    if any((r["old"], r.get("new")) == (s.old, s.new) for r in s.records):
+    if s.recorded():
         return
     for name in listdir(orch_root()):
         folder = os.path.join(orch_root(), name)
@@ -689,8 +758,7 @@ def survey_docs(s):
             if os.path.realpath(expanduser(docs.entry_home(old_entry) or os.sep)) == os.path.realpath(s.old):
                 name, how = s.old_name, "home"
         if s.old_name != s.new_name:
-            recorded = any((r["old"], r.get("new")) == (s.old, s.new) for r in s.records)
-            ours_already = (s.by_hand or recorded) and not os.path.isdir(old_entry) and name in (s.old_name, s.new_name)
+            ours_already = (s.by_hand or s.recorded()) and not os.path.isdir(old_entry) and name in (s.old_name, s.new_name)
             if ours_already and os.path.isdir(new_entry):
                 s.docs = (old_entry, new_entry, True)
                 entries.append(new_entry)
@@ -702,24 +770,44 @@ def survey_docs(s):
         if how not in ("new", "foreign"):
             entries.append(os.path.join(store, name))
     s.docs_entries = [e for e in dict.fromkeys(entries) if real_dir(e)]
+    if s.docs:
+        for base in s.repos + [w["disk"] for w in s.worktrees if not w["missing"]]:
+            link = os.path.join(base, ".agent")
+            if not is_link(link):
+                continue
+            target = readlink(link)
+            folder, name = os.path.split(os.path.normpath(os.path.join(base, target)))
+            if name == s.old_name and os.path.realpath(folder) == os.path.realpath(store):
+                parent = os.path.dirname(target.rstrip("/\\"))
+                s.agent_links.append((link, target, os.path.join(parent, s.new_name)))
 
 
-def chat_name(folder_name, cwd, old, new):
-    """(new name of a Claude data folder, whether it has moved already), (None, False) when its name fits neither."""
-    if cwd is None:
-        return (encode(new), False) if folder_name == encode(old) else (None, False)
-    rel = cwd[len(old):]
-    if folder_name == encode(old + rel):
-        return encode(new + rel), False
-    if folder_name == encode(new + rel):
-        return folder_name, True
-    if folder_name == encode(old) or folder_name.startswith(encode(old) + "-"):
-        return encode(new) + folder_name[len(encode(old)):], False
+def chat_name(s, folder_name, cwds):
+    """(new name of a Claude data folder, whether it has moved already); (None, False) when its name fits none of the
+    folders `cwds` that its chats started in."""
+    for cwd in cwds:
+        if under(cwd, s.old) and folder_name == encode(cwd):
+            return encode(swap(cwd, s.old, s.new)), False
+        if under(cwd, s.new) and folder_name == encode(cwd):
+            return folder_name, True
+    old_name = encode(s.old)
+    if under(cwds[0], s.old) and (folder_name == old_name or folder_name.startswith(old_name + "-")):
+        return encode(s.new) + folder_name[len(old_name):], False
     return None, False
+
+
+def movable(src, dst):
+    """The entries of a Claude data folder that can go to `dst`: all, or those it lacks when it is there."""
+    return [n for n in listdir(src) if is_link(dst) or not os.path.lexists(os.path.join(dst, n))]
 
 
 def survey_chats(s):
     projects = os.path.join(claude_home(), "projects")
+
+    def moved_already(src, dst):
+        if not (real_dir(src) and movable(src, dst)) and (src, dst) not in s.done_chats:
+            s.done_chats.append((src, dst))
+
     for name in listdir(projects):
         folder = os.path.join(projects, name)
         if not real_dir(folder):
@@ -728,26 +816,37 @@ def survey_chats(s):
         if cwd is None:
             if name != encode(s.old):
                 continue
-        elif not under(cwd, s.old):
-            continue
-        target, moved = chat_name(name, cwd, s.old, s.new)
+            cwd = s.old
+        cwds = [cwd]            # a chat keeps the folder it started in; earlier renames say where that is now
+        for r in s.records:
+            if isinstance(r.get("new"), str):
+                cwds += [swap(c, r["old"], r["new"]) for c in list(cwds) if under(c, r["old"])]
+        cwds = list(dict.fromkeys(cwds))
+        target, moved = chat_name(s, name, cwds)
         if target is None:
-            s.left_chats.append((folder, "its name does not fit the folder it records"))
+            if under(cwd, s.old):
+                s.left_chats.append((folder, "its name does not fit the folder it records"))
             continue
         new_folder = os.path.join(projects, target)
         if moved:
-            s.done_chats.append((os.path.join(projects, encode(cwd)), folder))
+            before = next(c for c in cwds if under(c, s.new) and encode(c) == name)
+            moved_already(os.path.join(projects, encode(swap(before, s.new, s.old))), folder)
         elif target == name:
             continue
         elif len(target) > ENCODED_LIMIT:
             s.left_chats.append((folder, "the new name is too long for this tool to make"))
+        elif is_link(new_folder) and os.path.realpath(new_folder) != os.path.realpath(folder):
+            s.left_chats.append((folder, "a link to something else has the new name"))
+        elif real_dir(new_folder) and not movable(folder, new_folder):
+            moved_already(folder, new_folder)
+            if listdir(folder):
+                s.left_chats.append((folder, "the new folder has entries of the same names"))
         else:
             s.chats.append((folder, new_folder, real_dir(new_folder), False))
-    for r in s.records:
-        if (r["old"], r.get("new")) == (s.old, s.new):
-            for m in r["moves"]:
-                if m.get("kind") == "claude" and isinstance(m.get("from"), str) and not real_dir(m["from"]):
-                    s.done_chats.append((m["from"], m["to"]))
+    for r in s.recorded():
+        for m in r["moves"]:
+            if m.get("kind") == "claude" and isinstance(m.get("from"), str) and isinstance(m.get("to"), str):
+                moved_already(*((m["from"], m["to"]) if r["old"] == s.old else (m["to"], m["from"])))
 
 
 def survey_home_links(s):
@@ -786,9 +885,9 @@ def survey_checkins(s):
             continue
         prefix = "checkin-%s__" % m.old_name
         for name in listdir(folder):
-            if name.startswith(prefix) and name.endswith(".json"):
-                s.checkins.append((os.path.join(folder, name),
-                                   os.path.join(folder, "checkin-%s__%s" % (m.new_name, name[len(prefix):]))))
+            target = os.path.join(folder, "checkin-%s__%s" % (m.new_name, name[len(prefix):]))
+            if name.startswith(prefix) and name.endswith(".json") and not os.path.lexists(target):
+                s.checkins.append((os.path.join(folder, name), target))
 
 
 # -- live sessions --------------------------------------------------------------------------------
@@ -803,7 +902,7 @@ def survey_sessions(s, keep_sessions):
     roots = [s.old, s.new] + ([s.disk] if s.disk else [])
     for wt in s.worktrees:
         roots += [wt["old"], wt["new"], wt["disk"]]
-    live_ids = set(e.session_id for e in facts.live)
+    live_ids = s.live_ids = frozenset(e.session_id for e in facts.live)
     caller = os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
     drivers, working = set(), []
     for label, task in project_tasks(s):
@@ -845,10 +944,20 @@ def survey_sessions(s, keep_sessions):
         used = [e.session_id for e in s.live
                 if encode(e.cwd) == os.path.basename(old_folder)
                 or os.path.isfile(os.path.join(old_folder, e.session_id + ".jsonl"))]
-        chats.append((old_folder, new_folder, merge, bool(used) and CHAT_LINK))
-        if used and CHAT_LINK:
+        if used and merge:              # no link can stand at a folder that stays
+            s.left_chats.append((old_folder, "a running session uses it and the new folder exists too; run this "
+                                             "command again when that session is closed"))
+            continue
+        chats.append((old_folder, new_folder, merge, bool(used)))
+        if used:
             s.keep_links.append((old_folder, new_folder, sorted(set(used))))
     s.chats = chats
+    for old_folder, new_folder in s.done_chats:     # moved by a run that stopped before it left the link
+        used = [e.session_id for e in s.live if under(e.cwd, s.old) and not real_dir(old_folder)
+                and (encode(e.cwd) == os.path.basename(old_folder)
+                     or os.path.isfile(os.path.join(new_folder, e.session_id + ".jsonl")))]
+        if used:
+            s.keep_links.append((old_folder, new_folder, sorted(set(used))))
 
 
 # -- texts ----------------------------------------------------------------------------------------
@@ -898,15 +1007,15 @@ def build_rules(s):
         entries = names | others
         for name in entries:
             longer = [old_name + "/" + n for n in entries if n != name and n.startswith(name)]
-            rules[old_name + "/" + name] = Rule(m.new_name + "/" + name, "id" if name in names else "entry", longer)
+            add_id(rules, old_name + "/" + name, m.new_name + "/" + name, "id" if name in names else "entry", longer)
     # a folder with a 4-hex ending is also written without it (project-map reads ids that way)
     for old_name, (m, names, _) in sorted(ids.items()):
-        if old_name == s.old_name:
+        if old_name == s.old_name or old_name[len(s.old_name):] != m.new_name[len(s.new_name):]:
             continue
         for name in names:
             key = s.old_name + "/" + name
             if key not in rules and not real_dir(os.path.join(orch_root(), s.old_name, name)):
-                rules[key] = Rule(s.new_name + "/" + name, "id")
+                add_id(rules, key, s.new_name + "/" + name, "id")
     return rules
 
 
@@ -961,25 +1070,45 @@ def journal_repo(s):
     return out
 
 
+def ascii_json(path):
+    """Whether this file's writer escapes every character that is not ASCII; the others write them as they are."""
+    return path == deps.store_path() or os.path.dirname(path) == pa_store.root()
+
+
 def rewrite(s, replacer, fields, path, data):
     """The new bytes of one file."""
     text = data.decode("utf-8", "surrogateescape")
-    new_text, _ = replacer.replace(text, path.endswith((".json", ".jsonl")))
+    new_text, _ = replacer.replace(text, path.endswith((".json", ".jsonl")), ascii_json(path))
     if os.path.basename(path) == "journal.jsonl":
         for folder, rules in fields.items():
             if under(path, folder):
                 for pattern, name in rules:
-                    new_text = pattern.sub(lambda m: m.group(1) + json.dumps(name)[1:-1] + m.group(2), new_text)
+                    written = json.dumps(name, ensure_ascii=False)[1:-1]
+                    new_text = pattern.sub(lambda m: m.group(1) + written + m.group(2), new_text)
     return new_text.encode("utf-8", "surrogateescape")
 
 
+def written_again(s, path, before, after):
+    """`path` is a live session's record and only the fields its hooks write again (`cwd`, `transcript`) differ."""
+    if os.path.dirname(path) != sessions.store_dir() or os.path.basename(path)[:-len(".json")] not in s.live_ids:
+        return False
+    try:
+        a, b = json.loads(before.decode("utf-8")), json.loads(after.decode("utf-8"))
+        for rec in (a, b):
+            for field in ("cwd", "transcript"):
+                rec.pop(field, None)
+    except (ValueError, AttributeError, TypeError):
+        return False
+    return a == b
+
+
 def survey_texts(s, want_lines):
-    rules = build_rules(s)
+    rules = s.rules = build_rules(s)
     replacer, fields = Replacer(rules), journal_repo(s)
     old_needles, new_needles = needles(s.old_name), needles(s.new_name)
     back = None
-    if not (s.by_hand or s.undo) and not any((r["old"], r.get("new")) == (s.old, s.new) for r in s.records):
-        back = Replacer({rule.new: Rule(old, rule.kind) for old, rule in rules.items()})
+    if not (s.by_hand or s.undo or s.recorded()):
+        back = Replacer({text: Rule(old, rule.kind) for old, rule in rules.items() for text in [rule.new] + rule.json})
     for key, path in searched_files(s):
         data = read_bytes(path)
         if data is None:
@@ -993,6 +1122,8 @@ def survey_texts(s, want_lines):
         if changed == data:
             continue
         s.files[key].append(path)
+        if written_again(s, path, data, changed):
+            s.live_only.add(path)
         if want_lines:
             before, after = data.split(b"\n"), changed.split(b"\n")
             for number, (a, b) in enumerate(zip(before, after), 1):
@@ -1048,6 +1179,9 @@ def survey_yours(s):
     if kept:
         s.yours.append("Claude's settings hold MCP servers or allowed tools for %s; add them again for the new path."
                        % ", ".join(tilde(p) for p in sorted(kept)))
+    if s.by_hand and is_link(s.old) and not any(k[0] == s.old for k in s.keep_links) and not any(
+            k.get("path") == s.old for r in s.records for k in r["links"]):
+        s.yours.append("%s is still a link to the new folder; remove it when nothing uses it." % tilde(s.old))
     s.yours.append("Claude asks once whether you trust the folder at its new place.")
     deny = [line.strip().casefold() for line in read_text(denylist_path()).splitlines()]
     deny = [line for line in deny if line and not line.startswith("#")]
@@ -1091,11 +1225,11 @@ def survey(old_arg, new_arg, keep_sessions=False, want_lines=False):
 
 # -- the preview ----------------------------------------------------------------------------------
 
-def report(s, old_arg, new_arg, out):
+def report(s, old_arg, new_arg, out, applied=False, keep_sessions=False):
     def say(text):
         out.append(text)
 
-    say("orch rename %s -> %s (preview: nothing is changed)" % (tilde(s.old), tilde(s.new)))
+    say("orch rename %s -> %s%s" % (tilde(s.old), tilde(s.new), "" if applied else " (preview: nothing is changed)"))
     if s.disk is None or ON_WINDOWS:
         say("")
         report_refusals(s, say)
@@ -1143,6 +1277,10 @@ def report(s, old_arg, new_arg, out):
         say("Note: " + line)
     if s.merged:
         say("Note: two task folders are merged; swapping the names does not split them again.")
+    home = os.path.realpath(user_home())
+    if under(s.old, home) and not under(s.new, home):
+        say("Note: the new place is outside your home folder, so `~/` paths become absolute; swapping the names back "
+            "leaves them absolute.")
     if s.held_new:
         say("Note: %d file(s) already name the new path or id; swapping the names back also changes those."
             % s.held_new)
@@ -1157,8 +1295,8 @@ def report(s, old_arg, new_arg, out):
     if s.refusals:
         report_refusals(s, say)
         return
-    args = "%s %s" % (quote(old_arg), quote(new_arg))
-    if s.left_to_do():
+    args = "%s %s%s" % (quote(old_arg), quote(new_arg), " --keep-sessions" if keep_sessions else "")
+    if s.left_to_do() and not applied:
         say("To do it: orch rename %s --apply" % args)
         say("To undo: orch rename %s %s --apply" % (quote(s.new), quote(s.old)))
 
@@ -1173,14 +1311,433 @@ def report_refusals(s, say):
         say("  - " + line)
 
 
+# -- doing it -------------------------------------------------------------------------------------
+
+def place_link(s, path):
+    """The link a live session needs at `path`, which has just moved (or moved in a run that stopped)."""
+    for at, target, _ in s.keep_links:
+        if at != path:
+            continue
+        if not os.path.lexists(at):
+            os.symlink(target, at)
+        elif not is_link(at) or os.path.realpath(at) != os.path.realpath(target):
+            s.problems.append("No link could be left at %s: something else is there now." % tilde(at))
+
+
+def repoint(link, target):
+    """Point an existing link elsewhere in one step, so there is never none."""
+    fresh = link + ".orch-new"
+    if is_link(fresh):                          # from a run that stopped right here
+        remove_link(fresh)
+    os.symlink(target, fresh)
+    os.replace(fresh, link)
+
+
+def backup(s):
+    """Save every file about to change and what this run will do; returns the folder. rename.json comes last."""
+    while True:
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+        folder = os.path.join(backups_dir(), "rename-" + stamp)
+        try:
+            os.mkdir(folder, 0o700)
+            break
+        except FileExistsError:
+            continue
+    os.chmod(folder, 0o700)
+    paths = [p for files in s.files.values() for p in files]
+    paths += [link for link, _, _ in s.home_links + s.agent_links]
+    for wt in s.worktrees:
+        if not wt["missing"]:
+            paths.append(os.path.join(wt["disk"], ".git"))
+            gitdir = swap(linked_gitdir(wt["disk"]) or "", s.old, s.disk)
+            paths += [p for p in [os.path.join(gitdir, "gitdir")] if os.path.isfile(p)]
+    with tarfile.open(os.path.join(folder, "files.tgz"), "w:gz", compresslevel=1) as tar:
+        for path in dict.fromkeys(paths):
+            tar.add(path, recursive=False)
+    write_record(folder, {
+        "v": 1, "old": s.old, "new": s.new, "moves": s.moves(), "finished": None,
+        "links": [{"path": path, "target": target, "serves": s.old, "sessions": ids}
+                  for path, target, ids in s.keep_links]})
+    return folder
+
+
+def write_record(folder, record):
+    write_atomic(os.path.join(folder, "rename.json"),
+                 (json.dumps(record, indent=2, ensure_ascii=False) + "\n").encode("utf-8", "surrogateescape"), 0o600)
+
+
+def move_folder(s):
+    if s.disk == s.old:
+        if s.undo and is_link(s.new):       # the link an earlier run recorded (check_paths)
+            remove_link(s.new)
+        os.rename(s.old, s.new)
+    place_link(s, s.old)
+
+
+def repair_worktrees(s):
+    by_repo = {}
+    for wt in s.worktrees:
+        if not wt["missing"]:
+            by_repo.setdefault(s.at(wt["repo"]), []).append(wt["new"])
+    for repo, paths in sorted(by_repo.items()):
+        git_output(repo, "worktree", "repair", *paths)      # it answers 0 also when it repaired nothing; check() judges
+
+
+def move_docs(s):
+    if s.docs is None:
+        return
+    old_entry, new_entry, done = s.docs
+    if not done:
+        os.rename(old_entry, new_entry)
+    s.docs_entries = [new_entry if e == old_entry else e for e in s.docs_entries]
+    for link, _, target in s.agent_links:
+        repoint(s.at(link), target)
+
+
+def move_missing(src, dst):
+    """Move the entries of `src` that `dst` lacks."""
+    for name in movable(src, dst):
+        os.rename(os.path.join(src, name), os.path.join(dst, name))
+
+
+def merge_tasks(s, m):
+    """The entries of one task folder into the other one of the same project; the emptied folder goes."""
+    for name in listdir(m.old_dir):
+        src, dst = os.path.join(m.old_dir, name), os.path.join(m.new_dir, name)
+        if name in GENERATED:
+            continue
+        if not os.path.lexists(dst):
+            os.rename(src, dst)
+        elif name == "lessons" and real_dir(src) and real_dir(dst):
+            move_missing(src, dst)
+            if set(listdir(src)) <= {".DS_Store"}:
+                drop_emptied(src)
+    left = [n for n in listdir(m.old_dir) if n not in GENERATED]
+    if left:
+        s.problems.append("Task folder %s still holds: %s." % (m.old_name, ", ".join(left)))
+    else:
+        drop_emptied(m.old_dir)
+
+
+def drop_emptied(folder):
+    """Remove a merged folder that holds only generated files; repo.json, which says whose it is, goes last."""
+    for name in sorted(listdir(folder), key=lambda n: n == REPO_JSON):
+        os.unlink(os.path.join(folder, name))
+    os.rmdir(folder)
+
+
+def move_tasks(s):
+    for m in s.tasks:
+        if m.done or m.old_name == m.new_name:
+            continue
+        if m.merge:
+            merge_tasks(s, m)
+        else:
+            os.rename(m.old_dir, m.new_dir)
+
+
+def move_checkins(s):
+    for old, new in s.checkins:
+        if not os.path.lexists(new):
+            os.rename(old, new)
+
+
+def move_chats(s):
+    for old, new, merge, _ in s.chats:
+        if merge:
+            move_missing(old, new)
+            continue
+        if is_link(new):                    # a link to the old folder (survey_chats)
+            remove_link(new)
+        os.rename(old, new)
+        place_link(s, old)
+    for old, _ in s.done_chats:
+        place_link(s, old)
+
+
+def task_locks(path):
+    """The task folders `path` lies in, the outer one first."""
+    root = orch_root()
+    if not under(path, root):
+        return []
+    parts = os.path.relpath(path, root).split(os.sep)
+    folders = [os.path.join(root, *parts[:i]) for i in range(2, len(parts))]
+    return [f for f in folders if os.path.isfile(os.path.join(f, "status.md"))]
+
+
+@contextlib.contextmanager
+def writers_locked(key, path):
+    """The lock the writers of this file take."""
+    with contextlib.ExitStack() as held:
+        if key == "tasks":
+            for folder in task_locks(path):
+                held.enter_context(TaskLock(folder))
+        elif key == "agents":
+            held.enter_context(pa_store.lock())
+        elif key == "deps":
+            held.enter_context(TaskLock(deps.store_dir()))
+        yield
+
+
+def parses(data):
+    try:
+        json.loads(data.decode("utf-8"))
+        return True
+    except (ValueError, RecursionError):
+        return False
+
+
+def still_json(path, before, after):
+    """No JSON that parsed is broken by the change."""
+    if path.endswith(".json"):
+        return parses(after) or not parses(before)
+    if path.endswith(".jsonl"):
+        pairs = zip(before.split(b"\n"), after.split(b"\n"))
+        return all(parses(b) or not parses(a) for a, b in pairs if a != b)
+    return True
+
+
+def stamp_of(info):
+    return info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def replace_file(path, data, info):
+    """New bytes under the mode and times in `info`, in one step: ACTIVE.md and `orch current` judge age by the times."""
+    fresh = os.path.join(os.path.dirname(path), ".%s.orch-new" % os.path.basename(path))
+    write_atomic(fresh, data, info.st_mode & 0o7777)
+    os.utime(fresh, ns=(info.st_atime_ns, info.st_mtime_ns))
+    os.replace(fresh, path)
+
+
+def change_file(s, replacer, fields, path):
+    """Rewrite one file in place with its mode and times. What another process adds meanwhile is kept."""
+    for _ in range(5):
+        with open(path, "rb") as fh:
+            seen = os.fstat(fh.fileno())
+            data = fh.read()
+            changed = rewrite(s, replacer, fields, path, data)
+            if changed == data:
+                return
+            if not still_json(path, data, changed):
+                s.problems.append("Left alone, it would no longer be valid JSON: %s" % tilde(path))
+                return
+            if stamp_of(os.stat(path)) != stamp_of(seen):
+                continue
+            replace_file(path, changed, seen)
+            late = os.fstat(fh.fileno())
+            if late.st_size != seen.st_size:        # added to the replaced file between the look and the write
+                fh.seek(0)
+                replace_file(path, rewrite(s, replacer, fields, path, fh.read()), late)
+            return
+    raise OrchError("%s keeps changing" % tilde(path), 3)
+
+
+def change_texts(s):
+    replacer, fields, wanted = Replacer(s.rules), journal_repo(s), needles(s.old_name)
+    for key, path in list(searched_files(s)):
+        data = read_bytes(path)
+        if data is not None and any(n in data for n in wanted):
+            with contextlib.suppress(FileNotFoundError):        # gone since it was listed
+                with writers_locked(key, path):
+                    change_file(s, replacer, fields, path)
+
+
+def change_home_links(s):
+    for link, _, target in s.home_links:
+        repoint(link, target)
+
+
+def regenerate(s):
+    """What orch generates from the records. A failure is a warning: the next merge or `orch map build` repeats it."""
+    store = docs_store()
+    if (s.docs or s.files["docs"] or (s.unfinished and s.docs_entries)) and os.path.isdir(os.path.join(store, ".git")):
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                docs.cmd_commit(types.SimpleNamespace(message="rename: %s -> %s" % (s.old_name, s.new_name)))
+        except (OrchError, OSError) as exc:
+            warn_stderr("docs store not committed: %s" % exc)
+    renamed = set(m.new_name for m in s.tasks if m.old_name != m.new_name)
+    try:
+        for label, scope, folder in lessons.scope_roots(orch_root()):
+            if scope == "global" or label in renamed:
+                lessons.write_index(folder, scope)
+    except Exception as exc:
+        warn_stderr("LESSONS.md not regenerated: %s" % exc)
+    try:
+        index = taskmap.Index(orch_root())
+        taskmap.build(index, sorted(set(t.project for t in index.tasks)), warn_stderr)
+    except Exception as exc:
+        warn_stderr("map pages not built: %s" % exc)
+    refresh_index(warn_stderr)
+
+
+# Tests stop a run after each of these and run it again.
+STEPS = (("folder", move_folder), ("worktrees", repair_worktrees), ("docs", move_docs), ("tasks", move_tasks),
+         ("pacing files", move_checkins), ("chats", move_chats), ("texts", change_texts),
+         ("links", change_home_links), ("indexes", regenerate))
+
+
+# -- the check ------------------------------------------------------------------------------------
+
+LISTED = 10
+
+
+def leftovers(s):
+    """(places that still hold an old path or id, places to look at), read from the disk with pairs built anew."""
+    replacer, fields, wanted = Replacer(build_rules(s)), journal_repo(s), needles(s.old_name)
+    names = [(m.old_name, sorted(id_names(m)[0], key=len, reverse=True)) for m in s.tasks if m.old_name != m.new_name]
+    loose = [re.compile("/%s/(?:%s)(?![\\w-])" % (re.escape(old), "|".join(map(re.escape, ids)))) for old, ids in names
+             if ids]
+    hits, look = [], []
+    for _, path in searched_files(s):
+        data = read_bytes(path)
+        if data is None:
+            if os.path.lexists(path):
+                hits.append("%s (cannot be read)" % tilde(path))
+            continue
+        if not any(n in data for n in wanted):
+            continue
+        changed = rewrite(s, replacer, fields, path, data)
+        if changed != data and not written_again(s, path, data, changed):
+            number = next(i for i, (a, b) in enumerate(zip(data.split(b"\n"), changed.split(b"\n")), 1) if a != b)
+            hits.append("%s:%d" % (tilde(path), number))
+        for number, line in enumerate(changed.decode("utf-8", "replace").split("\n"), 1):
+            if any(pattern.search(line) for pattern in loose):
+                look.append("%s:%d" % (tilde(path), number))
+    return hits, look
+
+
+def some(places):
+    return ", ".join(places[:LISTED]) + (", and %d more" % (len(places) - LISTED) if len(places) > LISTED else "")
+
+
+def check(s, say):
+    """One line each for worktrees, docs link, tasks and leftovers; returns whether all is well."""
+    ok = not s.problems
+    present = [w for w in s.worktrees if not w["missing"]]
+    for wt in present:
+        wt["disk"] = wt["new"]
+    broken = [w["new"] for w in s.broken_worktrees()]
+    broken += [w["new"] for w in present
+               if w["new"] not in broken and git_output(w["new"], "rev-parse", "--show-toplevel") is None]
+    ok = ok and not broken
+    say("Worktrees: %s" % ("git cannot use %s" % some([tilde(p) for p in broken]) if broken
+                           else "%d of %d work" % (len(present), len(present)) if present else "none"))
+    store, links, dangling = os.path.realpath(docs_store()), 0, []
+    for base in [s.at(r) for r in s.repos] + [w["new"] for w in present]:
+        link = os.path.join(base, ".agent")
+        if is_link(link) and os.path.dirname(os.path.realpath(link)) == store:
+            links += 1
+            if not os.path.isdir(link):
+                dangling.append(tilde(link))
+    if s.docs and not real_dir(s.docs[1]):
+        dangling.append(tilde(s.docs[1]))
+    dangling += [tilde(link) for link, _, target in s.home_links if not is_link(link) or readlink(link) != target]
+    ok = ok and not dangling
+    say("Docs link: %s" % ("broken: %s" % some(dangling) if dangling else "%d work" % links if links else "none"))
+    renamed = [m for m in s.tasks if m.old_name != m.new_name]
+    wrong = [m.new_name for m in renamed if not real_dir(m.new_dir) or os.path.lexists(m.old_dir)]
+    ok = ok and not wrong
+    say("Tasks: %s" % ("not moved completely: %s" % ", ".join(wrong) if wrong else
+                       ", ".join("%d in %s" % (len(task_dirs(m.new_dir)), m.new_name) for m in s.tasks) or "none"))
+    hits, look = leftovers(s)
+    ok = ok and not hits
+    say("Leftovers: %s" % ("%d file(s) still name the old path or id: %s" % (len(hits), some(hits)) if hits
+                           else "none"))
+    if look:
+        say("Please look, the old name is part of another text here (%d): %s" % (len(look), some(look)))
+    for text in s.problems:
+        say(text)
+    return ok
+
+
+def waits(s):
+    """The renamed tasks a running `orch usage wait` still watches under the old name."""
+    out = []
+    for m in s.tasks:
+        if m.old_name != m.new_name:
+            for task in task_dirs(m.new_dir):
+                name = os.path.basename(task)
+                if usage.wait_armed(usage.state_dir(), usage.wait_key(m.old_name, name)):
+                    out.append("%s/%s" % (m.new_name, name))
+    return out
+
+
+def apply(ns):
+    def surveyed():
+        """The survey, and the exit code when it ends the run."""
+        s = survey(ns.old, ns.new, keep_sessions=ns.keep_sessions, want_lines=ns.lines)
+        code = 2 if s.refusals else None if s.left_to_do() else 0
+        if code is not None:
+            out = []
+            report(s, ns.old, ns.new, out)
+            print("\n".join(out))
+        return s, code
+
+    s, code = surveyed()
+    if code is not None:
+        return code
+    os.makedirs(backups_dir(), exist_ok=True)
+    with TaskLock(backups_dir()):               # a second rename waits here and then surveys what this one left
+        s, code = surveyed()
+        if code is not None:
+            return code
+        return run(s, ns)
+
+
+def run(s, ns):
+    try:
+        folder = backup(s)
+    except (OSError, tarfile.TarError) as exc:
+        raise OrchError("the backup failed (%s); nothing was changed" % exc, 3)
+    out = []
+    report(s, ns.old, ns.new, out, applied=True)
+    print("\n".join(out), flush=True)
+    again = "Run the same command again; the backup is in %s." % tilde(folder)
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = None
+    os.chdir(os.sep)                            # the caller may stand in the folder that moves
+    try:
+        with clean_git_env():
+            for name, step in STEPS:
+                try:
+                    step(s)
+                except (OSError, OrchError) as exc:
+                    print("Stopped at the %s: %s" % (name, exc))
+                    print(again)
+                    return 3
+            print("Checked:")
+            ok = check(s, lambda text: print("  " + text))
+        if not ok:
+            print("Not everything is right. " + again)
+            return 3
+        with open(os.path.join(folder, "rename.json"), encoding="utf-8") as fh:
+            record = json.load(fh)
+        record["finished"] = now()
+        write_record(folder, record)
+        watched = waits(s)
+        if watched:
+            print("Start `orch usage wait` again for: %s." % ", ".join(watched))
+        print("Dev servers, .venv and build folders of the project may need a restart or a rebuild.")
+        print("Done. The backup is in %s. To undo: orch rename %s %s --apply"
+              % (tilde(folder), quote(s.new), quote(s.old)))
+        return 0
+    finally:
+        if cwd is not None:
+            with contextlib.suppress(OSError):
+                os.chdir(swap(cwd, s.old, s.new) if os.path.isdir(swap(cwd, s.old, s.new)) else cwd)
+
+
 def cmd_rename(ns, extra):
     if ns.apply:
         if not (is_live() or (os.environ.get("ORCH_DATA") and os.environ.get("ORCH_CLAUDE_HOME"))):
             raise OrchError("development copy: --apply needs both ORCH_DATA and ORCH_CLAUDE_HOME set", 1)
-        raise OrchError("--apply is not built yet; only the preview works", 1)
+        return apply(ns)
     s = survey(ns.old, ns.new, keep_sessions=ns.keep_sessions, want_lines=ns.lines)
     out = []
-    report(s, ns.old, ns.new, out)
+    report(s, ns.old, ns.new, out, keep_sessions=ns.keep_sessions)
     print("\n".join(out))
     return 2 if s.refusals else 0
 
