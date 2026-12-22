@@ -980,6 +980,53 @@ class Whole(Apply):
                 self.applied(self.store, "shop")
                 self.same(first, self.state())
 
+    def test_a_run_that_stopped_while_docs_or_tasks_moved_can_be_undone(self):
+        self.everything()
+        first, marks = self.state(), {}
+        with dying_after(0) as calls:
+            steps = [(name, lambda s, name=name, step=step: (marks.setdefault(name, len(calls)), step(s)))
+                     for name, step in rename.STEPS]
+            with mock.patch.object(rename, "STEPS", steps):
+                self.applied(self.shop, "store")
+        numbers = range(marks["docs"] + 1, marks["texts"] + 1)
+        self.assertGreater(len(numbers), 8)
+        for number in numbers:
+            with self.subTest(call=number, name=calls[number - 1]):
+                self.tearDownAndUp()
+                self.everything()
+                with dying_after(number), self.assertRaises(Stop):
+                    self.run_cli(self.shop, "store", "--apply")
+                self.applied(self.store, "shop")
+                self.same(first, self.state())
+
+    def test_an_undo_that_stopped_while_docs_moved_can_be_finished_or_turned_back(self):
+        for forward in (False, True):
+            with self.subTest(forward=forward):
+                self.tearDownAndUp()
+                self.everything()
+                first = self.state()
+                self.applied(self.shop, "store")
+                there, real = self.state(), os.rename
+
+                def dies(src, dst):
+                    real(src, dst)
+                    if os.path.dirname(src) == os.path.join(self.data, "docs"):
+                        raise Stop()
+                with mock.patch.object(os, "rename", dies), self.assertRaises(Stop):
+                    self.run_cli(self.store, "shop", "--apply")
+                if forward:
+                    self.applied(self.shop, "store")
+                    self.same(there, self.state())
+                else:
+                    self.applied(self.store, "shop")
+                    self.same(first, self.state())
+
+    def test_a_docs_entry_no_run_moved_is_not_taken(self):
+        store = self.repo("store")
+        os.makedirs(os.path.join(self.data, "docs", "store"))
+        os.symlink(os.path.join(self.data, "docs", "shop"), os.path.join(store, ".agent"))
+        self.assertIsNone(self.survey(store, "shop").docs)
+
     def tearDownAndUp(self):
         self.doCleanups()
         self.setUp()

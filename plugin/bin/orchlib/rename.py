@@ -899,6 +899,12 @@ def check_same_project(s):
 
 # -- docs, chats, links ---------------------------------------------------------------------------
 
+def docs_move_recorded(s, old_entry, new_entry):
+    """An earlier run between these two folders moved this docs entry, in either direction."""
+    return any(m.get("kind") == "docs" and {m.get("from"), m.get("to")} == {old_entry, new_entry}
+               for r in s.recorded() for m in r["moves"])
+
+
 def survey_docs(s):
     store = docs_store()
     entries = []
@@ -918,6 +924,11 @@ def survey_docs(s):
                 name, how = s.old_name, "home"
         if s.old_name != s.new_name:
             ours_already = (s.by_hand or s.recorded()) and not os.path.isdir(old_entry) and name in (s.old_name, s.new_name)
+            if (name == s.new_name and not os.path.lexists(new_entry) and real_dir(old_entry)
+                    and docs_move_recorded(s, old_entry, new_entry)):
+                s.docs = (old_entry, new_entry, False)      # undoing a run that stopped before it changed the link
+                entries.append(old_entry)
+                continue
             if ours_already and os.path.isdir(new_entry):
                 s.docs = (old_entry, new_entry, True)
                 entries.append(new_entry)
@@ -1531,9 +1542,12 @@ def place_link(s, path):
             s.problems.append("No link could be left at %s: something else is there now." % tilde(at))
 
 
+FRESH = ".orch-new"
+
+
 def repoint(link, target):
     """Point an existing link elsewhere in one step, so there is never none."""
-    fresh = link + ".orch-new"
+    fresh = link + FRESH
     if is_link(fresh):                          # from a run that stopped right here
         remove_link(fresh)
     os.symlink(target, fresh)
@@ -1597,6 +1611,10 @@ def move_docs(s):
     if not done:
         os.rename(old_entry, new_entry)
     s.docs_entries = [new_entry if e == old_entry else e for e in s.docs_entries]
+    for base in s.repos + [w["old"] for w in s.worktrees if not w["missing"]]:
+        fresh = os.path.join(s.at(base), ".agent" + FRESH)
+        if is_link(fresh):                      # from a run that stopped in repoint(); this one may not point it anew
+            remove_link(fresh)
     for link, _, target in s.agent_links:
         repoint(s.at(link), target)
 
