@@ -3,7 +3,8 @@
 `survey` reads everything and returns what would change and every reason to refuse; the preview prints it and writes
 nothing. A by-hand rename (OLD gone, or a link to NEW) and a half-done run are surveyed from the disk, so the same
 command finishes them. `apply` surveys, saves a backup and works through STEPS; each step looks at the disk first, so a
-run that stopped anywhere is finished by the same command, and `orch rename NEW OLD --apply` is the undo.
+run that stopped anywhere is finished by the same command, and `orch rename NEW OLD --apply` is the undo. `clean`
+(`orch rename --clean`, and the daily run) removes the links an earlier run left, once no session needs them.
 
 Every run that changes something leaves `<backups>/rename-<stamp>/` with files.tgz (the files as they were) and
 rename.json, which later runs read:
@@ -24,6 +25,7 @@ import types
 
 from . import deps, docs, lessons, memory, pa_store, sessionfacts, sessions, taskmap, usage
 from . import status as st
+from .memory import encode
 from .paths import (REPO_JSON, OrchError, TaskLock, _reserved, backups_dir, claude_home, data_root, denylist_path,
                     docs_store, expanduser, is_link, is_live, now, orch_root, read_repo_json, readlink, refresh_index,
                     remove_link, root_commits, status_repo_path, tilde, user_home, warn_stderr, write_atomic)
@@ -47,11 +49,6 @@ def under(path, root):
 def swap(path, old, new):
     """`path` with its `old` prefix replaced by `new`."""
     return new + path[len(old):] if under(path, old) else path
-
-
-def encode(path):
-    """Claude Code's name for the folder of a project path under `projects/`."""
-    return re.sub(r"[^A-Za-z0-9]", "-", path)
 
 
 def canonical(arg):
@@ -397,6 +394,7 @@ class Survey(object):
         self.files = dict((key, []) for key, _ in STORES)     # store -> [paths]
         self.lines = []             # (path, number, before, after), only when asked
         self.held_new = 0           # files that already named the new path or id
+        self.escaped_old = False    # a file writes the old name's letters as \\uXXXX, which the undo does not
         self.records = []
         self.agent_links = []       # (.agent link, its target, the new target)
         self.live_ids = frozenset() # every live session, also those elsewhere
@@ -1122,6 +1120,9 @@ def survey_texts(s, want_lines):
         if changed == data:
             continue
         s.files[key].append(path)
+        spelled = json.dumps(s.old_name)[1:-1]
+        if not s.old_name.isascii() and not ascii_json(path) and spelled.encode("ascii") in data:
+            s.escaped_old = True
         if written_again(s, path, data, changed):
             s.live_only.add(path)
         if want_lines:
@@ -1284,6 +1285,9 @@ def report(s, old_arg, new_arg, out, applied=False, keep_sessions=False):
     if s.held_new:
         say("Note: %d file(s) already name the new path or id; swapping the names back also changes those."
             % s.held_new)
+    if s.escaped_old:
+        say("Note: some files spell the old name with \\uXXXX codes; swapping the names back writes the letters "
+            "themselves there (same content, not the same bytes).")
     if s.lines:
         say("")
         say("Lines that would change:")
@@ -1730,9 +1734,80 @@ def run(s, ns):
                 os.chdir(swap(cwd, s.old, s.new) if os.path.isdir(swap(cwd, s.old, s.new)) else cwd)
 
 
+# -- the links left for live sessions -------------------------------------------------------------
+
+def may_change():
+    """The installed copy, or one told where both orch's data and Claude's folder are."""
+    return is_live() or bool(os.environ.get("ORCH_DATA") and os.environ.get("ORCH_CLAUDE_HOME"))
+
+
+def recorded_links():
+    """{(path, target): (project folders served, session ids)} of the recorded links that still stand as recorded,
+    every run's entry for one link joined."""
+    out = {}
+    for record in records():
+        for link in record["links"]:
+            path, target, serves = link.get("path"), link.get("target"), link.get("serves")
+            if not all(isinstance(v, str) and os.path.isabs(v) for v in (path, target, serves)):
+                continue
+            if not is_link(path):
+                continue
+            if os.path.normpath(os.path.join(os.path.dirname(path), readlink(path))) != os.path.normpath(target):
+                continue
+            folders, ids = out.setdefault((path, target), (set(), set()))
+            folders.add(serves)
+            ids.update(i for i in link.get("sessions") or [] if isinstance(i, str))
+    return out
+
+
+def live_sessions():
+    """The sessionfacts entries of the live sessions; None when the registry cannot be read."""
+    try:
+        names = os.listdir(os.path.join(usage.home_dir(), "sessions"))
+    except OSError:
+        return None
+    facts = sessionfacts.read()
+    if facts.state == sessionfacts.UNKNOWN and any(n.endswith(".json") for n in names):
+        return None
+    return facts.live
+
+
+def may_clean():
+    """Whether there is a link `clean` would look at. Writes nothing."""
+    return may_change() and bool(recorded_links())
+
+
+def clean(out=print):
+    """Remove each recorded link that no session needs: none recorded with it is live, and no live session's folder is
+    at or below the project folder it serves (as text: the real path is the new one). Only links are ever removed."""
+    if not may_clean():
+        return
+    with TaskLock(backups_dir()):               # never while a rename runs
+        links = recorded_links()
+        live = live_sessions()
+        if live is None:
+            if links:
+                out("Claude's session files cannot be read; the links of earlier renames stay.")
+            return
+        for (path, target), (folders, ids) in sorted(links.items()):
+            if any(e.session_id in ids or any(under(e.cwd, f) for f in folders) for e in live):
+                continue
+            remove_link(path)
+            out("Removed the link %s -> %s; no session needs it." % (tilde(path), tilde(target)))
+
+
 def cmd_rename(ns, extra):
+    if ns.clean:
+        if ns.old or ns.new or ns.apply or ns.keep_sessions or ns.lines:
+            raise OrchError("usage: orch rename --clean (alone)", 1)
+        if not may_change():
+            raise OrchError("development copy: --clean needs both ORCH_DATA and ORCH_CLAUDE_HOME set", 1)
+        clean()
+        return 0
+    if not (ns.old and ns.new):
+        raise OrchError("usage: orch rename OLD NEW [--apply] [--keep-sessions] [--lines], or orch rename --clean", 1)
     if ns.apply:
-        if not (is_live() or (os.environ.get("ORCH_DATA") and os.environ.get("ORCH_CLAUDE_HOME"))):
+        if not may_change():
             raise OrchError("development copy: --apply needs both ORCH_DATA and ORCH_CLAUDE_HOME set", 1)
         return apply(ns)
     s = survey(ns.old, ns.new, keep_sessions=ns.keep_sessions, want_lines=ns.lines)
@@ -1744,8 +1819,9 @@ def cmd_rename(ns, extra):
 
 def register(add):
     sp = add("rename", cmd_rename, "rename a project folder and everything orch keeps about it: preview; --apply does it")
-    sp.add_argument("old", help="the project folder")
-    sp.add_argument("new", help="a new name (same parent folder) or a path")
+    sp.add_argument("old", nargs="?", help="the project folder")
+    sp.add_argument("new", nargs="?", help="a new name (same parent folder) or a path")
+    sp.add_argument("--clean", action="store_true", help="remove the links an earlier rename left, once no session needs them")
     sp.add_argument("--apply", action="store_true", help="do what the preview lists")
     sp.add_argument("--keep-sessions", action="store_true", help="go ahead although another Claude session is open here")
     sp.add_argument("--lines", action="store_true", help="also print every line that would change")

@@ -17,7 +17,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.join(os.path.dirname(os.path.dirname(HERE)), "plugin", "bin")
 sys.path.insert(0, BIN)
 
-from orchlib import prune, sessions  # noqa: E402
+from orchlib import prune, rename, sessions  # noqa: E402
 
 NOW = 1_800_000_000.0     # a fixed "now" passed to every function that takes one
 DAY = 86400
@@ -172,6 +172,14 @@ class TestAutoGates(Case):
         calls = []
         self.assertFalse(prune.auto_trigger({"hook_event_name": "SessionStart"}, spawn=lambda: calls.append(1), now=NOW))
         self.assertEqual(calls, [])
+
+    def test_a_failing_link_clean_changes_neither_the_prune_nor_its_code(self):
+        d = self.task("old", journal=[{"ts": ts(40), "kind": "task_end", "outcome": "merged"}], files={"a.bin": 9})
+        with mock.patch.object(rename, "clean", side_effect=OSError("boom")) as clean:
+            out = self.run_auto()       # asserts exit 0
+        self.assertEqual(clean.call_count, 1)
+        self.assertIn("not looked at: boom", out[0])
+        self.assertFalse(os.path.exists(os.path.join(d, "artifacts")))
 
     def test_a_held_lock_exits_without_erasing_and_a_stale_one_is_replaced(self):
         d = self.task("old", journal=[{"ts": ts(40), "kind": "task_end", "outcome": "merged"}])

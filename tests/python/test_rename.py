@@ -16,7 +16,7 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "plugin", "bin"))
 
-from orchlib import cli, lessons, rename  # noqa: E402
+from orchlib import cli, lessons, prune, rename  # noqa: E402
 
 SCRUB = ("ORCH_DIR", "AGENTDOCS_STORE", "ORCH_USAGE_STATE", "CLAUDE_CODE_SESSION_ID", "XDG_CONFIG_HOME")
 CALLER = "00000000-0000-4000-8000-000000000001"
@@ -1043,6 +1043,153 @@ class Cases(Apply):
         outs = sorted((p.communicate(timeout=60)[0].decode("utf-8"), p.returncode) for p in procs)
         self.assertEqual([code for _, code in outs], [0, 0], outs)
         self.assertEqual(sorted("Nothing left to do." in out for out, _ in outs), [False, True])
+
+
+class Clean(Apply):
+    def renamed(self):
+        """A renamed project whose session still runs: a link at the folder and one at its chat folder."""
+        self.shop = self.project()
+        self.store = os.path.join(self.projects, "store")
+        self.old_chat = self.chat(self.shop)
+        write(os.path.join(self.old_chat, CALLER + ".jsonl"), json.dumps({"cwd": self.shop}) + "\n")
+        self.session(os.getpid(), CALLER, self.shop)
+        self.applied(self.shop, "store")
+        self.assertEqual(self.links(), [True, True])
+
+    def links(self):
+        return [os.path.islink(self.shop), os.path.islink(self.old_chat)]
+
+    def now_live(self, sid, cwd):
+        """The one live session."""
+        self.session(os.getpid(), sid, cwd)
+
+    def ended(self):
+        self.now_live(OTHER, self.tmp)
+
+    def cleaned(self):
+        code, out, err = self.run_cli("--clean")
+        self.assertEqual((code, err), (0, ""))
+        return out
+
+    def daily(self):
+        out = []
+        self.assertEqual(prune.auto_run(mounts=["/"], out=out.append), 0)
+        return "\n".join(out)
+
+    def test_both_links_stay_while_the_session_lives_and_go_after_it_ends(self):
+        self.renamed()
+        self.assertEqual(self.cleaned(), "")
+        self.assertNotIn("Removed", self.daily())
+        self.assertEqual(self.links(), [True, True])
+        self.ended()
+        self.assertEqual(self.cleaned().count("Removed the link"), 2)
+        self.assertEqual(self.links(), [False, False])
+        self.assertTrue(os.path.isdir(self.store) and os.listdir(os.path.dirname(self.old_chat)))
+        self.assertEqual(self.cleaned(), "")
+
+    def test_the_session_id_or_a_folder_in_the_project_keeps_them(self):
+        self.renamed()
+        for sid, cwd in ((CALLER, self.store), (OTHER, self.shop), (OTHER, os.path.join(self.shop, "src"))):
+            self.now_live(sid, cwd)
+            self.assertEqual(self.cleaned(), "", cwd)
+            self.assertEqual(self.links(), [True, True], cwd)
+        self.now_live(OTHER, self.shop + "-next")
+        self.cleaned()
+        self.assertEqual(self.links(), [False, False])
+
+    def test_every_record_of_a_link_counts(self):
+        self.renamed()
+        folder, record = self.record()
+        for link in record["links"]:
+            link["sessions"] = ["00000000-0000-4000-8000-000000000003"]
+        later = os.path.join(self.data, "backups", "rename-99990101T000000Z")
+        os.makedirs(later)
+        write(os.path.join(later, "rename.json"), json.dumps(record))
+        for sid in (CALLER, "00000000-0000-4000-8000-000000000003"):
+            self.now_live(sid, self.tmp)
+            self.assertEqual(self.cleaned(), "")
+            self.assertEqual(self.links(), [True, True])
+
+    def test_only_a_link_to_the_recorded_target_goes(self):
+        self.renamed()
+        self.ended()
+        os.unlink(self.shop)
+        os.makedirs(self.shop)
+        os.unlink(self.old_chat)
+        os.symlink(self.tmp, self.old_chat)
+        self.assertEqual(self.cleaned(), "")
+        self.assertTrue(os.path.isdir(self.shop) and not os.path.islink(self.shop))
+        self.assertEqual(os.readlink(self.old_chat), self.tmp)
+
+    def test_an_unreadable_registry_keeps_them(self):
+        self.renamed()
+        write(os.path.join(self.claude, "sessions", "%d.json" % os.getpid()), "not json")
+        self.assertIn("cannot be read", self.cleaned())
+        self.assertEqual(self.links(), [True, True])
+
+    def test_the_daily_run_cleans_also_with_the_prune_switched_off(self):
+        payload = {"hook_event_name": "SessionStart"}
+        write(os.path.join(self.data, "settings.json"), json.dumps({"artifact_autoprune": "off"}))
+        spawned = []
+        self.assertFalse(prune.auto_trigger(payload, spawn=lambda: spawned.append(1)))     # no link, nothing to do
+        self.renamed()
+        self.ended()
+        if sys.platform == "darwin" or sys.platform.startswith("linux"):
+            self.assertTrue(prune.auto_trigger(payload, spawn=lambda: spawned.append(1)))
+        out = self.daily()
+        self.assertIn("Removed the link", out)
+        self.assertIn("artifact_autoprune is off", out)
+        self.assertEqual(self.links(), [False, False])
+
+    def test_quiet_without_links_and_nothing_from_a_development_copy(self):
+        self.assertEqual(self.cleaned(), "")
+        self.assertFalse(os.path.exists(os.path.join(self.data, "backups")))
+        self.renamed()
+        self.ended()
+        del os.environ["ORCH_CLAUDE_HOME"]
+        code, _, err = self.run_cli("--clean")
+        self.assertEqual(code, 1)
+        self.assertIn("development copy", err)
+        rename.clean()
+        self.assertEqual(self.links(), [True, True])
+        self.assertEqual([self.run_cli(*argv)[0] for argv in (("--clean", self.shop), (self.shop,), ())], [1, 1, 1])
+
+
+class Warnings(Apply):
+    def test_a_chat_folder_name_that_would_be_too_long_is_left_and_named(self):
+        shop = self.project()
+        chat = self.chat(shop)
+        out = self.applied(shop, "s" * rename.ENCODED_LIMIT)
+        self.assertIn("the new name is too long for this tool to make: %s" % os.path.basename(chat), out)
+        self.assertTrue(os.path.isdir(chat))
+        self.assertEqual(os.listdir(os.path.dirname(chat)), [os.path.basename(chat)])
+
+    def test_a_failing_rebuild_is_a_warning_and_not_a_failed_run(self):
+        shop = self.project()
+        write(os.path.join(self.tasks, "shop", "lessons", "2026-01-01-note.md"), "# Note\n- status: open\n")
+        with mock.patch.object(rename.lessons, "write_index", side_effect=OSError("boom")), \
+                mock.patch.object(rename.taskmap, "build", side_effect=OSError("boom")):
+            code, out, err = self.run_cli(shop, "store", "--apply")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("LESSONS.md not regenerated: boom", err)
+        self.assertIn("map pages not built: boom", err)
+        self.assertIn("Done.", out)
+
+    def test_a_running_usage_wait_is_to_be_started_again(self):
+        shop = self.project()
+        with mock.patch.object(rename.usage, "wait_armed", lambda state, key: 1 if key == "shop__login" else None):
+            out = self.applied(shop, "store")
+        self.assertIn("Start `orch usage wait` again for: store/login.", out)
+
+    def test_an_escaped_spelling_of_a_non_ascii_name_is_said_in_the_preview(self):
+        shop = self.project("caf\u00e9")
+        write(os.path.join(self.data, "deps", "deps.json"), json.dumps({"v": 1, "repos": {shop: {}}}) + "\n")
+        self.assertNotIn("\\uXXXX", self.run_cli(shop, "bistro")[1])      # that file's writer escapes again
+        write(os.path.join(self.tasks, "caf\u00e9", "login", "journal.jsonl"),
+              '{"note": "see caf\\u00e9/login"}\n')
+        code, out, _ = self.run_cli(shop, "bistro")
+        self.assertEqual(code, 0, out)
+        self.assertIn("swapping the names back writes the letters themselves there", out)
 
 
 if __name__ == "__main__":
