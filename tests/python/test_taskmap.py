@@ -229,13 +229,16 @@ class TestSelection(MapBase):
         self.stdin("## Round 2\n\n- F2: disputed \u2014 not real\n", "write", "review", "-t", "teapot/kettle")
         self.assertEqual(self.ids(self.bugs()), [("kettle", "F1")])
 
-    def test_fixed_means_closed_or_resolved_and_the_line(self):
+    def test_fixed_means_closed_and_the_line(self):
         self.task("kettle")
         self.review("kettle", ("F1", "blocker", "src/a.py:2", "lid  falls\toff " + "x" * 200),
-                    ("F2", "should-fix", "src/a.py"))
+                    ("F2", "should-fix", "src/a.py"), ("F3", "nit", "src/a.py"))
         self.ok("finding", "resolve", "F1", "--text", "hinge added", "-t", "teapot/kettle")
-        first, second = self.bugs()
-        self.assertEqual((first["fixed"], second["fixed"]), (True, False))
+        self.stdin("## Check of round 1\n\n- F1: resolved\n", "write", "review", "-t", "teapot/kettle")
+        self.ok("finding", "resolve", "F3", "--text", "not fixed this round", "-t", "teapot/kettle")
+        first, second, third = self.bugs()
+        self.assertEqual((first["state"], second["state"], third["state"]),
+                         ("fixed", "not confirmed fixed", "resolution written"))
         line = tm.bug_line(first)
         self.assertTrue(line.startswith("- src/a.py: blocker, fixed (kettle F1): lid falls off xxx"), line)
         self.assertEqual(len(first["summary"]), 150)

@@ -573,10 +573,9 @@ class Reader(object):
                             continue
                         if f.severity in MINOR and all(p.lower().endswith(".md") for p in paths):
                             continue
-                        resolved = f.resolution and not fd.PLACEHOLDER_RE.match(f.resolution)
                         found.append((src.order + (-RANK.get(f.severity, 0), f.number, -src.ms, src.slug), {
                             "project": src.project, "file": file, "severity": f.severity or "severity-unknown",
-                            "fixed": bool(f.state == "closed" or resolved), "slug": src.slug, "milestone": src.label,
+                            "state": outcome(f), "slug": src.slug, "milestone": src.label,
                             "ref": src.ref, "id": f.id, "summary": one_line(f.summary)}))
                 except Exception:
                     continue
@@ -690,9 +689,16 @@ def decisions_for(repo_dir, repo_path, files, before, own_slug=None, own_ms=None
     return Reader(repo_dir, repo_path).decisions(files, before, own_slug, own_ms)
 
 
+def outcome(finding):
+    """"fixed" only when a status closed the finding: a written resolution may say it was left in."""
+    if finding.state == "closed":
+        return "fixed"
+    written = finding.resolution and not fd.PLACEHOLDER_RE.match(finding.resolution)
+    return "resolution written" if written else "not confirmed fixed"
+
+
 def bug_line(bug):
-    return "- %s: %s, %s (%s %s): %s" % (bug["file"], bug["severity"], "fixed" if bug["fixed"] else "not confirmed fixed",
-                                        bug["ref"], bug["id"], bug["summary"])
+    return "- %s: %s, %s (%s %s): %s" % (bug["file"], bug["severity"], bug["state"], bug["ref"], bug["id"], bug["summary"])
 
 
 def decision_line(dec):
@@ -980,10 +986,8 @@ def _bug_lines(index, task):
     files = {}
     for label, f, file in _finding_files(index, task):
         file = file or "(no file)"
-        resolved = f.resolution and not fd.PLACEHOLDER_RE.match(f.resolution)
-        fixed = "fixed" if f.state == "closed" or resolved else "not confirmed fixed"
         files.setdefault(file, []).append((-RANK.get(f.severity, 0), "- %s, %s (%s%s): %s" % (
-            f.severity or "severity-unknown", fixed, label + " " if label else "", f.id, one_line(f.summary))))
+            f.severity or "severity-unknown", outcome(f), label + " " if label else "", f.id, one_line(f.summary))))
     out = []
     for file, rows in sorted(files.items(), key=lambda x: (min(r[0] for r in x[1]), x[0])):
         out.append("### %s" % one_line(file, 200))
