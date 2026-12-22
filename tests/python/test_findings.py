@@ -652,6 +652,13 @@ class TestFindingResolve(ReviewBase):
         self.assertIn("- resolution: added the test | 2026-03-01T10:00Z and a second one\n", self.get())
         self.assertEqual(self.get().count("### F"), 4)           # nothing else moved
 
+    def test_a_colon_heading_is_found_and_left_as_it_is(self):
+        self.put("### F1: a summary\n- severity: nit\n- origin: introduced\n- file: a:1\n- resolution:\n")
+        rc, out, err = self.resolve("F1", "done")
+        self.assertEqual((rc, out), (0, "F1: resolution set\n"), err)
+        self.assertTrue(self.get().startswith("### F1: a summary\n"))
+        self.assertIn("- resolution: done\n", self.get())
+
     def test_a_template_placeholder_is_replaced(self):
         self.put("### F1 — x\n- severity: nit\n- origin: introduced\n- file: a:1\n- resolution: <left empty — the implementer fills this in>\n")
         self.resolve("F1", "done")

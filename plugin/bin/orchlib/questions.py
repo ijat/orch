@@ -317,6 +317,7 @@ def put_answer(lines, n, text, ts, status, via):
 def void_answer(lines, n, ts, why):
     """Take back Q<n>'s answer (a change above it left it not shown): kept as old, the question open again."""
     keep_old_answer(lines, n, ts, why)
+    delete_field(lines, n, "changed")
     delete_field(lines, n, "answer")
     delete_field(lines, n, "via")
     edit_field(lines, n, "status", "open")
@@ -392,12 +393,35 @@ def clean_blocks(raw):
 MULTI_SEP = "|"   # a multi-select answer is the chosen labels joined by `|` (a label can never contain one)
 
 
+def label_key(text):
+    """An answer or label as `match_label` compares them: case, spacing, a final `.` or `!` and "(recommended)" aside."""
+    key = " ".join(text.split()).casefold()
+    while True:
+        cut = RECOMMENDED_END_RE.sub("", key).rstrip()
+        if cut[-1:] in (".", "!"):
+            cut = cut[:-1].rstrip()
+        if cut == key:
+            return key
+        key = cut
+
+
+def match_label(q, text):
+    """The label of Q<n> that a loosely typed `text` names (D7): an exact one as it is, else the only label with the same
+    `label_key`; anything else, "Hold on" included, as typed."""
+    labels = [o.label for o in q.option_details()]
+    if text in labels or is_hold_on(text):
+        return text
+    key = label_key(text)
+    hits = [x for x in labels if label_key(x) == key]
+    return hits[0] if key and len(hits) == 1 else text
+
+
 def check_multi_answer(q, text):
     """A multi-select answer must be 1+ distinct option labels of the question, joined by `|`."""
     if is_hold_on(text):   # the pane's Hold on row pauses any question; it is not an option label
         return HOLD_ON
     labels = [o.label for o in q.option_details()]
-    chosen = [x.strip() for x in text.split(MULTI_SEP)]
+    chosen = [match_label(q, x.strip()) for x in text.split(MULTI_SEP)]
     if any(not x for x in chosen) or any(x not in labels for x in chosen) or len(set(chosen)) != len(chosen):
         raise OrchError("Q%d takes several options: answer with distinct option labels joined by `%s` (%s)"
                         % (q.n, MULTI_SEP, " | ".join(labels)), 1)
@@ -609,6 +633,23 @@ def change_effects(before, after, changed):
     return out
 
 
+def unmatched_lines(before, after, answered):
+    """For each answer in `answered` (ids) that is none of its question's labels and left a dependent not needed: the
+    labels, and how to pick one."""
+    was = visibility(before)
+    states, causes = evaluate(after)
+    out = []
+    for q in after:
+        labels = [o.label for o in q.option_details()]
+        if (q.n not in answered or q.status not in ANSWERED or q.multi or not labels or q.answer in labels
+                or is_hold_on(q.answer)):
+            continue
+        if any(states[n] == NOT_NEEDED and causes.get(n) == q.n and was[n] != NOT_NEEDED for n in states):
+            out.append('Q%d: "%s" is none of its labels (%s); to pick one: orch answer Q%d "<label>" --change'
+                       % (q.n, cli.clip(q.answer, 80), " | ".join(labels), q.n))
+    return out
+
+
 def change_answer(lines, q, text, ts, via):
     """Replace the answer of the answered Q<n> in `lines`, then take back every later answer the change leaves not
     shown (D10; one ascending pass, since a question depends only on lower ids). Returns (the new text, the lines to
@@ -617,8 +658,7 @@ def change_answer(lines, q, text, ts, via):
         raise OrchError("Q%d is open: answer it without --change" % q.n, 1)
     if q.status not in ANSWERED:
         raise OrchError("Q%d is %s, not answered; nothing written" % (q.n, q.status or "unknown"), 1)
-    if q.multi:
-        text = check_multi_answer(q, text)
+    text = check_multi_answer(q, text) if q.multi else match_label(q, text)
     if text == q.answer:
         raise OrchError("unchanged; nothing written", 1)
     before = parse(lines)
@@ -633,7 +673,8 @@ def change_answer(lines, q, text, ts, via):
             void_answer(lines, later.n, ts, "Q%d changed" % q.n)
             states = visibility(parse(lines))
     said = 'Q%d changed: "%s" -> "%s"' % (q.n, q.answer, text)
-    return text, [said] + change_effects(before, parse(lines), q.n)
+    after = parse(lines)
+    return text, [said] + change_effects(before, after, q.n) + unmatched_lines(before, after, [q.n])
 
 
 def cmd_answer(ns, extra):
@@ -665,8 +706,9 @@ def cmd_answer(ns, extra):
         else:
             if q.status != "open":
                 raise OrchError("Q%d is %s, not open; nothing written" % (n, q.status or "unknown"), 1)
-            if text is not None and q.multi:
-                text = check_multi_answer(q, text)
+            if text is not None:
+                text = check_multi_answer(q, text) if q.multi else match_label(q, text)
+            before = parse(lines)
             if text is None:
                 edit_field(lines, n, "status", "withdrawn")
                 delete_field(lines, n, "via")
@@ -677,6 +719,8 @@ def cmd_answer(ns, extra):
                 check_shown(lines, [n])
                 said = ["Q%d answered" % n]
                 log = cli.log_line(ts, "orchestrator", "question Q%d answered: %s" % (n, cli.clip(text, 100)))
+            after = parse(lines)
+            said += change_effects(before, after, n) + unmatched_lines(before, after, [n])
         write_atomic(questions_path(task_dir), render_file(task_dir, lines), 0o644)
         cli.append_log(task_dir, log)
     print("\n".join(said))
@@ -715,14 +759,16 @@ def cmd_answers(ns, extra):
     schema = jr.load_schema() if auto else None
     with TaskLock(task_dir):
         lines = read_lines(task_dir)
-        by_n = dict((q.n, q) for q in parse(lines))
-        for n, text in pairs:
+        before = parse(lines)
+        by_n = dict((q.n, q) for q in before)
+        for i, (n, text) in enumerate(pairs):
             if n not in by_n:
                 raise OrchError("no question Q%d in %s; nothing written" % (n, questions_path(task_dir)), 1)
             if by_n[n].status != "open":
                 raise OrchError("Q%d is %s, not open; nothing written" % (n, by_n[n].status or "unknown"), 1)
-            if by_n[n].multi and not auto:
-                pairs[pairs.index((n, text))] = (n, check_multi_answer(by_n[n], text))
+            if not auto:      # an auto-answer is the recommended label, exactly
+                match = check_multi_answer if by_n[n].multi else match_label
+                pairs[i] = (n, match(by_n[n], text))
             if auto:
                 if by_n[n].fields.get("reversible", "unknown") != "yes":
                     raise OrchError("Q%d is not --reversible yes; it is never auto-answered; nothing written" % n, 1)
@@ -747,12 +793,16 @@ def cmd_answers(ns, extra):
             else:
                 log += cli.log_line(ts, "orchestrator", "question Q%d answered: %s" % (n, cli.clip(text, 100)))
         check_shown(lines, [n for n, _ in pairs])
+        after = parse(lines)
+        moved = change_effects(before, after, 0) + unmatched_lines(before, after, [n for n, _ in pairs])
         write_atomic(questions_path(task_dir), render_file(task_dir, lines), 0o644)
         for data in journal:
             jr.append(os.path.join(task_dir, "journal.jsonl"), data)
         cli.append_log(task_dir, log)
     for n, text in pairs:
         print("Q%d %s" % (n, "assumed " + text if auto else "answered"))
+    for line in moved:
+        print(line)
     return 0
 
 
@@ -796,7 +846,11 @@ def change_lines(task_dir, questions):
         if not at or q.status not in ANSWERED or (since is not None and at[:16] < since):
             continue
         replaced = q.old_answers() or []
+        voids = [i for i, x in enumerate(replaced) if x.get("void")]
+        replaced = replaced[voids[-1] + 1:] if voids else replaced      # a change before it was taken back is over
         then = [x for x in replaced if since is None or str(x.get("until"))[:16] >= since] or replaced[-1:]
+        if then and then[0]["answer"] == q.answer:
+            continue      # changed and changed back
         out.append('changed: Q%d "%s" -> "%s" (%s)' % (q.n, then[0]["answer"] if then else "", q.answer, at))
         out.extend("  Q%d %s" % (d.n, state_words(d, states, causes)) for d in dependents(questions, q.n))
     return out
@@ -835,9 +889,15 @@ def cmd_checkpoint(ns, extra):
         if len(opens) > len(listed):
             print("%d more stay parked." % (len(opens) - len(listed)))
     if not ns.ask:
-        causes = evaluate(every)[1]
+        states, causes = evaluate(every)
         for q in waiting[:8]:
             print("  Q%d waits on Q%d (blocks %s)" % (q.n, causes[q.n], q.fields.get("blocks", "all")))
+        withdrawn = set(q.n for q in every if q.status == "withdrawn")
+        gone = sorted((q for q in every if q.status == "open" and states[q.n] == NOT_NEEDED), key=sort_key)
+        for q in gone[:8]:
+            print("  Q%d not needed: Q%d was %s (blocks %s)"
+                  % (q.n, causes[q.n], "withdrawn" if causes[q.n] in withdrawn else "answered otherwise",
+                     q.fields.get("blocks", "all")))
     for line in changes:
         print(line)
     if ns.ask and waiting:

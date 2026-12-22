@@ -137,6 +137,97 @@ class TestAsk(Tasks):
         self.assertEqual(self.run_q("ask", "again")[2], "")
 
 
+YES_NO = ["--options", "Yes :: go|No :: stop"]
+
+
+class TestLooseLabels(Tasks):
+    """D7: an answer that differs from one label only in case, spacing, a final `.` or `!` or "(recommended)" is that label."""
+
+    def answers(self):
+        return [q.answer for q in self.questions()]
+
+    def test_a_loosely_typed_label_is_stored_as_the_label(self):
+        typed = ("yes", "Yes (recommended)", " yes. ", "YES!", "y es", "Yes, but later", "hold ON")
+        for i, text in enumerate(typed, 1):
+            self.ok("ask", "Go %d?" % i, *YES_NO)
+            self.ok("answer", str(i), text)
+        self.assertEqual(self.answers(), ["Yes", "Yes", "Yes", "Yes", "y es", "Yes, but later", "hold ON"])
+
+    def test_labels_that_differ_only_in_case_stay_exact(self):
+        for n, text in enumerate(("Yes", "yes", "YES"), 1):
+            self.ok("ask", "Case %d?" % n, "--options", "Yes :: upper|yes :: lower")
+            self.ok("answer", str(n), text)
+        self.assertEqual(self.answers(), ["Yes", "yes", "YES"])
+
+    def test_change_several_at_once_and_multi_parts_match_too(self):
+        self.ok("ask", "One?", *YES_NO)
+        self.ok("ask", "Two?", "--multi", "--options", "Red paint :: r|Blue :: b")
+        self.ok("answers", "1", "no.", "2", "red   PAINT|blue!")
+        self.assertEqual(self.answers(), ["No", "Red paint|Blue"])
+        self.ok("answer", "1", "YES", "--change")
+        self.assertEqual(self.answers()[0], "Yes")
+        self.refuses(["answer", "1", "yes.", "--change"], "unchanged")
+
+    def test_auto_stays_exact(self):
+        self.ok("ask", "Go?", "--recommended", "Yes", "--reversible", "yes", *YES_NO)
+        self.refuses(["answers", "--auto", "1", "yes"], "is not Q1's recommended option")
+
+
+class TestDependentLines(Tasks):
+    """An answer that moves a dependent question's state says so."""
+
+    def test_an_answer_names_the_dependents_it_moved(self):
+        self.chain()
+        self.assertEqual(self.ok("answer", "1", "Add a limit"), "Q1 answered\nQ2 now asked\n")
+        self.assertEqual(self.ok("answer", "2", "10"), "Q2 answered\nQ3 not needed now (was open)\n")
+
+    def test_an_answer_that_is_no_label_is_explained(self):
+        self.chain()
+        self.assertEqual(self.ok("answer", "1", "Leave it for now"),
+                         "Q1 answered\nQ2 not needed now (was open)\nQ3 not needed now (was open)\n"
+                         'Q1: "Leave it for now" is none of its labels (Add a limit | Leave it); to pick one: '
+                         'orch answer Q1 "<label>" --change\n')
+        self.assertEqual(self.questions()[0].answer, "Leave it for now")
+        self.assertEqual(self.ok("answer", "1", "Add a limit", "--change"),
+                         'Q1 changed: "Leave it for now" -> "Add a limit"\nQ2 now asked\nQ3 waits on Q2\n')
+
+    def test_a_change_to_no_label_is_explained_and_a_withdrawal_names_them(self):
+        self.chain()
+        self.ok("answer", "1", "Add a limit")
+        self.assertIn('orch answer Q1 "<label>" --change', self.ok("answer", "1", "Something else", "--change"))
+        self.ok("ask", "Other?", *YES_NO)
+        self.ok("ask", "Then?", "--show-if", "Q4=Yes")
+        self.assertEqual(self.ok("answer", "4", "--withdraw"), "Q4 withdrawn\nQ5 not needed now (was open)\n")
+
+    def test_several_answers_list_the_effects_after_their_own_lines(self):
+        self.chain()
+        self.ok("ask", "Other?", *YES_NO)
+        self.ok("ask", "Then?", "--show-if", "Q4=Yes")
+        self.assertEqual(self.ok("answers", "4", "yes", "1", "nope"),
+                         "Q4 answered\nQ1 answered\nQ2 not needed now (was open)\nQ3 not needed now (was open)\n"
+                         'Q5 now asked\nQ1: "nope" is none of its labels (Add a limit | Leave it); to pick one: '
+                         'orch answer Q1 "<label>" --change\n')
+
+    def test_checkpoint_lists_open_questions_that_are_not_needed(self):
+        self.ok("ask", "Limit?", *LIMIT)
+        for n in range(9):
+            self.ok("ask", "More %d?" % n, "--show-if", "Q1=Add a limit")
+        self.ok("ask", "Gone?", *YES_NO)
+        self.ok("ask", "After?", "--show-if", "Q11=Yes")
+        self.ok("answer", "11", "--withdraw")
+        self.ok("answer", "1", "Leave it")
+        lines = [x for x in self.ok("checkpoint").split("\n") if "not needed" in x]
+        self.assertEqual(len(lines), 8, lines)
+        self.assertEqual(lines[0], "  Q2 not needed: Q1 was answered otherwise (blocks all)")
+        self.assertNotIn("not needed", self.ok("checkpoint", "--ask"))
+
+    def test_a_not_needed_question_says_when_its_parent_was_withdrawn(self):
+        self.ok("ask", "Gone?", *YES_NO)
+        self.ok("ask", "After?", "--show-if", "Q1=Yes", "--blocks", "3")
+        self.ok("answer", "1", "--withdraw")
+        self.assertIn("  Q2 not needed: Q1 was withdrawn (blocks 3)\n", self.ok("checkpoint"))
+
+
 def parsed(*blocks):
     """Questions from (status, extra field lines) pairs, numbered from 1."""
     text = "".join("## Q%d — q\n- status: %s\n%s\n" % (n, status, "".join("- %s\n" % f for f in fields))
@@ -459,7 +550,9 @@ class TestChange(Changes):
                          ["Q2 not needed now (was open)", ""])
         self.assertEqual(self.ok("answer", "1", "Add a limit", "--change").split("\n")[1:], ["Q2 now asked", ""])
         self.assertEqual(self.ok("answer", "1", "typed, still no label", "--change").split("\n")[1:],
-                         ["Q2 not needed now (was open)", ""])
+                         ["Q2 not needed now (was open)",
+                          'Q1: "typed, still no label" is none of its labels (Add a limit | Leave it); to pick one: '
+                          'orch answer Q1 "<label>" --change', ""])
 
     def test_a_later_answer_that_stays_shown_is_kept(self):
         self.ok("ask", "Which?", "--options", "a :: a|b :: b|c :: c")
@@ -541,6 +634,29 @@ class TestChangeLists(Changes):
         self.assertEqual(self.changed(), ['changed: Q1 "Add a limit" -> "Leave it" (2026-03-01T13:00Z)',
                                           "  Q2 not needed", "  Q3 not needed"])
 
+    def test_a_voided_question_loses_its_old_changed_line(self):
+        self.answered_chain()
+        self.ok("answer", "2", "10", "--change")
+        self.ok("answer", "1", "Leave it", "--change")
+        self.assertNotIn("changed", self.q(2).fields)
+        with self.at("14:00"):
+            self.ok("checkpoint")
+        with self.at("15:00"):
+            self.ok("answer", "1", "Add a limit", "--change")
+            self.ok("answer", "2", "20")
+        with self.at("15:05"):
+            self.assertEqual([x for x in self.changed() if x.startswith("changed: Q2")], [])
+
+    def test_a_change_back_to_the_same_answer_is_no_change(self):
+        self.answered_chain()
+        with self.at("14:00"):
+            self.ok("checkpoint")
+        with self.at("14:10"):
+            self.ok("answer", "1", "Leave it", "--change")
+            self.ok("answer", "1", "Add a limit", "--change")
+        with self.at("14:20"):
+            self.assertEqual(self.changed(), [])
+
     def test_dependent_lines_give_each_state(self):
         self.ok("ask", "Which?", "--options", "a :: a|b :: b")
         for label in ("kept", "asked again", "open", "gone"):
@@ -572,7 +688,9 @@ class TestChangeLists(Changes):
                          "  … (14 more lines of changes; `orch checkpoint` lists them all)")
         self.assertTrue(lines[-1].startswith("suggested next"), lines[-1])
         self.assertEqual(self.read("journal.jsonl"), before)        # resume journals nothing
-        self.assertEqual(len([x for x in self.ok("checkpoint").split("\n") if x.startswith("  Q")]), 20)
+        out = self.ok("checkpoint")
+        self.assertEqual(len([x for x in out.split("\n") if x.startswith("  Q") and "(blocks" not in x]), 20)
+        self.assertEqual(out.count("not needed: Q1 was answered otherwise (blocks"), 8)
 
 
 OLD_FILE = """# Questions: qs
