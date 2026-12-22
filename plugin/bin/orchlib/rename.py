@@ -1148,7 +1148,9 @@ def survey_chats(s):
             if name != encode(s.old):
                 continue
             cwd = s.old
-        cwds = [cwd]            # a chat keeps the folder it started in; earlier renames say where that is now
+        # a chat keeps the folder it started in, as it was typed then; earlier renames, which record the disk's
+        # spelling, say where that is now
+        cwds = [s.place(cwd), cwd]
         for r in s.records:
             if isinstance(r.get("new"), str):
                 cwds += [swap(c, r["old"], r["new"]) for c in list(cwds) if under(c, r["old"])]

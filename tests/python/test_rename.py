@@ -1399,6 +1399,32 @@ class NameReused(Apply):
         self.applied(self.store, "shop")
         self.assertTrue(os.path.isdir(os.path.join(self.tasks, "shop", "pay")))
 
+    def test_a_first_chat_that_records_the_project_in_other_letters(self):
+        """Claude records the folder as it was called when the chat began; the chat folder has the disk's spelling."""
+        if not os.path.exists(self.projects.replace("Projects", "projects")):
+            self.skipTest("this disk tells upper and lower case apart")
+        chats, big = os.path.join(self.claude, "projects"), os.path.join(self.projects, "Shop")
+        named = lambda *names: sorted(rename.encode(os.path.join(self.projects, n)) for n in names)     # noqa: E731
+        shop = self.project()
+        self.chat(shop, cwd=big)
+        self.chat(os.path.join(shop, "sub"), cwd=os.path.join(big, "sub"))
+        rename.regenerate(rename.survey(shop, "zz"))
+        before = self.state()
+        self.assertNotIn("does not fit", self.applied(shop, "store"))
+        self.assertEqual(sorted(os.listdir(chats)), named("store", "store/sub"))
+        self.assertIn("Nothing left to do.", self.applied(shop, "store"))
+        self.applied(os.path.join(self.projects, "store"), "shop")
+        self.same(before, self.state())
+        # they stay the first one's when a newer project stands at its path, also with the first one's folder gone
+        self.applied(shop, "shop-old")
+        shutil.rmtree(os.path.join(self.projects, "shop-old"))
+        shop = self.second_comes()
+        before = self.state()
+        self.assertNotIn("does not fit", self.applied(shop, "kiosk"))
+        self.assertEqual(sorted(os.listdir(chats)), named("kiosk", "shop-old", "shop-old/sub"))
+        self.applied(os.path.join(self.projects, "kiosk"), "shop")
+        self.same(before, self.state())
+
 
 class Worktrees(Apply):
     """Every worktree git lists is repaired, or skipped and named, or refused when it is somebody else's now."""
