@@ -1107,12 +1107,17 @@ def build_project(task_dir, warn):
 
 # -- search --------------------------------------------------------------------------------------
 
-WORD_RE = re.compile(r"[a-z][a-z0-9-]{2,}")
+WORD_RE = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
 
 
 def words(text):
-    """The words of 3 letters or more, lower case, a plural `s` dropped."""
-    return [w[:-1] if w.endswith("s") and len(w) > 3 else w for w in WORD_RE.findall((text or "").lower())]
+    """The words of 3 letters or more, lower case, a plural `s` dropped; a hyphenated word whole and by its parts."""
+    out = []
+    for word in WORD_RE.findall((text or "").lower()):
+        for w in [word] + (word.split("-") if "-" in word else []):
+            if len(w) > 2 and w[0].isalpha():
+                out.append(w[:-1] if w.endswith("s") and len(w) > 3 else w)
+    return out
 
 
 def rank(docs, query):
@@ -1139,7 +1144,7 @@ def rank(docs, query):
 
 def task_texts(task):
     """(titles, goal-and-summary, decisions-and-findings) of one task, its milestones included."""
-    titles = [task.slug.replace("-", " ")]
+    titles = [task.slug]
     body = [task.request()]
     rest = [f.summary for _, f in task.findings()]
     for label, folder in task.folders():
@@ -1344,7 +1349,9 @@ def current_task(ns):
 def cmd_search(ns):
     spelled = {}                                        # folded word -> as the user typed it
     for typed in re.findall(r"[A-Za-z][A-Za-z0-9-]{2,}", " ".join(ns.words)):
-        spelled.setdefault(words(typed)[0], typed.lower())
+        for raw in [typed] + typed.split("-"):
+            for w in words(raw)[:1]:
+                spelled.setdefault(w, raw.lower())
     query = list(spelled)
     if not query:
         raise OrchError("map search needs a word of 3 letters or more", 1)

@@ -718,6 +718,15 @@ class TestIds(MapBase):
         self.assertIn("- should-fix, not confirmed fixed (m10a F3): lid of m10a-lid",
                       self.ok("map", "show", "tea pot/urn")[0].splitlines())
 
+    def test_a_hyphenated_word_is_found_whole_and_by_its_parts(self):
+        self.task("auto-update", ended=2)
+        self.plan(self.task("spout", ended=3), "Plan: spout", "the windows tray-app and its installer")
+        for query, want in (("auto-update", "teapot/auto-update"), ("update", "teapot/auto-update"),
+                            ("tray-app", "teapot/spout"), ("tray", "teapot/spout")):
+            self.assertEqual(self.found(self.search(query))[:1], [want], query)
+        self.assertIn("matched: auto-update, auto, update", self.search("auto-update"))
+
+
 class TestUsage(MapBase):
     """A small invented record whose numbers are known: the asker had two hint lines, both about src/a.py."""
 
