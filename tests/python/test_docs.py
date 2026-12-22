@@ -1999,6 +1999,28 @@ class TestNudge(Base):
         self.ok(r, "link")
         self.assertEqual(self.line(r), "")
 
+    def test_links_left_dangling_count_as_missing_and_link_repairs_them(self):
+        r = self.adopted("dangle", "CLAUDE.md", "docs/notes.md")
+        agent, own = os.path.join(r, ".agent"), os.path.join(r, "CLAUDE.md")
+
+        def lost():                             # only .agent is gone
+            os.unlink(agent)
+
+        def elsewhere():                        # .agent points at a folder that is not there
+            os.unlink(agent)
+            os.symlink(os.path.join(self.tmp, "old-store", "dangle"), agent)
+
+        def stray():                            # one listed link leads nowhere
+            os.unlink(own)
+            os.symlink("nowhere.md", own)
+
+        for damage, names in ((lost, "CLAUDE.md, docs/notes.md"), (elsewhere, "CLAUDE.md, docs/notes.md"), (stray, "CLAUDE.md \u2014")):
+            damage()
+            self.assertIn("missing here: " + names, self.line(r), damage.__name__)
+            self.ok(r, "link")
+            self.assertEqual(self.line(r), "", damage.__name__)
+            self.assertEqual(slurp(own), "x\n", damage.__name__)
+
     def test_only_one_lost_link_beside_a_live_agent_link(self):
         r = self.adopted("one-lost", *["d%d.md" % n for n in range(7)])
         for n in range(7):

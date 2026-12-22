@@ -467,8 +467,10 @@ def cmd_link(ctx):
             continue
         full = os.path.join(root, p)
         if is_link(full):
-            continue
-        if os.path.exists(full):
+            if os.path.exists(full) or not os.path.lexists(os.path.join(entry, p)):
+                continue
+            remove_link(full)      # leads nowhere while the store has the file: made again
+        elif os.path.exists(full):
             say("%s exists as a real file; not replaced (orch docs adopt it, or remove it)" % p)
             continue
         put_link(root, p)
@@ -1399,10 +1401,12 @@ def _nested_worktree(root):
 
 
 def missing_line(cwd, root):
-    """The line for a checkout that lacks links its store entry lists, or None. A checkout with no .agent link and no
-    entry of its folder's name or recorded path starts no process."""
+    """The line for a checkout that lacks links its store entry lists, or None; a link that leads nowhere counts as
+    lacking. A checkout with no .agent link and no entry of its folder's name or recorded path starts no process."""
     entry = entry_of_root(root)
-    if entry is None:
+    if entry is not None and not os.path.isdir(entry):      # a dangling .agent: the entry `orch docs link` would use
+        entry = os.path.join(docs_store(), os.path.basename(entry.rstrip("/\\")))
+    elif entry is None:
         if os.path.lexists(os.path.join(root, ".agent")):
             return None
         store, mine = docs_store(), path_key(root)
@@ -1416,7 +1420,7 @@ def missing_line(cwd, root):
             return ("%s: agent docs may be missing here: %s. After claiming it, run `%s link` and read the linked files"
                     % (PREFIX, not_ours(entry, cwd, root), docs_cmd(cwd, root)))
     missing = [p for p in links_of(entry) if repo_relative(p) and os.path.lexists(os.path.join(entry, p))
-               and not os.path.lexists(os.path.join(root, p))]
+               and not os.path.exists(os.path.join(root, p))]
     if not missing:
         return None
     more = " (and %d more)" % (len(missing) - NUDGE_NAMES) if len(missing) > NUDGE_NAMES else ""
