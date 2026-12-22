@@ -1288,6 +1288,29 @@ class TestEarlierWork(BriefBase):
         self.assertNotIn("D4 One hasher", section)
         self.assertIn("(kettle F5)", section)          # the dropped one made room
 
+    def size(self, text):
+        return len(("## %s\n\n%s" % (self.TITLE, sec(text, self.TITLE))).encode("utf-8"))
+
+    def test_the_section_is_cut_at_its_byte_limit_decisions_first(self):
+        long = "the lid " + "\u00e9" * 200
+        self.old_task("kettle", [("F%d" % n, long, self.auth) for n in range(1, 5)],
+                      "\n## Decisions\n\n- **D4 One hasher** \u2014 `src/auth.py`. Status: decided\n")
+        _, text = self.brief("implement", "1")
+        with mock.patch.object(brief, "EARLIER_MAX_BYTES", 10 ** 6):
+            _, whole = self.brief("implement", "1")
+        kept, every = self.earlier(text), self.earlier(whole)
+        self.assertEqual(len(every[2:]), 5)                    # 4 bugs, then 1 decision
+        self.assertLessEqual(self.size(text), brief.EARLIER_MAX_BYTES)
+        self.assertEqual(kept, every[:len(kept)])              # cut from the end only
+        self.assertTrue(2 < len(kept) < 6, kept)               # the decision went first, and some bugs
+        self.assertGreater(self.size(text) + len(every[len(kept)].encode("utf-8")) + 1, brief.EARLIER_MAX_BYTES)
+
+    def test_a_short_section_is_not_cut(self):
+        self.old_task("kettle", [("F1", "the lid falls off", self.auth)])
+        _, text = self.brief("implement", "1")
+        with mock.patch.object(brief, "EARLIER_MAX_BYTES", 10 ** 6):
+            self.assertEqual(self.brief("implement", "1")[1], text)
+
     def test_a_review_brief_has_bugs_and_no_decisions(self):
         self.old_task("kettle", [("F1", "the lid falls off", self.repo + "/src/session.py")],
                       "\n## Decisions\n\n- **D4 One store** \u2014 `src/session.py`. Status: decided\n")

@@ -30,6 +30,7 @@ NO_WORKTREE = ("not yet created", "unknown", "removed after merge")
 EXTRA_LIMIT = 1024 * 1024
 PRIOR_LIMIT = 20
 STAT_LIMIT = 200
+EARLIER_MAX_BYTES = 1500        # the whole `Earlier work` section, its heading included
 ANSWER_LINES, ANSWER_Q_WIDTH, ANSWER_A_WIDTH = 40, 160, 300      # the answers a brief carries
 CHECK_CYCLES = 3          # fix-and-check cycles per code review round (SKILL.md, Review loops)
 GUARD_RE = re.compile(r"^(- (?:reviewed sha|round|milestone):)", re.M)
@@ -673,8 +674,8 @@ def mentions(text, item):
 
 
 def earlier_work(c, steps, role, head, elsewhere, decisions):
-    """The section `Earlier work on your files`: what earlier tasks of this project ran into on the steps' `files:`,
-    less what `elsewhere` (the rest of the brief) already says. `head` is the brief's own orch_head (another call would
+    """The section `Earlier work on your files`, at most EARLIER_MAX_BYTES: what earlier tasks of this project ran into on
+    the steps' `files:`, less what `elsewhere` (the rest of the brief) already says. `head` is the brief's own orch_head (another call would
     scan every task again). None when there is nothing, or on any error: a brief is never stopped by it."""
     try:
         repo = c.repo_path if c.repo_path != "unknown" else None
@@ -702,7 +703,12 @@ def earlier_work(c, steps, role, head, elsewhere, decisions):
                  % (head, os.path.basename(repo_dir), role))
         lines = [tm.bug_line(b) for b in bugs]
         lines += ["- %s %s (%s)" % (d["id"], d["title"], d["ref"]) for d in decided]
-        return section("Earlier work on your files", intro + "\n\n" + "\n".join(lines))
+        while lines:                # over the limit, lines go from the end: decisions first, then the last bugs
+            text = section("Earlier work on your files", intro + "\n\n" + "\n".join(lines))
+            if len(text.encode("utf-8", "replace")) <= EARLIER_MAX_BYTES:
+                return text
+            lines.pop()
+        return None
     except Exception as exc:
         warn_stderr("brief: earlier work left out: %s: %s" % (type(exc).__name__, exc))
         return None
