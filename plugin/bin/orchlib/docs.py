@@ -37,12 +37,12 @@ def say(msg):
 
 # -- git plumbing --------------------------------------------------------------------------------
 
-def git(cwd, *args, check=False):
+def git(cwd, *args, check=False, stdin=None, errors="replace"):
     """Run git in cwd with an argument list (never a shell string); returns the CompletedProcess (text)."""
     # No -C when cwd is where we already are: inside a git hook GIT_DIR / GIT_INDEX_FILE can be relative to it.
     pre = ["-C", cwd] if cwd and os.path.abspath(cwd) != os.getcwd() else []
     try:
-        res = subprocess.run(["git"] + pre + list(args), capture_output=True, encoding="utf-8", errors="replace")
+        res = subprocess.run(["git"] + pre + list(args), capture_output=True, encoding="utf-8", errors=errors, input=stdin)
     except OSError as exc:
         raise OrchError("cannot run git: %s" % exc, 1)
     if check and res.returncode != 0:
@@ -575,15 +575,44 @@ def cmd_list(ctx):
     return 0
 
 
+NO_GLOBAL_IGNORE = ("-c", "core.excludesFile=")     # git then reads no global gitignore, neither named nor default
+OS_JUNK = (".ds_store", "thumbs.db")
+UNSAVED_NAMES = 5
+
+
+def saved_when_hidden(rel):
+    """What `orch docs commit` saves of the files the global gitignore hides: Markdown, by its store-relative path.
+    Settings files can hold keys, so no `settings*.json` belongs here, and a saved secret needs a history rewrite."""
+    return rel.lower().endswith(".md")
+
+
+def untracked(store, *config, **kw):
+    """The store's untracked paths, /-separated: with no `ignores` every one, else those `git ls-files` leaves in."""
+    res = git(store, *config, "ls-files", "-z", "--others", *kw.get("ignores", ()), check=True, errors="surrogateescape")
+    return [f for f in res.stdout.split("\0") if f]
+
+
 def cmd_commit(ctx):
     store = docs_store()
     store_init(store)
     git(store, "add", "-A", check=True)
+    hidden = [f for f in untracked(store, *NO_GLOBAL_IGNORE, ignores=("--exclude-standard",)) if saved_when_hidden(f)]
+    if hidden:     # by name, taken literally: the folders' own .gitignore and info/exclude have already had their say
+        res = git(store, *NO_GLOBAL_IGNORE, "--literal-pathspecs", "add", "--pathspec-from-file=-",
+                  "--pathspec-file-nul", stdin="".join(f + "\0" for f in hidden), errors="surrogateescape")
+        if res.returncode != 0:
+            raise OrchError("cannot add the hidden Markdown files: %s" % res.stderr.strip(), 1)
     if git(store, "diff", "--cached", "--quiet").returncode == 0:
         say("store clean")
-        return 0
-    git(store, "commit", "-q", "-m", ctx.message or "update", check=True)
-    print(git(store, "log", "-1", "--oneline").stdout.rstrip("\n"))
+    else:
+        git(store, "commit", "-q", "-m", ctx.message or "update", check=True)
+        print(git(store, "log", "-1", "--oneline").stdout.rstrip("\n"))
+    left = [f for f in untracked(store) if f.rstrip("/").rsplit("/", 1)[-1].lower() not in OS_JUNK]
+    if left:
+        names = ", ".join(f.encode("utf-8", "replace").decode("utf-8") for f in left[:UNSAVED_NAMES])
+        say("%d file%s not saved (git ignores %s; of what your global gitignore hides only *.md is saved): %s%s"
+            % (len(left), "" if len(left) == 1 else "s", "it" if len(left) == 1 else "them", names,
+               ", ..." if len(left) > UNSAVED_NAMES else ""))
     return 0
 
 

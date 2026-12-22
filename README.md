@@ -280,7 +280,8 @@ The plugin's own CLI does the bookkeeping, one call per change:
   could be hurt (`orch project-agents check ask`); the action runs on a clear answer or on your own override, never on a
   reply. While it is on, `orch merge` needs such a check too (`--clash-check <id>`). `orch deps` remembers where a repo pins a dependency and tells you when that memory is stale.
 - **Agent docs out of your repos** (off by default; `orch docs enable`): CLAUDE.md, AGENTS.md, plans and notes live in a
-  private store and are linked into each checkout as `.agent/`, and git hooks keep them out of your commits.
+  private store and are linked into each checkout as `.agent/`, and git hooks keep them out of your commits. `orch docs commit`
+  saves the store's Markdown even where your global gitignore hides it, and names the other files it did not save.
 
 Agents use path-free commands that work out which task they are in by themselves: `orch plan --step 3`,
 `orch diff`, `orch append notes`, `orch write review`, `orch findings`. `orch --help` lists everything.

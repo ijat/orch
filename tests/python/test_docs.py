@@ -595,6 +595,78 @@ def commit(test, repo, rel, text, msg="c", allow=False):
         test.git(repo, "commit", "-q", "-m", msg)
 
 
+class TestCommitHidden(Base):
+    """A global gitignore that hides agent docs, as on a real machine: commit still saves the Markdown and names the rest."""
+
+    def setUp(self):
+        Base.setUp(self)
+        ignore = os.path.join(self.tmp, "gitignore_global")
+        with open(ignore, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(".DS_Store\n**/.claude/settings.local.json\nCLAUDE.md\nCLAUDE.local.md\nAGENTS.md\nGEMINI.md\n/.agent\n.claude/\n")
+        self.git(self.tmp, "config", "--global", "core.excludesFile", ignore.replace("\\", "/"))
+        self.ok(self.repo("hid"), "init")
+        self.entry = os.path.join(self.store, "hid")
+
+    def put(self, rel, text="x\n"):
+        p = os.path.join(self.entry, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+
+    def commit(self):
+        return self.ok(self.tmp, "commit")
+
+    def test_hidden_markdown_is_saved_and_the_rest_named(self):
+        odd = [".claude/skills/a [1] \u00fc.MD"] + ([] if os.name == "nt" else [".claude/:odd.md"])
+        for rel in ["CLAUDE.md", ".claude/settings.json", ".claude/hooks/x.sh", ".claude/.DS_Store", ".claude/Thumbs.db"] + odd:
+            self.put(rel)
+        out = self.commit()
+        tracked = self.git(self.store, "-c", "core.quotePath=false", "ls-files", "-z").split("\0")
+        for rel in ["CLAUDE.md"] + odd:
+            self.assertIn("hid/" + rel, tracked)
+        for rel in (".claude/settings.json", ".claude/hooks/x.sh", ".claude/.DS_Store"):
+            self.assertNotIn("hid/" + rel, tracked)
+        line = [ln for ln in out.split("\n") if "not saved" in ln]
+        self.assertEqual(len(line), 1, out)
+        self.assertIn("2 files not saved", line[0])
+        self.assertIn("hid/.claude/settings.json", line[0])
+        self.assertIn("hid/.claude/hooks/x.sh", line[0])
+        self.assertNotIn("DS_Store", out)
+        self.assertNotIn("Thumbs", out)
+        again = self.commit()
+        self.assertEqual(again.split("\n")[0], "orch docs: store clean")
+        self.assertIn("2 files not saved", again)
+
+    def test_only_five_names_are_printed(self):
+        for n in range(7):
+            self.put(".claude/s%d.sh" % n)
+        out = self.commit()
+        self.assertIn("7 files not saved", out)
+        self.assertEqual(out.count(".sh"), 5, out)
+
+    def test_a_folders_own_ignore_wins_and_a_deleted_hidden_file_is_committed(self):
+        self.put("sub/.gitignore", "private.md\n")
+        self.put("sub/private.md")
+        self.put("CLAUDE.md")
+        out = self.commit()
+        self.assertNotIn("hid/sub/private.md", self.git(self.store, "ls-files"))
+        self.assertIn("1 file not saved", out)
+        self.assertIn("hid/sub/private.md", out)
+        os.unlink(os.path.join(self.entry, "CLAUDE.md"))
+        self.commit()
+        self.assertNotIn("hid/CLAUDE.md", self.git(self.store, "ls-files"))
+
+    def test_a_refusing_hook_fails_the_commit_with_its_message(self):
+        hook = os.path.join(self.store, ".git", "hooks", "pre-commit")
+        with open(hook, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("#!/bin/sh\necho no-thanks >&2\nexit 1\n")
+        os.chmod(hook, 0o755)
+        self.put("CLAUDE.md")
+        rc, out, err = self.docs(self.tmp, "commit")
+        self.assertEqual(rc, 1)
+        self.assertIn("no-thanks", err)
+
+
 class TestCheck(Base):
     def stage(self, repo, rel, text):
         p = os.path.join(repo, rel)
