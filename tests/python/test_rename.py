@@ -1176,6 +1176,141 @@ class WithoutTheLinks(Apply):
         self.works(self.store, [self.outside, self.third], os.path.join(self.data, "docs", "store"))
 
 
+class RelativeLinks(Apply):
+    """Relative links lead where they led, although they, or what they name, stand at another depth afterwards."""
+
+    def make(self, live=None):
+        self.everything(live=live)
+        docs = os.path.join(self.data, "docs")
+        for base in (self.shop, self.inside, self.outside):
+            os.unlink(os.path.join(base, ".agent"))
+            os.symlink(os.path.relpath(os.path.join(docs, "shop"), base), os.path.join(base, ".agent"))
+        self.third = os.path.join(self.shop, "w3")          # leads through the project folder, inside it
+        git(self.shop, "worktree", "add", "-q", self.third)
+        os.symlink("../.agent", os.path.join(self.third, ".agent"))
+        self.fourth = os.path.join(self.tmp, "w4")          # and from outside it
+        git(self.shop, "worktree", "add", "-q", self.fourth)
+        os.symlink("../home/Projects/shop/.agent", os.path.join(self.fourth, ".agent"))
+        write(os.path.join(self.shop, "docs", "a.md"), "a\n")
+        os.symlink("../../Projects/shop/docs", os.path.join(self.claude, "notes", "reldocs"))
+        os.makedirs(os.path.join(self.projects, "far", "off"))
+        self.far = os.path.join(self.projects, "far", "off")
+
+    def lead(self, repo, entry):
+        for base in (repo, os.path.join(repo, ".claude", "worktrees", "w1"), self.outside, os.path.join(repo, "w3"),
+                     self.fourth):
+            link = os.path.join(base, ".agent")
+            self.assertFalse(os.path.isabs(os.readlink(link)))
+            self.assertEqual(os.path.realpath(link), os.path.join(self.data, "docs", entry))
+            self.assertTrue(os.path.isfile(os.path.join(link, "CLAUDE.md")))
+        self.assertEqual(os.readlink(os.path.join(repo, "w3", ".agent")), "../.agent")
+        link = os.path.join(self.claude, "notes", "reldocs")
+        self.assertFalse(os.path.isabs(os.readlink(link)))
+        self.assertEqual(os.path.realpath(link), os.path.join(repo, "docs"))
+
+    def test_there_and_back_with_a_new_and_with_the_same_name(self):
+        for name in ("store", "shop"):
+            with self.subTest(name=name):
+                self.anew(self.make)
+                first, there = self.state(), os.path.join(self.far, name)
+                self.assertIn("Docs link: 5 work", self.applied(self.shop, there))
+                self.lead(there, name)
+                self.assertIn("Nothing left to do.", self.applied(self.shop, there))
+                self.assertIn("Docs link: 5 work", self.applied(there, self.shop))
+                self.lead(self.shop, "shop")
+                self.same(first, self.state())
+
+    def test_moved_by_hand_or_stopped_before_the_links(self):
+        for name in ("store", "shop"):
+            for how in ("by hand", "folder", "worktrees", "undone"):
+                with self.subTest(name=name, how=how):
+                    self.anew(self.make, live=CALLER)
+                    there = os.path.join(self.far, name)
+                    if how == "by hand":
+                        os.rename(self.shop, there)
+                    else:
+                        steps = []
+                        for step in rename.STEPS:
+                            steps.append(step)
+                            if step[0] == (how if how != "undone" else "worktrees"):
+                                break
+                        steps.append(("stop", mock.Mock(side_effect=Stop)))
+                        with mock.patch.object(rename, "STEPS", steps), self.assertRaises(Stop):
+                            self.run_cli(self.shop, there, "--apply")
+                    ends = (there, self.shop) if how == "undone" else (self.shop, there)
+                    self.assertEqual(len(self.survey(*ends).agent_led), 5)      # the ones the check looks at
+                    self.assertIn("Docs link: 5 work", self.applied(*ends))
+                    self.lead(ends[1], os.path.basename(ends[1]))
+
+    def test_stopped_between_the_docs_folder_and_its_links(self):
+        real = {"rename": os.rename, "replace": os.replace}
+        for call in ("rename", "replace"):                  # the docs folder has moved; the first link has changed
+            for back in (False, True):
+                with self.subTest(call=call, back=back):
+                    self.anew(self.make)
+                    first, there = self.state(), os.path.join(self.far, "store")
+
+                    def dies(src, dst):
+                        real[call](src, dst)
+                        if dst.endswith("/.agent") or os.path.dirname(dst) == os.path.join(self.data, "docs"):
+                            raise Stop()
+                    with mock.patch.object(os, call, dies), self.assertRaises(Stop):
+                        self.run_cli(self.shop, there, "--apply")
+                    self.assertTrue(os.path.isdir(os.path.join(self.data, "docs", "store")))
+                    ends = (there, self.shop) if back else (self.shop, there)
+                    self.assertIn("Docs link: 5 work", self.applied(*ends))
+                    self.lead(ends[1], os.path.basename(ends[1]))
+                    if back:
+                        self.same(first, self.state())
+
+    def test_the_check_names_a_link_that_leads_nowhere_now(self):
+        self.make()
+        there = os.path.join(self.far, "shop")
+        steps = [(name, (lambda s: None) if name == "docs" else step) for name, step in rename.STEPS]
+        with mock.patch.object(rename, "STEPS", steps):
+            out = self.applied(self.shop, there, code=3)
+        self.assertIn("Docs link: broken: %s, " % rename.tilde(os.path.join(there, ".agent")), out)
+        self.applied(self.shop, there)
+        self.lead(there, "shop")
+
+    def test_one_that_led_nowhere_before_does_not_fail_the_run(self):
+        for target in ("../gone/shop", "../../../data/docs/gone", "ABS", "THROUGH"):
+            with self.subTest(target=target):
+                self.anew(self.make)
+                link = os.path.join(self.outside, ".agent")
+                os.unlink(link)
+                os.symlink({"ABS": os.path.join(self.data, "docs", "gone"),
+                            "THROUGH": os.path.relpath(os.path.join(self.shop, "gone"), self.outside)}.get(target, target), link)
+                there = os.path.join(self.far, "store")
+                self.assertIn("Docs link: 4 work", self.applied(self.shop, there))
+                self.assertIn("Nothing left to do.", self.applied(self.shop, there))
+
+    def test_projects_in_a_folder_that_moves(self):
+        group = os.path.join(self.projects, "group")
+        cart = self.repo("group", "cart")
+        write(os.path.join(self.data, "docs", "cart", "CLAUDE.md"), "docs\n")
+        os.symlink("../../../../data/docs/cart", os.path.join(cart, ".agent"))
+        os.makedirs(os.path.join(self.home, "far", "off"))
+        there = os.path.join(self.home, "far", "off", "group")
+        self.assertIn("Docs link: 1 work", self.applied(group, there))
+        self.assertTrue(os.path.isfile(os.path.join(there, "cart", ".agent", "CLAUDE.md")))
+        self.applied(there, group)
+        self.assertEqual(os.readlink(os.path.join(cart, ".agent")), "../../../../data/docs/cart")
+
+    def test_a_hook_link_is_listed_only_when_the_move_breaks_it(self):
+        shop = self.project()
+        write(os.path.join(self.projects, "shared", "hook"), "")
+        hooks = os.path.join(shop, ".git", "hooks")
+        os.makedirs(hooks, exist_ok=True)
+        os.symlink("../../githooks/pre-push", os.path.join(hooks, "pre-push"))
+        os.symlink("../../../shared/hook", os.path.join(hooks, "pre-commit"))
+        os.makedirs(os.path.join(self.projects, "far"))
+        self.assertNotIn("(a link)", self.run_cli(shop, "store")[1])
+        out = self.run_cli(shop, os.path.join(self.projects, "far", "shop"))[1]
+        self.assertIn("hooks/pre-commit (a link)", out)
+        self.assertNotIn("pre-push", out)
+
+
 class Cases(Apply):
     def test_renamed_by_hand_with_an_empty_new_task_folder_in_between(self):
         self.everything()

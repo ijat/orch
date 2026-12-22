@@ -465,6 +465,7 @@ class Survey(object):
         self.escaped_old = False    # a file writes the old name's letters as \\uXXXX, which the undo does not
         self.records = []
         self.agent_links = []       # (.agent link, its target, the new target)
+        self.agent_led = set()      # the .agent links, where they stand after the run, that lead somewhere before it
         self.live_ids = frozenset() # every live session, also those elsewhere
         self.live_only = set()      # session records whose only old text a live session writes again
         self.rules = {}             # what the texts are changed with, built before anything moves
@@ -940,25 +941,48 @@ def moved_target(s, target, moved):
     return None
 
 
+def led_to(s, base, target):
+    """(the absolute path that a link in the folder `base` names, whether something is there). A relative target is
+    read from where `base` stands now, then from its place before and after the move: a move by hand and a run that
+    stopped leave the text made for the other place. A docs entry is there under its old or its new name, what lies
+    in the project folder at its old or its new place, and an .agent link when it leads somewhere itself."""
+    def there(path):
+        after = moved_target(s, path, [(s.old, s.new)]) or path
+        if after in s.agent_led or os.path.exists(after):
+            return True
+        folder, name = os.path.split(path)
+        both = name in (s.old_name, s.new_name) and os.path.realpath(folder) == os.path.realpath(docs_store())
+        return any(os.path.exists(os.path.join(folder, n)) for n in ((s.old_name, s.new_name) if both else (name,)))
+
+    places = dict.fromkeys((base, swap(base, s.new, s.old), swap(base, s.old, s.new)))
+    paths = [os.path.normpath(os.path.join(place, target)) for place in places]
+    return next(((path, True) for path in paths if there(path)), (paths[0], False))
+
+
 def survey_agent_links(s):
-    """The .agent links that name the docs entry that moves, or reach theirs through the project folder."""
+    """The .agent links whose text must change to lead where they led: the docs entry or the project folder on the way
+    moves, or a relative link itself stands elsewhere afterwards."""
     store = os.path.realpath(docs_store())
     for base in s.repos + [w["disk"] for w in s.worktrees if not w["missing"]]:
         link = os.path.join(base, ".agent")
         if not is_link(link):
             continue
-        target = readlink(link)
-        full = os.path.normpath(os.path.join(base, target))
+        target = text = readlink(link)
+        full, works = led_to(s, base, target)
+        if works:
+            s.agent_led.add(s.at(link))
+        elif not os.path.isabs(target):
+            continue
         folder, name = os.path.split(full)
         if s.docs and name == s.old_name and os.path.realpath(folder) == store:
-            parent = os.path.dirname(target.rstrip("/\\"))
-            s.agent_links.append((link, target, os.path.join(parent, s.new_name)))
-            continue
-        there = moved_target(s, full, [(s.old, s.new)])
-        if there and not os.path.isabs(target):
-            there = os.path.relpath(there, s.at(base))
-        if there and there != os.path.normpath(target):     # a relative one inside the folder stays right
-            s.agent_links.append((link, target, there))
+            there = os.path.join(folder, s.new_name)
+            text = os.path.join(os.path.dirname(target.rstrip("/\\")), s.new_name)
+        else:
+            there = moved_target(s, full, [(s.old, s.new)]) or full
+        if os.path.normpath(os.path.join(s.at(base), text)) != there:
+            text = there if os.path.isabs(target) else os.path.relpath(there, s.at(base))
+        if text != target:
+            s.agent_links.append((link, target, text))
 
 
 def survey_docs(s):
@@ -1094,11 +1118,10 @@ def survey_home_links(s):
             target = readlink(path)
         except OSError:
             return
-        if not os.path.isabs(target):
-            return
-        there = moved_target(s, target, moved)
+        base = os.path.realpath(os.path.dirname(path))
+        there = moved_target(s, os.path.join(base, target), moved)
         if there:
-            s.home_links.append((path, target, there))
+            s.home_links.append((path, target, there if os.path.isabs(target) else os.path.relpath(there, base)))
 
     for name in listdir(home):
         if name in ("projects", "plugins", "orch-data"):
@@ -1415,8 +1438,11 @@ def survey_yours(s):
         hooks = os.path.join(repo, ".git", "hooks")
         for name in listdir(hooks):
             path = os.path.join(hooks, name)
-            if is_link(path) and under(s.place(readlink(path)), s.old):
-                found.append(tilde(path) + " (a link)")
+            if is_link(path):
+                full = led_to(s, hooks, readlink(path))[0]
+                there = moved_target(s, full, [(s.old, s.new)]) or full
+                if os.path.normpath(os.path.join(s.at(hooks), readlink(path))) != there:
+                    found.append(tilde(path) + " (a link)")
     if found:
         s.yours.append("Change the old path yourself in: %s." % ", ".join(found))
     theirs = other_docs(s)
@@ -1901,12 +1927,10 @@ def check(s, say):
     store, links, dangling = os.path.realpath(docs_store()), 0, []
     for base in [s.at(r) for r in s.repos] + [w["new"] for w in present]:
         link = os.path.join(base, ".agent")
-        if is_link(link) and crosses(link, s.old):          # works through the link there at most
+        if link in s.agent_led and (not os.path.isdir(link) or crosses(link, s.old)):   # or only through the link there
             dangling.append(tilde(link))
-        elif is_link(link) and os.path.dirname(os.path.realpath(link)) == store:
+        elif os.path.isdir(link) and is_link(link) and os.path.dirname(os.path.realpath(link)) == store:
             links += 1
-            if not os.path.isdir(link):
-                dangling.append(tilde(link))
     if s.docs and not real_dir(s.docs[1]):
         dangling.append(tilde(s.docs[1]))
     dangling += [tilde(link) for link, _, target in s.home_links if not is_link(link) or readlink(link) != target]
