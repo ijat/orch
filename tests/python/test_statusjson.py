@@ -1038,7 +1038,7 @@ class TestDriverLive(Base):
     def test_an_unknown_registry_says_nothing(self):
         self.drive("mine", self.SID)
         self.assertEqual(self.live(), {"mine": None})          # no usable entry at all
-        with open(os.path.join(self.claude, "sessions", "7.json"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(self.claude, "sessions", "7.json"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("{broken")
         self.assertEqual(self.live(), {"mine": None})
 
