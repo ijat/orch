@@ -770,14 +770,19 @@ def dying_after(number):
 
 
 class Apply(Base):
-    def everything(self, live=None):
-        """A project with something in every store. `live`: the id of a session that sits in it."""
+    def everything(self, live=None, relative=False):
+        """A project with something in every store. `live`: the id of a session that sits in it. `relative`: git writes
+        its worktrees' paths so."""
         self.shop = self.project(notes="see ~/Projects/shop/src and shop/old, tasks/shop/login\n")
         self.store = os.path.join(self.projects, "store")
         shop = self.shop
         self.inside, self.outside = os.path.join(shop, ".claude", "worktrees", "w1"), os.path.join(self.tmp, "w2")
+        if relative:
+            git(shop, "config", "worktree.useRelativePaths", "true")
         for tree in (self.inside, self.outside):
             git(shop, "worktree", "add", "-q", tree)
+            if relative and os.path.isabs(read(os.path.join(tree, ".git"))[len("gitdir: "):]):
+                self.skipTest("this git has no worktree.useRelativePaths")
             write(os.path.join(tree, "draft.txt"), "not committed\n")
         os.symlink(self.tasks, os.path.join(self.claude, "orchestrations"))
         self.folder("shop-aaaa", "a" * 40)
@@ -1030,6 +1035,143 @@ class Whole(Apply):
     def tearDownAndUp(self):
         self.doCleanups()
         self.setUp()
+
+
+class WithoutTheLinks(Apply):
+    """What a run calls right still is when the links it left for a live session are gone."""
+
+    def links_gone(self, *links):
+        for link in links:
+            self.assertTrue(os.path.islink(link), link)
+        self.session(os.getpid(), OTHER, self.tmp)          # the session that sat in the project has ended
+        code, out, err = self.run_cli("--clean")
+        self.assertEqual((code, out.count("Removed the link"), err), (0, len(links), ""))
+        for link in links:
+            self.assertFalse(os.path.lexists(link), link)
+
+    def works(self, repo, trees, entry):
+        for tree in trees:
+            self.assertIn("?? draft.txt", git(tree, "status", "--porcelain"))
+            self.assertEqual(os.path.realpath(git(tree, "rev-parse", "--path-format=absolute", "--git-common-dir")),
+                             os.path.join(repo, ".git"))
+        self.assertEqual(sorted(git(repo, "worktree", "list", "--porcelain").count("\nworktree " + t) for t in trees),
+                         [1] * len(trees))
+        for base in [repo] + trees:
+            self.assertEqual(os.path.realpath(os.path.join(base, ".agent")), entry)
+            self.assertTrue(os.path.isdir(os.path.join(base, ".agent")))
+        self.assertEqual(os.path.realpath(os.path.join(self.claude, "notes", "memory")),
+                         os.path.join(self.claude, "projects", rename.encode(repo), "memory"))
+        self.assertTrue(os.path.isdir(os.path.join(self.claude, "notes", "memory")))
+        paths = []
+        for project in (os.path.basename(repo), os.path.basename(repo) + "-aaaa"):
+            for task in rename.task_dirs(os.path.join(self.tasks, project)):
+                text = read(os.path.join(task, "status.md"))
+                paths += [rename.status_field(text, field) for field in ("repo", "worktree", "task_dir")]
+        for name in os.listdir(os.path.join(self.data, "sessions")):
+            if name.endswith(".json"):
+                record = json.loads(read(os.path.join(self.data, "sessions", name)))
+                paths += [record[k] for k in ("cwd", "repo", "transcript")]
+        paths.append(json.loads(read(os.path.join(self.data, "project-agents", "pa-00000001.json")))["repo"])
+        paths += json.loads(read(os.path.join(self.data, "deps", "deps.json")))["repos"]
+        paths = [p for p in paths if p != "none"]
+        self.assertGreater(len(paths), 8)
+        self.assertEqual([p for p in paths if not os.path.exists(p)], [])
+
+    def make(self, relative):
+        self.everything(live=CALLER, relative=relative)
+        self.third = os.path.join(self.tmp, "w3")           # its docs link leads through the project folder
+        git(self.shop, "worktree", "add", "-q", self.third)
+        write(os.path.join(self.third, "draft.txt"), "not committed\n")
+        os.symlink(os.path.join(self.shop, ".agent"), os.path.join(self.third, ".agent"))
+        write(os.path.join(self.old_chat, "memory", "a.md"), "kept\n")
+        os.symlink(os.path.join(self.old_chat, "memory"), os.path.join(self.claude, "notes", "memory"))
+
+    def test_all_works_there_and_back_when_the_links_are_gone(self):
+        for relative in (False, True):
+            for back in (False, True):
+                with self.subTest(relative=relative, back=back):
+                    self.doCleanups()
+                    self.setUp()
+                    self.make(relative)
+                    first = self.state()
+                    self.applied(self.shop, "store")
+                    if back:
+                        self.applied(self.store, "shop")            # over the links of the first run
+                        self.links_gone(self.store, self.new_chat)
+                        self.works(self.shop, [self.inside, self.outside, self.third],
+                                   os.path.join(self.data, "docs", "shop"))
+                        registry = "/.claude/sessions/%d.json" % os.getpid()
+                        self.same(*({k: v for k, v in st.items() if not k.endswith(registry)}
+                                    for st in (first, self.state())))
+                        continue
+                    self.assertIn("Nothing left to do.", self.applied(self.shop, "store"))
+                    self.links_gone(self.shop, self.old_chat)
+                    self.works(self.store, [os.path.join(self.store, ".claude", "worktrees", "w1"), self.outside, self.third],
+                               os.path.join(self.data, "docs", "store"))
+                    self.assertIn("Nothing left to do.", self.applied(self.shop, "store"))
+                    self.assertEqual(os.path.isabs(read(os.path.join(self.outside, ".git"))[len("gitdir: "):].strip()),
+                                     not relative)
+
+    def test_the_check_does_not_trust_the_link(self):
+        for skipped, relative, words in (
+                ("worktrees", False, "git cannot use ~/home/Projects/store/.claude/worktrees/w1, ~/w2, ~/w3\n"),
+                ("worktrees", True, "git cannot use ~/w2, ~/w3\n"),    # inside, a relative path moves along
+                ("docs", True, "Docs link: broken: ~/w3/.agent, ")):
+            with self.subTest(skipped=skipped, relative=relative):
+                self.doCleanups()
+                self.setUp()
+                self.make(relative)
+                steps = [(name, (lambda s: None) if name == skipped else step) for name, step in rename.STEPS]
+                with mock.patch.object(rename, "STEPS", steps):
+                    out = self.applied(self.shop, "store", code=3)
+                self.assertIn(words, out.replace("~/", "~/home/").replace(self.tmp, "~"))
+                self.applied(self.shop, "store")            # the link still stands; the same command repairs it
+                self.links_gone(self.shop, self.old_chat)
+                self.works(self.store, [self.outside, self.third], os.path.join(self.data, "docs", "store"))
+
+    def test_a_repository_that_still_names_the_old_folder_is_repaired(self):
+        self.everything(live=CALLER)
+        self.applied(self.shop, "store")
+        names = os.path.join(self.store, ".git", "worktrees", "w1", "gitdir")      # the worktree itself is right
+        write(names, os.path.join(self.shop, ".claude", "worktrees", "w1", ".git") + "\n")
+        self.assertIn("Worktrees: 2 of 2 work", self.applied(self.shop, "store"))
+        self.assertEqual(read(names), os.path.join(self.store, ".claude", "worktrees", "w1", ".git") + "\n")
+
+    def test_stopped_while_the_worktrees_are_repaired(self):
+        real = rename.git_output
+        for number in (1, 2):
+            for back in (False, True):
+                with self.subTest(repair=number, back=back):
+                    self.doCleanups()
+                    self.setUp()
+                    self.make(relative=True)
+                    done = []
+
+                    def dies(repo, *args):
+                        out = real(repo, *args)
+                        done.extend([1] if "repair" in args else [])
+                        if len(done) == number:
+                            raise Stop()
+                        return out
+                    with mock.patch.object(rename, "git_output", dies), self.assertRaises(Stop):
+                        self.run_cli(self.shop, "store", "--apply")
+                    self.assertTrue(os.path.islink(self.shop))      # never away while its session runs
+                    repo, entry = (self.shop, "shop") if back else (self.store, "store")
+                    self.applied(*((self.store, "shop") if back else (self.shop, "store")))
+                    self.session(os.getpid(), OTHER, self.tmp)
+                    self.run_cli("--clean")
+                    self.assertFalse(os.path.islink(self.shop) or os.path.islink(self.store))
+                    self.works(repo, [os.path.join(repo, ".claude", "worktrees", "w1"), self.outside, self.third],
+                               os.path.join(self.data, "docs", entry))
+
+    def test_a_link_someone_else_made_stays_and_nothing_needs_it(self):
+        self.make(relative=True)
+        os.unlink(os.path.join(self.claude, "sessions", "%d.json" % os.getpid()))
+        os.rename(self.shop, self.store)
+        os.symlink(self.store, self.shop)
+        self.assertIn("is still a link to the new folder", self.applied(self.shop, "store"))
+        os.unlink(self.shop)                                # as the output says
+        self.works(self.store, [self.outside, self.third], os.path.join(self.data, "docs", "store"))
 
 
 class Cases(Apply):

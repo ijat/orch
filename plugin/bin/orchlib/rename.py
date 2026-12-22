@@ -111,6 +111,29 @@ def same_file(a, b):
         return False
 
 
+def crosses(path, link):
+    """Resolving `path` goes through `link`, so it ends when the link goes. `realpath` does not tell the way."""
+    here, todo, followed = os.sep, path.split(os.sep)[::-1], 0
+    while todo:
+        part = todo.pop()
+        if part in ("", os.curdir):
+            continue
+        if part == os.pardir:
+            here = os.path.dirname(here)
+            continue
+        here = os.path.join(here, part)
+        if here == link or same_entry(here, link):
+            return True
+        if os.path.islink(here):
+            followed += 1
+            if followed > 40:                       # a loop
+                return False
+            target = os.readlink(here)
+            todo.extend(target.split(os.sep)[::-1])
+            here = os.sep if os.path.isabs(target) else os.path.dirname(here)
+    return False
+
+
 @contextlib.contextmanager
 def clean_git_env():
     """Git's own variables would point every git call here at another repository."""
@@ -497,7 +520,8 @@ class Survey(object):
         return [{"kind": k, "from": a, "to": b} for k, a, b in out]
 
     def broken_worktrees(self):
-        """Worktrees git cannot reach from where the folder stands now, or only through a link at OLD."""
+        """Worktrees git cannot reach once the folder stands at NEW, or only through a link at OLD, which goes one day
+        (git writes both ways down, each absolute or relative)."""
         out = []
         for wt in self.worktrees:
             if wt["missing"]:
@@ -506,9 +530,9 @@ class Survey(object):
             if gitdir is None or not os.path.isdir(gitdir):
                 out.append(wt)
                 continue
-            back = os.path.join(gitdir, read_text(os.path.join(gitdir, "gitdir")).strip())     # git may write it relative
-            if (not same_file(back, os.path.join(wt["disk"], ".git"))
-                    or (self.by_hand and (under(gitdir, self.old) or under(os.path.normpath(back), self.old)))):
+            back = os.path.join(gitdir, read_text(os.path.join(gitdir, "gitdir")).strip())
+            if (not same_file(back, os.path.join(wt["disk"], ".git")) or crosses(gitdir, self.old)
+                    or crosses(back, self.old)):
                 out.append(wt)
         return out
 
@@ -905,6 +929,38 @@ def docs_move_recorded(s, old_entry, new_entry):
                for r in s.recorded() for m in r["moves"])
 
 
+def moved_target(s, target, moved):
+    """Where the absolute `target` of a link is once the folders `moved`, [(old, new)], have moved; None: not in them."""
+    target = os.path.normpath(target)
+    parent, leaf = os.path.split(target)
+    for form in (s.place(target), s.place(os.path.join(os.path.realpath(parent), leaf))):
+        for old, new in moved:
+            if under(form, old):
+                return swap(form, old, new)
+    return None
+
+
+def survey_agent_links(s):
+    """The .agent links that name the docs entry that moves, or reach theirs through the project folder."""
+    store = os.path.realpath(docs_store())
+    for base in s.repos + [w["disk"] for w in s.worktrees if not w["missing"]]:
+        link = os.path.join(base, ".agent")
+        if not is_link(link):
+            continue
+        target = readlink(link)
+        full = os.path.normpath(os.path.join(base, target))
+        folder, name = os.path.split(full)
+        if s.docs and name == s.old_name and os.path.realpath(folder) == store:
+            parent = os.path.dirname(target.rstrip("/\\"))
+            s.agent_links.append((link, target, os.path.join(parent, s.new_name)))
+            continue
+        there = moved_target(s, full, [(s.old, s.new)])
+        if there and not os.path.isabs(target):
+            there = os.path.relpath(there, s.at(base))
+        if there and there != os.path.normpath(target):     # a relative one inside the folder stays right
+            s.agent_links.append((link, target, there))
+
+
 def survey_docs(s):
     store = docs_store()
     entries = []
@@ -943,16 +999,7 @@ def survey_docs(s):
         if how not in ("new", "foreign"):
             entries.append(os.path.join(store, name))
     s.docs_entries = [e for e in dict.fromkeys(entries) if real_dir(e)]
-    if s.docs:
-        for base in s.repos + [w["disk"] for w in s.worktrees if not w["missing"]]:
-            link = os.path.join(base, ".agent")
-            if not is_link(link):
-                continue
-            target = readlink(link)
-            folder, name = os.path.split(os.path.normpath(os.path.join(base, target)))
-            if name == s.old_name and os.path.realpath(folder) == os.path.realpath(store):
-                parent = os.path.dirname(target.rstrip("/\\"))
-                s.agent_links.append((link, target, os.path.join(parent, s.new_name)))
+    survey_agent_links(s)
 
 
 def chat_name(s, folder_name, cwds):
@@ -1039,6 +1086,8 @@ def survey_chats(s):
 
 def survey_home_links(s):
     home = claude_home()
+    moved = [(s.old, s.new)] + [(a, b) for a, b, merge, _ in s.chats if not merge]
+    moved += [(a, b) for a, b in s.done_chats if not real_dir(a)]
 
     def look(path):
         try:
@@ -1047,12 +1096,9 @@ def survey_home_links(s):
             return
         if not os.path.isabs(target):
             return
-        target = os.path.normpath(target)
-        parent, leaf = os.path.split(target)
-        for form in (target, os.path.join(os.path.realpath(parent), leaf)):
-            if under(s.place(form), s.old):
-                s.home_links.append((path, readlink(path), swap(s.place(form), s.old, s.new)))
-                return
+        there = moved_target(s, target, moved)
+        if there:
+            s.home_links.append((path, target, there))
 
     for name in listdir(home):
         if name in ("projects", "plugins", "orch-data"):
@@ -1430,9 +1476,9 @@ def survey(old_arg, new_arg, keep_sessions=False, want_lines=False):
             check_same_project(s)
         survey_docs(s)
         survey_chats(s)
-        survey_home_links(s)
         survey_checkins(s)
         survey_sessions(s, keep_sessions)
+        survey_home_links(s)                                # it needs the chat folders that do move
         survey_texts(s, want_lines)
         survey_yours(s)
     return s
@@ -1475,7 +1521,8 @@ def report(s, old_arg, new_arg, out, applied=False, keep_sessions=False):
                                                 " (entries it lacks are added)" if merge else ""))
     for folder, why in s.left_chats:
         say("Claude chat folder left, %s: %s" % (why, os.path.basename(folder)))
-    for link, _, target in s.home_links:
+    through = [k for k in s.agent_links if not (s.docs and os.path.basename(k[2]) == s.new_name)]
+    for link, _, target in through + s.home_links:
         say("Link re-pointed: %s -> %s" % (tilde(link), tilde(target)))
     for path, target, ids in s.keep_links:
         say("A link stays at %s while session %s runs." % (tilde(path), ", ".join(i[:8] for i in ids)))
@@ -1601,16 +1648,19 @@ def repair_worktrees(s):
         if not wt["missing"]:
             by_repo.setdefault(s.at(wt["repo"]), []).append(wt["new"])
     for repo, paths in sorted(by_repo.items()):
-        git_output(repo, "worktree", "repair", *paths)      # it answers 0 also when it repaired nothing; check() judges
+        # A relative path that a link at OLD still makes good is no error to git, and stays. In the other form every
+        # path is rewritten; the second call then writes them as the repository is set. Both answer 0 also when they
+        # repaired nothing; check() judges.
+        for form in (("-c", "worktree.useRelativePaths=false"), ()):
+            git_output(repo, *form, "worktree", "repair", *paths)
 
 
 def move_docs(s):
-    if s.docs is None:
-        return
-    old_entry, new_entry, done = s.docs
-    if not done:
-        os.rename(old_entry, new_entry)
-    s.docs_entries = [new_entry if e == old_entry else e for e in s.docs_entries]
+    if s.docs:
+        old_entry, new_entry, done = s.docs
+        if not done:
+            os.rename(old_entry, new_entry)
+        s.docs_entries = [new_entry if e == old_entry else e for e in s.docs_entries]
     for base in s.repos + [w["old"] for w in s.worktrees if not w["missing"]]:
         fresh = os.path.join(s.at(base), ".agent" + FRESH)
         if is_link(fresh):                      # from a run that stopped in repoint(); this one may not point it anew
@@ -1851,7 +1901,9 @@ def check(s, say):
     store, links, dangling = os.path.realpath(docs_store()), 0, []
     for base in [s.at(r) for r in s.repos] + [w["new"] for w in present]:
         link = os.path.join(base, ".agent")
-        if is_link(link) and os.path.dirname(os.path.realpath(link)) == store:
+        if is_link(link) and crosses(link, s.old):          # works through the link there at most
+            dangling.append(tilde(link))
+        elif is_link(link) and os.path.dirname(os.path.realpath(link)) == store:
             links += 1
             if not os.path.isdir(link):
                 dangling.append(tilde(link))
