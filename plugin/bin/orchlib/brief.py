@@ -453,7 +453,7 @@ def revision_parts(plan, keys, ids):
                     sup.append("%s supersedes this step or part of it: this revision wins.\n\n%s" % (head, block))
                 else:
                     parts.append("#" + block)
-            elif re.search(r"decision", sub.title, re.I):
+            elif pl.DECISION_HEAD_RE.match(sub.title) or re.search(r"decision", sub.title, re.I):
                 parts.append("#" + block)
             else:
                 kept = pl.filter_region(plan, sub.start + 1, sub.end, keys)

@@ -41,7 +41,9 @@ def step_text(plan, sid):
     if step is None:
         raise OrchError("unknown step %r (plan steps: %s)" % (sid, ", ".join(plan.ids()) or "none"), 1)
     sup, _ = brief.revision_parts(plan, pl.Keys([sid], []), [sid])
-    return "\n\n".join(sup + [step.text()])
+    more = ["Revision %d amends this step:\n\n%s" % (n, s.text()) for n, s in plan.amendments(sid)
+            if not brief.SUPERSEDE_RE.search(s.heading)]      # a superseding one is already in `sup`
+    return "\n\n".join(sup + [step.text()] + more)
 
 
 def section_text(plan, name):
@@ -58,7 +60,9 @@ def decision_scopes(plan):
     scopes = [(plan.lines[s.start].rstrip(), s.start + 1, s.end) for s in plan.decision_sections()]
     for rev in plan.revisions():
         for sub in rev.subs:
-            if re.search(r"decision", sub.title, re.I):
+            if pl.DECISION_HEAD_RE.match(sub.title):      # the heading is the entry itself
+                scopes.append((plan.lines[rev.start].rstrip(), sub.start, sub.end))
+            elif re.search(r"decision", sub.title, re.I):
                 label = "%s / %s" % (plan.lines[rev.start].rstrip(), plan.lines[sub.start].rstrip())
                 scopes.append((label, sub.start + 1, sub.end))
     return sorted(scopes, key=lambda sc: sc[1])

@@ -778,6 +778,27 @@ class TestDirectorAndLegacyAndLite(BriefBase):
         self.assertIn("- plan: %s" % other, text)
 
 
+class TestSuffixedRevisionBlocks(BriefBase):
+    ADD = ("\n## Revision 9 — later\n\n### D4 — A choice\nTake the second way.\n\n"
+           "### Step 10 (R9 amendment)\n\n- do: also tag it.\n- done when: tagged.\n\n"
+           "## Revision 10\n\n### Step 10 (R10, supersedes part)\n\n- contract: the newest line.\n")
+
+    def test_amendments_and_a_revision_decision_reach_the_brief(self):
+        self.put_plan(self.plan_text.rstrip("\n") + "\n" + self.ADD)
+        _, text = self.brief("implement", "10")
+        steps, rev = sec(text, "Your steps"), sec(text, "Revisions that touch your steps")
+        self.assertIn("### Step 10 — Release notes", steps)
+        self.assertIn("#### Step 10 (R9 amendment)", rev)
+        self.assertIn("also tag it.", rev)
+        self.assertIn("#### D4 — A choice", rev)
+        self.assertIn("Take the second way.", rev)
+        self.assertIn("the newest line.", steps)
+        self.assertLess(steps.index("the newest line."), steps.index("### Step 10 — Release notes"))
+        _, other = self.brief("implement", "1")
+        self.assertIn("Take the second way.", sec(other, "Revisions that touch your steps"))
+        self.assertNotIn("also tag it.", other)
+
+
 class TestRevisionIntroducedStep(BriefBase):
     NEW = ("\n### Step 11 — Post-release check (new; runs after step 10)\n\n- size: S\n- files: @R@/CHANGELOG.md\n"
            "- depends: 10\n- do: look at the release.\n- contract: one line in the log.\n- done when: it is in the log.\n")

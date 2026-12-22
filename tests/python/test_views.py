@@ -175,6 +175,28 @@ class TestPlanBlocks(PlanBase):
         self.assertTrue(os.path.exists(os.path.join(d, "plan.md")))
 
 
+class TestSuffixedBlocks(PlanBase):
+    PLAN = ("# Plan\n\n## Summary\n\nx\n\n## Steps\n\n### Step 1 — one\n\n- do: base\n- done when: d\n\n"
+            "## Revision 1 — today\n\n### D4 — A choice\nTake the second way.\n\n### Step 1 (R1 amendment)\n\n- do: and also this\n\n"
+            "## Revision 2\n\n### Step 1 (R2, supersedes part of step 1)\n\n- contract: newer\n")
+
+    def test_step_prints_the_amendments_and_the_superseding_block_first(self):
+        self.task_with_plan(self.PLAN)
+        rc, out, err = self.plan_cmd("--step", "1")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("and also this", out)
+        self.assertEqual(out.count("and also this"), 1)
+        self.assertEqual(out.count("newer"), 1)
+        self.assertLess(out.index("newer"), out.index("- do: base"))
+        self.assertLess(out.index("- do: base"), out.index("and also this"))
+
+    def test_a_decision_heading_directly_under_a_revision_is_found(self):
+        self.task_with_plan(self.PLAN)
+        rc, out, err = self.plan_cmd("--decision", "D4")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "## Revision 1 — today\n### D4 — A choice\nTake the second way.\n")
+
+
 class TestDiff(GitBase):
     """A repo with main, the task branch orch/add-login (feature.txt from setup_task, then a.py and b.py), and a plan
     whose steps name a.py (step 1), b.py (step 2), /etc/hosts (step 3) and an untouched c.py (step 4)."""
