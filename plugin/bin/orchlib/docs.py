@@ -278,6 +278,12 @@ def links_of(entry):
     return [ln for ln in (read_text(os.path.join(entry, ".links")) or "").split("\n") if ln]
 
 
+def repo_relative(p):
+    """False for a .links line that could lead outside the checkout."""
+    parts = p.split("/")
+    return not (os.path.isabs(p) or ".." in parts or "" in parts)
+
+
 def add_link_entry(entry, p):
     path = os.path.join(entry, ".links")
     text = read_text(path) or ""
@@ -456,8 +462,7 @@ def cmd_link(ctx):
     point_agent_link(root, entry)
     exclude_local(ctx.cwd, ".agent")
     for p in links_of(entry):
-        parts = p.split("/")
-        if os.path.isabs(p) or ".." in parts or "" in parts:
+        if not repo_relative(p):
             say("%s in .links is not a repo-relative path, skipped" % p)
             continue
         full = os.path.join(root, p)
@@ -1231,8 +1236,11 @@ def step(ctx, text):
 
 def block_step(ctx, value):
     """Re-render the managed CLAUDE.md block, printing what install-instructions prints; a refusal (hand-written rules,
-    damaged markers) is reported, not fatal. Returns True when the file changed (or would)."""
+    damaged markers) is reported, not fatal. Returns True when the file changed (or would). Without --file, a global
+    CLAUDE.md that has no block in `inject` mode is not touched."""
     from . import instructions
+    if not ctx.claude_md and instructions.left_to_user():
+        return False
     ns = types.SimpleNamespace(file=ctx.claude_md, uninstall=False, replace_existing=False, dry_run=ctx.dry_run,
                                overrides={"agent_docs": value})
     buf = io.StringIO()
@@ -1365,6 +1373,7 @@ def cmd_disable(ctx):
 
 # -- session nudge -------------------------------------------------------------------------------
 
+NUDGE_NAMES = 5
 NUDGE_CANDIDATES = ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "GEMINI.md", "STATE.md", "DECISIONS.md", "HANDOFF.md",
                     "docs/STATE.md", "docs/DECISIONS.md")
 
@@ -1389,17 +1398,34 @@ def _nested_worktree(root):
         return False
 
 
-def session_nudge(cwd):
-    """The one SessionStart context line naming agent docs that are real files in this repo (not links into the private
-    store), or None. Reads and stats only: it never moves or creates anything. The common no-hit path starts no process."""
-    root = os.path.abspath(cwd)
-    while not os.path.exists(os.path.join(root, ".git")):
-        parent = os.path.dirname(root)
-        if parent == root:
+def missing_line(cwd, root):
+    """The line for a checkout that lacks links its store entry lists, or None. A checkout with no .agent link and no
+    entry of its folder's name or recorded path starts no process."""
+    entry = entry_of_root(root)
+    if entry is None:
+        if os.path.lexists(os.path.join(root, ".agent")):
             return None
-        root = parent
-    if _nested_worktree(root):
+        store, mine = docs_store(), path_key(root)
+        homes = (entry_home(os.path.join(store, n)) for n in (os.listdir(store) if os.path.isdir(store) else []))
+        if not (os.path.isdir(os.path.join(store, os.path.basename(root)))
+                or any(at and path_key(at) == mine for at in homes)):
+            return None
+        name, how = resolve_entry(root, store)
+        entry = os.path.join(store, name)
+        if how == "foreign":
+            return ("%s: agent docs may be missing here: %s. After claiming it, run `%s link` and read the linked files"
+                    % (PREFIX, not_ours(entry, cwd, root), docs_cmd(cwd, root)))
+    missing = [p for p in links_of(entry) if repo_relative(p) and os.path.lexists(os.path.join(entry, p))
+               and not os.path.lexists(os.path.join(root, p))]
+    if not missing:
         return None
+    more = " (and %d more)" % (len(missing) - NUDGE_NAMES) if len(missing) > NUDGE_NAMES else ""
+    return ("%s: agent docs of this repo are missing here: %s%s \u2014 restore them: %s link \u2014 then read them, "
+            "they were not loaded" % (PREFIX, ", ".join(missing[:NUDGE_NAMES]), more, docs_cmd(cwd, root)))
+
+
+def real_files_line(cwd, root):
+    """The line naming agent docs that are real files here, or None."""
     hits = []
     for rel in NUDGE_CANDIDATES:
         try:
@@ -1409,11 +1435,28 @@ def session_nudge(cwd):
             pass
     if not hits:
         return None
-    if git(root, "config", "--bool", "agentdocs.allow").stdout.strip() == "true":
-        return None
     tracked = bool(git(root, "ls-files", "-z", "--", *hits).stdout.strip("\0"))
-    return "%s: agent docs here are not in the private store: %s \u2014 move them: orch docs adopt %s%s" % (
-        PREFIX, ", ".join(hits), " ".join(hits), " (tracked: commit the removal afterwards)" if tracked else "")
+    return "%s: agent docs here are not in the private store: %s \u2014 move them: %s adopt %s%s" % (
+        PREFIX, ", ".join(hits), docs_cmd(cwd, root), " ".join(hits),
+        " (tracked: commit the removal afterwards)" if tracked else "")
+
+
+def session_nudge(cwd):
+    """The SessionStart context lines about this checkout's agent docs, or None: docs that are real files here (not links
+    into the private store), and links the store entry lists that are gone. Reads and stats only: it never moves or
+    creates anything. The common no-hit path starts no process."""
+    root = os.path.abspath(cwd)
+    while not os.path.exists(os.path.join(root, ".git")):
+        parent = os.path.dirname(root)
+        if parent == root:
+            return None
+        root = parent
+    if _nested_worktree(root):
+        return None
+    lines = [ln for ln in (real_files_line(cwd, root), missing_line(cwd, root)) if ln]
+    if not lines or git(root, "config", "--bool", "agentdocs.allow").stdout.strip() == "true":
+        return None
+    return "\n".join(lines)
 
 
 VERBS = {

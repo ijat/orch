@@ -55,8 +55,9 @@ if sys.argv[1:2] == ["session-start"]:  # SessionStart hook (orch-session-start.
         sys.stderr.write("orch session-start: pointer not updated: %s\n" % exc)
         rc = 3
     # stdout is one JSON object or nothing: the hook's additionalContext, made of orch's instruction block (setting
-    # `instructions` = inject, and no block in the global CLAUDE.md) and, with agent_docs on, the one line that names agent
-    # docs still real files here. Each part is its own try: a failing one changes neither the other nor the exit code.
+    # `instructions` = inject, and no block in the global CLAUDE.md) and, with agent_docs on, the lines that name agent
+    # docs still real files here or links that are gone. Each part is its own try: a failing one changes neither the other
+    # nor the exit code.
     context = []
     try:
         from orchlib import instructions  # noqa: E402

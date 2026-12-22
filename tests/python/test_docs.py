@@ -1813,6 +1813,55 @@ class TestEnable(Base):
         self.assertEqual(self.cmd("disable")[0], 0)
         self.assertEqual(self.setting(), "off")
 
+    def global_file(self, text=None):
+        path = os.path.join(self.env["HOME"], ".claude", "CLAUDE.md")
+        if text is not None:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(text)
+        return path
+
+    def mode(self, instructions):
+        with open(self.settings_file, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump({"instructions": instructions}, fh)
+
+    def injected(self):
+        res = self.sh(self.tmp, sys.executable, LAUNCHER, "session-start", os.path.join(self.tmp, "plugin-root"))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return res.stdout
+
+    def test_in_inject_mode_the_global_file_is_left_alone(self):
+        path = self.global_file("# Mine\n")
+        for argv in (["enable", "--dry-run"], ["enable"], ["disable"]):
+            rc, out, err = self.docs(None, *argv)
+            self.assertEqual(rc, 0, err)
+            self.assertNotIn("CLAUDE.md", out, argv)
+            self.assertEqual(slurp(path), "# Mine\n", argv)
+            self.assertEqual(os.listdir(os.path.dirname(path)), ["CLAUDE.md"], argv)
+            if argv == ["enable"]:
+                self.assertIn("Agent docs stay out of repos", self.injected())
+
+    def test_in_inject_mode_no_global_file_is_created(self):
+        self.assertEqual(self.docs(None, "enable")[0], 0)
+        self.assertFalse(os.path.exists(self.global_file()))
+
+    def test_a_block_already_there_or_the_file_setting_is_still_written(self):
+        path = self.global_file("# Mine\n")
+        self.mode("file")
+        self.assertEqual(self.docs(None, "enable")[0], 0)
+        self.assertIn("Agent docs stay out of repos", slurp(path))
+        self.mode("inject")                       # the block is in the file now: it is kept current
+        self.assertEqual(self.docs(None, "disable")[0], 0)
+        self.assertIn("orch:begin", slurp(path))
+        self.assertNotIn("Agent docs stay out of repos", slurp(path))
+
+    def test_damaged_markers_are_still_reported_in_inject_mode(self):
+        path = self.global_file("<!-- orch:begin (x) -->\nrules\n")
+        rc, out, err = self.docs(None, "enable")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("CLAUDE.md block not updated", out)
+        self.assertEqual(slurp(path), "<!-- orch:begin (x) -->\nrules\n")
+
     def test_enabled_hooks_block_a_commit_and_disabled_ones_do_not(self):
         r = self.repo("sw")
         self.assertEqual(self.cmd("enable")[0], 0)
@@ -1881,7 +1930,7 @@ class TestNudge(Base):
         self.assertEqual(out, "orch docs: agent docs here are not in the private store: CLAUDE.md, docs/STATE.md "
                               "\u2014 move them: orch docs adopt CLAUDE.md docs/STATE.md\n")
         sub = os.path.join(r, "src")
-        self.assertEqual(self.line(sub), out)       # found from a subdirectory
+        self.assertEqual(self.line(sub), out.replace("orch docs adopt", "orch docs -C %s adopt" % shlex.quote(r)))   # found from a subdirectory
         self.assertEqual(self.sh(r, "git", "status", "--short").stdout.count("??"), 3)   # nothing was moved or created
 
     def test_tracked_hits_add_the_commit_note(self):
@@ -1920,6 +1969,110 @@ class TestNudge(Base):
         with open(os.path.join(plain, "CLAUDE.md"), "w", encoding="utf-8", newline="\n") as fh:
             fh.write("x\n")
         self.assertEqual(self.line(plain), "")
+
+    # -- links that should be there and are not ---------------------------------------------------------------
+
+    def write(self, root, rel, text="x\n"):
+        p = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+
+    def adopted(self, name, *rels, **kw):
+        r = self.repo(name, **kw)
+        for rel in rels:
+            self.write(r, rel)
+        self.ok(r, "adopt", *rels)
+        self.switch("on")
+        self.assertEqual(self.line(r), "")
+        return r
+
+    def test_links_removed_by_git_clean_are_named(self):
+        r = self.adopted("gone", "CLAUDE.md", "docs/notes.md")
+        self.git(r, "clean", "-qfdx")
+        text = self.line(r)
+        self.assertIn("CLAUDE.md, docs/notes.md", text)
+        self.assertIn("orch docs link", text)
+        self.assertNotIn(" -C ", text)
+        self.assertIn("read them", text)
+        self.assertEqual(sorted(os.listdir(r)), [".git", "README.md"])      # read-only
+        self.ok(r, "link")
+        self.assertEqual(self.line(r), "")
+
+    def test_only_one_lost_link_beside_a_live_agent_link(self):
+        r = self.adopted("one-lost", *["d%d.md" % n for n in range(7)])
+        for n in range(7):
+            os.unlink(os.path.join(r, "d%d.md" % n))
+        text = self.line(r)
+        self.assertIn("d4.md (and 2 more)", text)
+        self.assertNotIn("d5.md", text)
+
+    def test_a_branch_that_tracks_the_file_and_back_leaves_it_named(self):
+        r = self.repo("br")
+        self.git(r, "checkout", "-q", "-b", "old")
+        self.write(r, "CLAUDE.md", "tracked\n")
+        self.git(r, "add", "CLAUDE.md")
+        self.git(r, "commit", "-q", "-m", "tracked", outside=True)
+        self.git(r, "checkout", "-q", "main")
+        self.write(r, "CLAUDE.md", "mine\n")
+        self.ok(r, "adopt", "CLAUDE.md")
+        self.switch("on")
+        self.git(r, "checkout", "-q", "old", outside=True)
+        self.git(r, "checkout", "-q", "main", outside=True)
+        self.assertIn("missing here: CLAUDE.md", self.line(r))
+
+    def test_after_merging_a_worktree_that_did_the_adopt(self):
+        r = self.repo("merged", files={"CLAUDE.md": "rules\n"})
+        wt = os.path.join(self.tmp, "merged-wt")
+        self.git(r, "worktree", "add", "-q", "-b", "w", wt)
+        self.ok(wt, "adopt", "CLAUDE.md")
+        self.git(wt, "commit", "-q", "-m", "untrack", outside=True)
+        self.git(r, "merge", "-q", "--no-ff", "-m", "m", "w", outside=True)
+        self.assertFalse(os.path.lexists(os.path.join(r, ".agent")))
+        self.switch("on")
+        self.assertIn("missing here: CLAUDE.md", self.line(r))
+
+    def test_both_lines_and_a_subfolder_start_carry_the_root(self):
+        r = self.adopted("both", "CLAUDE.md")
+        os.unlink(os.path.join(r, "CLAUDE.md"))
+        self.write(r, "AGENTS.md")
+        os.makedirs(os.path.join(r, "src"))
+        text = self.line(r)
+        self.assertIn("orch docs adopt AGENTS.md", text)
+        self.assertIn("orch docs link", text)
+        self.assertNotIn(" -C ", text)
+        text = self.line(os.path.join(r, "src"))
+        self.assertIn("orch docs -C %s adopt AGENTS.md" % shlex.quote(r), text)
+        self.assertIn("orch docs -C %s link" % shlex.quote(r), text)
+
+    def test_a_real_file_is_not_missing_and_the_exempt_and_nested_are_silent(self):
+        r = self.adopted("quiet", "CLAUDE.md")
+        os.unlink(os.path.join(r, "CLAUDE.md"))
+        self.write(r, "CLAUDE.md")
+        self.assertNotIn("missing", self.line(r))
+        os.unlink(os.path.join(r, "CLAUDE.md"))
+        nested = os.path.join(r, ".claude", "worktrees", "wt")
+        self.git(r, "worktree", "add", "-q", "-b", "wt", nested)
+        self.assertEqual(self.line(nested), "")
+        self.git(r, "config", "--bool", "agentdocs.allow", "true")
+        self.assertEqual(self.line(r), "")
+
+    def test_a_namesake_entry_gets_the_claim_command(self):
+        self.adopted("work/api", "CLAUDE.md", origin="git@example.com:work/api.git")
+        b = self.repo("client/api")
+        text = self.line(b)
+        self.assertIn("belongs to git@example.com:work/api.git", text)
+        self.assertIn("orch docs init --name api", text)
+        self.assertFalse(os.path.lexists(os.path.join(b, ".agent")))
+
+    def test_a_folder_with_no_link_and_no_entry_starts_no_process(self):
+        healthy = self.adopted("healthy", "CLAUDE.md")
+        stranger = self.repo("stranger")
+        os.makedirs(os.path.join(self.tmp, "plain"))
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(docs.subprocess, "run", side_effect=AssertionError("a process")):
+            for d in (healthy, stranger, os.path.join(self.tmp, "plain")):
+                self.assertIsNone(docs.session_nudge(d))
 
     def run_branch(self, **patches):
         """Run the launcher's session-start branch in this process; returns (exit code, stdout)."""
