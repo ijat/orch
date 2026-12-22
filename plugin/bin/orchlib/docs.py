@@ -4,6 +4,7 @@ The store (paths.docs_store()) is a local git repo with one directory per repo:
   <store>/<name>/            the repo's private files, at their repo-relative paths
   <store>/<name>/.links      paths symlinked into the checkout (one per line)
   <store>/<name>/.origin     the repo's origin URL when it was registered
+  <store>/<name>/.home       the main checkout's path, so a repo without an origin is told from a namesake (resolve_entry)
 In the checkout `.agent` points at <store>/<name> and each path in .links is a symlink into `.agent/`.
 The layout and the agentdocs.* git-config keys are the ones the older shell tool used, so existing entries keep working.
 Commands here work whatever the `agent_docs` setting says: it only gates orch's automatic behaviour, not these verbs.
@@ -12,6 +13,7 @@ import ast
 import contextlib
 import io
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -62,8 +64,23 @@ def common_dir(cwd):
     return native(res.stdout.strip())
 
 
+def main_and_home(cwd):
+    """(the main checkout, the path an entry records in .home for it). A submodule's main checkout is its own folder,
+    which core.worktree in its git dir names. A bare repo has none: the folder around it stands in, and the git dir itself
+    is recorded, so two bare repos side by side stay apart."""
+    common = common_dir(cwd)
+    around = os.path.dirname(common)
+    if os.path.basename(common) == ".git":
+        return around, around
+    tree = git(None, "config", "--file", os.path.join(common, "config"), "core.worktree").stdout.strip()
+    if tree:
+        top = native(os.path.normpath(os.path.join(common, tree)))
+        return top, top
+    return around, common
+
+
 def main_checkout(cwd):
-    return os.path.dirname(common_dir(cwd))
+    return main_and_home(cwd)[0]
 
 
 def origin_url(cwd):
@@ -120,21 +137,90 @@ def read_text(path):
         return None
 
 
-def repo_name(cwd, store):
-    """The repo's store name: from an existing .agent link (this checkout, then the main one), else the store entry
-    whose .origin matches this repo's origin, else the main checkout's basename."""
+def first_line(path):
+    return (read_text(path) or "").split("\n")[0].strip()
+
+
+def entry_origin(entry):
+    return first_line(os.path.join(entry, ".origin"))
+
+
+def entry_home(entry):
+    return first_line(os.path.join(entry, ".home"))
+
+
+def path_key(path):
+    return os.path.normcase(os.path.realpath(path))
+
+
+def differ(entry_url, repo_url):
+    """True when both remotes are known and name different repositories."""
+    return bool(entry_url and repo_url) and norm_url(entry_url) != norm_url(repo_url)
+
+
+def resolve_entry(cwd, store):
+    """(name, how): the store entry of this checkout and what says so. `link`: the .agent link (this checkout, then the
+    main one). `origin`: an equal origin. `home`: the entry records the main checkout. `name`: the folder name, and
+    neither side knows anything else. `new`: no entry has that name. `foreign`: one has, and it is another repo's."""
     root = repo_root(cwd)
-    for base in (root, main_checkout(cwd)):
+    main, home = main_and_home(cwd)
+    for base in (root, main):
         link = os.path.join(base, ".agent")
         if is_link(link):
-            return os.path.basename(readlink(link).rstrip("/\\"))
-    origin = norm_url(origin_url(cwd))
-    if origin and os.path.isdir(store):
-        for entry in sorted(os.listdir(store)):
-            text = read_text(os.path.join(store, entry, ".origin"))
-            if text is not None and norm_url(text.rstrip("\n")) == origin:
-                return entry
-    return os.path.basename(main_checkout(cwd))
+            return os.path.basename(readlink(link).rstrip("/\\")), "link"
+    origin = origin_url(cwd)
+    mine = path_key(home)
+    by_origin, by_home = [], []
+    for name in sorted(os.listdir(store)) if os.path.isdir(store) else []:
+        entry = os.path.join(store, name)
+        url, at = entry_origin(entry), entry_home(entry)
+        here = bool(at) and path_key(at) == mine
+        if origin and url and norm_url(url) == norm_url(origin):
+            by_origin.append((not here, name))      # of one remote's entries, the one that records this checkout
+        elif here and not differ(url, origin):
+            by_home.append((os.path.getmtime(os.path.join(entry, ".home")), name))     # the latest claim
+    if by_origin:
+        return min(by_origin)[1], "origin"
+    if by_home:
+        return max(by_home)[1], "home"
+    name = os.path.basename(main)
+    entry = os.path.join(store, name)
+    if not os.path.isdir(entry):
+        return name, "new"
+    return name, "foreign" if origin or entry_origin(entry) or entry_home(entry) else "name"
+
+
+def docs_cmd(cwd, root):
+    """`orch docs` as it works from the caller's folder: with -C when that is not the checkout's root."""
+    return PREFIX if path_key(cwd) == path_key(root) else "%s -C %s" % (PREFIX, shlex.quote(root))
+
+
+def not_ours(entry, cwd, root):
+    """One line for an entry that is another repo's: what it belongs to, and both ways on."""
+    name, url = os.path.basename(entry), entry_origin(entry)
+    owner = url or entry_home(entry)
+    what = ("belongs to %s, not to this repo" % owner if owner else
+            "records no remote or folder, so its name alone does not make it this repo's")
+    cmd = docs_cmd(cwd, root)
+    moved = ("(if its remote moved, correct %s first) " % os.path.join(entry, ".origin")
+             if differ(url, origin_url(cwd)) else "")
+    return ("store entry '%s' %s. If it is this repo's: %s%s init --name %s; if not: %s init --name <another name>"
+            % (name, what, moved, cmd, shlex.quote(name), cmd))
+
+
+def note_identity(entry, cwd, claim=False):
+    """Fill in what an entry does not yet say about the repo just linked to it: .origin when absent, and .home when
+    absent, claimed (init --name) or naming a folder that is gone. Nothing for a repo whose remote differs."""
+    origin, url = origin_url(cwd), entry_origin(entry)
+    if not os.path.isdir(entry) or differ(url, origin):
+        return
+    if origin and not url:
+        with open(os.path.join(entry, ".origin"), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(origin + "\n")
+    at = entry_home(entry)
+    if claim or not at or not os.path.isdir(at):
+        with open(os.path.join(entry, ".home"), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(main_and_home(cwd)[1] + "\n")
 
 
 def valid_name(name):
@@ -143,17 +229,49 @@ def valid_name(name):
     return name
 
 
-def clean_path(root, p):
-    """A repo-relative path from the user's argument: no trailing slash, no leading ./, never outside root."""
-    if os.path.isabs(p):
-        p = os.path.relpath(p, root)
-    p = p.rstrip("/")
-    while p.startswith("./"):
-        p = p[2:]
-    parts = p.split("/")
-    if not p or p == "." or ".." in parts or "" in parts:
+def below(root, path):
+    """The absolute `path` relative to root, /-separated, found by real path so a home that is a symlink works; None when
+    it is outside. Links below the root are not followed."""
+    top = path_key(root)
+    head, tail = os.path.normpath(path), []
+    while path_key(head) != top:
+        up, name = os.path.split(head)
+        if up == head:
+            return None
+        tail.append(name)
+        head = up
+    return "/".join(reversed(tail))
+
+
+def clean_path(root, p, prefix=""):
+    """A repo-relative path from the user's argument, never outside root. A relative one is read from the caller's folder
+    (`prefix`: its path below root, as `git rev-parse --show-prefix` gives it)."""
+    arg = p.replace("\\", "/") if os.sep == "\\" else p
+    rel = None
+    if arg:
+        rel = below(root, arg) if os.path.isabs(arg) else posixpath.normpath(prefix + arg)
+    if rel in (None, "", ".", "..") or rel.startswith("../"):
         raise OrchError("%r is not a path inside the repo" % p, 1)
-    return p
+    return rel
+
+
+def arg_paths(ctx, root, verb, exists):
+    """The verb's path arguments as repo-relative paths. A relative one that does not exist from the caller's folder but
+    does at the root is refused with the command for the root file, before anything is done."""
+    prefix = git(ctx.cwd, "rev-parse", "--show-prefix").stdout.strip()
+    out = []
+    for raw in ctx.paths:
+        p = clean_path(root, raw, prefix)
+        if prefix and not os.path.isabs(raw) and not exists(p):
+            try:
+                top = clean_path(root, raw)
+            except OrchError:
+                top = None
+            if top and top != p and exists(top):
+                raise OrchError("%s does not exist; the one at the repo root is %s: %s %s %s"
+                                % (p, top, docs_cmd(ctx.cwd, root), verb, shlex.quote(top)), 1)
+        out.append(p)
+    return out
 
 
 def links_of(entry):
@@ -238,22 +356,17 @@ def cmd_init(ctx):
     store = docs_store()
     store_init(store)
     root = repo_root(ctx.cwd)
-    name = valid_name(ctx.name) if ctx.name else valid_name(repo_name(ctx.cwd, store))
-    entry = os.path.join(store, name)
-    origin = origin_url(ctx.cwd)
-    known = read_text(os.path.join(entry, ".origin"))
-    if known is not None and origin and norm_url(known.rstrip("\n")) != norm_url(origin):
-        raise OrchError("store entry '%s' belongs to %s; pick another: orch docs init --name <name>"
-                        % (name, known.rstrip("\n")), 1)
+    name, how = (ctx.name, "") if ctx.name else resolve_entry(ctx.cwd, store)
+    entry = os.path.join(store, valid_name(name))
+    if how == "foreign" or differ(entry_origin(entry), origin_url(ctx.cwd)):
+        raise OrchError(not_ours(entry, ctx.cwd, root), 1)
     if os.path.lexists(os.path.join(root, ".agent")) and not is_link(os.path.join(root, ".agent")):
         raise OrchError("%s exists and is not a symlink" % os.path.join(root, ".agent"), 1)
     os.makedirs(entry, exist_ok=True)
     open(os.path.join(entry, ".links"), "a", encoding="utf-8", newline="\n").close()
-    if origin:
-        with open(os.path.join(entry, ".origin"), "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(origin + "\n")
     point_agent_link(root, entry)
     exclude_local(ctx.cwd, ".agent")
+    note_identity(entry, ctx.cwd, claim=bool(ctx.name))
     say("%s -> %s" % (os.path.join(root, ".agent"), entry))
     return 0
 
@@ -262,9 +375,9 @@ def cmd_adopt(ctx):
     if not ctx.paths:
         raise OrchError("usage: orch docs adopt <path>...", 1)
     root = repo_root(ctx.cwd)
+    paths = arg_paths(ctx, root, "adopt", lambda p: os.path.lexists(os.path.join(root, p)))
     entry = ensure_entry(ctx, root)
-    for raw in ctx.paths:
-        p = clean_path(root, raw)
+    for p in paths:
         full = os.path.join(root, p)
         if p == ".agent" or p.startswith(".agent/"):
             say("%s is the store link itself, skipped" % p)
@@ -287,6 +400,7 @@ def cmd_adopt(ctx):
         add_link_entry(entry, p)
         exclude_local(ctx.cwd, p)
         say("adopted %s" % p)
+    note_identity(entry, ctx.cwd)
     return 0
 
 
@@ -297,8 +411,7 @@ def cmd_add(ctx):
     root = repo_root(ctx.cwd)
     entry = ensure_entry(ctx, root)
     rc = 0
-    for raw in ctx.paths:
-        p = clean_path(root, raw)
+    for p in arg_paths(ctx, root, "add", lambda p: os.path.lexists(os.path.join(entry, p))):
         full = os.path.join(root, p)
         if not os.path.lexists(os.path.join(entry, p)):
             say("%s is not in the store, skipped" % p)
@@ -315,17 +428,31 @@ def cmd_add(ctx):
             say("linked %s" % p)
         add_link_entry(entry, p)
         exclude_local(ctx.cwd, p)
+    if rc == 0:
+        note_identity(entry, ctx.cwd)
     return rc
+
+
+def warn_other_origin(entry, cwd):
+    """Only a .agent link can lead here: it is followed, and said."""
+    url = entry_origin(entry)
+    if differ(url, origin_url(cwd)):
+        say("warning: .agent points to store entry '%s', which belongs to %s, not to this repo's remote"
+            % (os.path.basename(entry), url))
 
 
 def cmd_link(ctx):
     store = docs_store()
     root = repo_root(ctx.cwd)
-    name = repo_name(ctx.cwd, store)
+    name, how = resolve_entry(ctx.cwd, store)
     entry = os.path.join(store, name)
     if not os.path.isdir(entry):
         say("no store entry '%s' (orch docs init to create one)" % name)
         return 0
+    if how == "foreign":
+        say(not_ours(entry, ctx.cwd, root))
+        return 0
+    warn_other_origin(entry, ctx.cwd)
     point_agent_link(root, entry)
     exclude_local(ctx.cwd, ".agent")
     for p in links_of(entry):
@@ -342,6 +469,7 @@ def cmd_link(ctx):
         put_link(root, p)
         exclude_local(ctx.cwd, p)
         say("linked %s" % p)
+    note_identity(entry, ctx.cwd)
     return 0
 
 
@@ -402,13 +530,18 @@ def deny_path_regexes():
 def cmd_status(ctx):
     store = docs_store()
     root = repo_root(ctx.cwd)
-    name = repo_name(ctx.cwd, store)
+    name, how = resolve_entry(ctx.cwd, store)
     entry = os.path.join(store, name)
     print("repo:  %s" % root)
-    print("store: %s%s" % (entry, "" if os.path.isdir(entry) else " (none)"))
+    note = " (another repo's)" if how == "foreign" else "" if os.path.isdir(entry) else " (none)"
+    print("store: %s%s" % (entry, note))
     link = os.path.join(root, ".agent")
     print(".agent -> %s" % readlink(link) if is_link(link) else ".agent: missing")
-    if os.path.isfile(os.path.join(entry, ".links")):
+    if how == "foreign":
+        say(not_ours(entry, ctx.cwd, root))
+    else:
+        warn_other_origin(entry, ctx.cwd)
+    if how != "foreign" and os.path.isfile(os.path.join(entry, ".links")):
         for p in links_of(entry):
             full = os.path.join(root, p)
             if is_link(full) and os.path.exists(full):
@@ -1297,7 +1430,7 @@ def register(add):
                          " repo's hooks dir (--dir: also forwarders for every other client-side hook) | enable:"
                          " the one switch on (setting, CLAUDE.md block, global git hooks; run it again to upgrade them) | disable: undo exactly what enable recorded")
     sp.add_argument("paths", nargs="*", metavar="PATH")
-    sp.add_argument("--name", default=None, help="init: the store entry name (default: from .agent, origin, or the directory)")
+    sp.add_argument("--name", default=None, help="init: the store entry name, claiming it when it exists (default: from .agent, origin, the recorded folder, or the directory)")
     sp.add_argument("-m", dest="message", default=None, help="commit: the store commit message")
     sp.add_argument("-C", dest="dir", default=None, help="run as if started in DIR")
     sp.add_argument("--dir", dest="hooks_dir", default=None, help="install-hooks: the hooks directory (default: the repo's)")

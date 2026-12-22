@@ -253,14 +253,14 @@ class TestNames(Base):
         a = self.repo("alpha", "git@github.com:Own/Thing.git")
         self.ok(a, "init")
         b = self.repo("other-dir-name", "https://GitHub.com/own/thing")
-        self.assertEqual(docs.repo_name(b, self.store), "alpha")
+        self.assertEqual(docs.resolve_entry(b, self.store)[0], "alpha")
         c = self.repo("unrelated", "https://github.com/own/else")
-        self.assertEqual(docs.repo_name(c, self.store), "unrelated")
-        self.assertEqual(docs.repo_name(a, self.store), "alpha")
+        self.assertEqual(docs.resolve_entry(c, self.store)[0], "unrelated")
+        self.assertEqual(docs.resolve_entry(a, self.store)[0], "alpha")
         # an .agent link in the main checkout names the entry for a worktree
         wt = os.path.join(self.tmp, "wt-of-alpha")
         self.git(a, "worktree", "add", "-q", "-b", "w2", wt)
-        self.assertEqual(docs.repo_name(wt, self.store), "alpha")
+        self.assertEqual(docs.resolve_entry(wt, self.store)[0], "alpha")
 
     def test_norm_url(self):
         for u in ("git@github.com:o/r.git", "https://github.com/o/R.git", "ssh://git@github.com/o/r/",
@@ -274,9 +274,9 @@ class TestNames(Base):
         rc, out, err = self.docs(b, "init", "--name", "one")
         self.assertEqual(rc, 1)
         self.assertIn("belongs to git@github.com:own/one.git", err)
-        # the same repo under another spelling of its URL is not refused (compared normalised, as repo_name matches it)
+        # the same repo under another spelling of its URL is not refused (compared normalised, as resolve_entry matches it)
         c = self.repo("one-https", "https://github.com/Own/one")
-        self.assertEqual(docs.repo_name(c, self.store), "one")
+        self.assertEqual(docs.resolve_entry(c, self.store)[0], "one")
         self.ok(c, "init")
         self.assertEqual(shexec.readlink(os.path.join(c, ".agent")), os.path.join(self.store, "one"))
         self.assertFalse(os.path.lexists(os.path.join(b, ".agent")))
@@ -287,6 +287,224 @@ class TestNames(Base):
         self.assertIn("not a symlink", err)
         rc, out, err = self.docs(c, "init", "--name", "../x")
         self.assertEqual(rc, 1)
+
+
+class TestIdentity(Base):
+    """Which store entry is a checkout's: the .agent link, an equal origin, the recorded folder (.home), and the bare folder name only when neither side knows anything else."""
+
+    def write(self, root, rel, text):
+        p = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        return p
+
+    def entry(self, name):
+        return os.path.join(self.store, name)
+
+    def home(self, name):
+        return slurp(os.path.join(self.entry(name), ".home"))
+
+    def first_repo(self, name="work/api", origin=None):
+        a = self.repo(name, origin)
+        self.write(a, "CLAUDE.md", "WORK rules\n")
+        self.ok(a, "adopt", "CLAUDE.md")
+        return a
+
+    def assert_refused_everywhere(self, b):
+        """init, adopt, add change nothing and exit 1; link and status leave the checkout alone."""
+        before = tree_state(self.entry("api"))
+        self.write(b, "notes.md", "client\n")
+        for argv in (["init"], ["adopt", "notes.md"], ["add", "CLAUDE.md"]):
+            rc, out, err = self.docs(b, *argv)
+            self.assertEqual(rc, 1, argv)
+            self.assertIn("'api'", err, argv)
+            self.assertIn("init --name api", err, argv)
+            self.assertIn("init --name <", err, argv)
+        self.assertIn("'api'", self.ok(b, "link"))
+        out = self.ok(b, "status")
+        self.assertIn("another repo's", out)
+        self.assertIn("init --name api", out)
+        self.assertFalse(os.path.lexists(os.path.join(b, ".agent")))
+        self.assertFalse(os.path.lexists(os.path.join(b, "CLAUDE.md")))
+        self.assertEqual(slurp(os.path.join(b, "notes.md")), "client\n")
+        self.assertEqual(tree_state(self.entry("api")), before)
+
+    def test_a_same_named_repo_with_another_origin_is_refused(self):
+        self.first_repo(origin="git@example.com:work/api.git")
+        self.assert_refused_everywhere(self.repo("client/api", "git@example.com:client/api.git"))
+
+    def test_a_same_named_repo_without_an_origin_is_refused(self):
+        self.first_repo(origin="git@example.com:work/api.git")
+        self.assert_refused_everywhere(self.repo("client/api"))
+
+    def test_without_any_origin_the_second_repo_is_refused_once_the_first_has_a_home(self):
+        a = self.first_repo()
+        self.assertEqual(self.home("api"), a + "\n")
+        self.assert_refused_everywhere(self.repo("client/api"))
+
+    def test_a_repo_without_an_origin_finds_its_entry_again_by_its_folder(self):
+        r = self.repo("solo")
+        self.ok(r, "init")
+        self.assertEqual(self.home("solo"), r + "\n")
+        os.unlink(os.path.join(r, ".agent"))
+        self.ok(r, "link")
+        self.assertEqual(shexec.readlink(os.path.join(r, ".agent")), self.entry("solo"))
+
+    def test_an_entry_that_records_nothing_resolves_by_name_and_gains_a_home(self):
+        r = self.repo("old")
+        self.ok(r, "init")                      # an entry in the shell tool's layout: files and .links only
+        os.unlink(os.path.join(r, ".agent"))
+        os.unlink(os.path.join(self.entry("old"), ".home"))
+        self.write(self.entry("old"), "CLAUDE.md", "rules\n")
+        self.write(self.entry("old"), ".links", "CLAUDE.md\n")
+        self.ok(r, "link")
+        self.assertTrue(os.path.islink(os.path.join(r, "CLAUDE.md")))
+        self.assertEqual(self.home("old"), r + "\n")
+        # with a remote the name alone is not enough for such an entry
+        os.unlink(os.path.join(self.entry("old"), ".home"))
+        other = self.repo("elsewhere/old", "git@example.com:x/old.git")
+        self.assertIn("records no", self.ok(other, "link"))
+        self.assertFalse(os.path.lexists(os.path.join(other, ".agent")))
+
+    def test_an_entry_named_by_hand_is_found_again_by_its_folder(self):
+        r = self.repo("named")
+        self.ok(r, "init")
+        self.ok(r, "init", "--name", "chosen")
+        os.unlink(os.path.join(r, ".agent"))
+        self.ok(r, "link")
+        self.assertEqual(shexec.readlink(os.path.join(r, ".agent")), self.entry("chosen"))
+
+    def test_a_moved_checkout_records_its_new_folder(self):
+        r = self.repo("before")
+        self.ok(r, "init")
+        moved = os.path.join(self.tmp, "after")
+        os.rename(r, moved)
+        self.ok(moved, "link")
+        self.assertEqual(shexec.readlink(os.path.join(moved, ".agent")), self.entry("before"))
+        self.assertEqual(self.home("before"), moved + "\n")
+
+    def test_a_link_to_a_recorded_entry_fills_in_the_origin_once(self):
+        r = self.repo("late")
+        self.ok(r, "init")
+        self.assertFalse(os.path.exists(os.path.join(self.entry("late"), ".origin")))
+        self.git(r, "remote", "add", "origin", "git@example.com:me/late.git")
+        os.unlink(os.path.join(r, ".agent"))
+        self.ok(r, "link")
+        self.assertEqual(slurp(os.path.join(self.entry("late"), ".origin")), "git@example.com:me/late.git\n")
+
+    def test_a_claim_is_refused_only_when_both_origins_are_known_and_differ(self):
+        a = self.first_repo(origin="git@example.com:work/api.git")
+        b = self.repo("client/api", "git@example.com:client/api.git")
+        rc, out, err = self.docs(b, "init", "--name", "api")
+        self.assertEqual(rc, 1)
+        self.assertIn(os.path.join(self.entry("api"), ".origin"), err)
+        c = self.repo("third/api")               # no remote: the claim is the user's to make
+        self.ok(c, "init", "--name", "api")
+        self.assertEqual(self.home("api"), c + "\n")
+        self.assertEqual(slurp(os.path.join(self.entry("api"), ".origin")), "git@example.com:work/api.git\n")
+        self.assertTrue(os.path.isdir(a))
+
+    def test_a_link_to_an_entry_of_another_origin_warns_is_followed_and_keeps_its_identity(self):
+        a = self.first_repo(origin="git@example.com:work/api.git")
+        self.git(a, "remote", "set-url", "origin", "git@example.com:moved/api.git")
+        os.unlink(os.path.join(a, "CLAUDE.md"))
+        os.unlink(os.path.join(self.entry("api"), ".home"))
+        for argv in (["link"], ["status"]):
+            out = self.ok(a, *argv)
+            self.assertEqual(out.count("warning:"), 1, out)
+            self.assertIn("work/api", out)
+        self.assertTrue(os.path.islink(os.path.join(a, "CLAUDE.md")))
+        self.write(a, "notes.md", "n\n")
+        self.ok(a, "adopt", "notes.md")
+        self.assertEqual(slurp(os.path.join(self.entry("api"), ".origin")), "git@example.com:work/api.git\n")
+        self.assertFalse(os.path.exists(os.path.join(self.entry("api"), ".home")))
+
+    def test_submodules_are_named_after_their_own_folders(self):
+        lib = self.repo("lib")
+        sup = self.repo("super")
+        for rel in ("libs/one", "libs/two"):
+            self.git(sup, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", lib, rel)
+        one, two = os.path.join(sup, "libs", "one"), os.path.join(sup, "libs", "two")
+        for d in (one, two):
+            self.git(d, "remote", "remove", "origin")     # both clones of one library: the folders tell them apart
+        self.write(one, "CLAUDE.md", "one rules\n")
+        self.ok(one, "adopt", "CLAUDE.md")
+        self.assertIn("no store entry 'two'", self.ok(two, "link"))
+        self.ok(two, "init")
+        self.assertEqual(shexec.readlink(os.path.join(two, ".agent")), self.entry("two"))
+        self.assertEqual(self.home("one"), one + "\n")
+        wt = os.path.join(self.tmp, "wt-of-one")
+        self.git(one, "worktree", "add", "-q", "-b", "w", wt)
+        self.ok(wt, "link")
+        self.assertEqual(shexec.readlink(os.path.join(wt, ".agent")), self.entry("one"))
+
+    def test_bare_repositories_side_by_side_stay_apart(self):
+        seed = self.repo("seed")
+        trees = []
+        for name in ("a", "b"):
+            bare = os.path.join(self.tmp, "bares", name + ".git")
+            self.git(self.tmp, "clone", "-q", "--bare", seed, bare)
+            self.git(bare, "remote", "remove", "origin")
+            trees.append(os.path.join(self.tmp, "trees", name))
+            self.git(bare, "worktree", "add", "-q", "-b", "t", trees[-1])
+        self.ok(trees[0], "init")
+        self.assertEqual(shexec.readlink(os.path.join(trees[0], ".agent")), self.entry("bares"))
+        self.assertIn("belongs to", self.ok(trees[1], "link"))
+        self.assertFalse(os.path.lexists(os.path.join(trees[1], ".agent")))
+
+    def test_the_post_checkout_hook_leaves_a_foreign_repo_untouched(self):
+        self.first_repo(origin="git@example.com:work/api.git")
+        b = self.repo("client/api", "git@example.com:client/api.git")
+        before = tree_state(self.entry("api"))
+        res = self.sh(b, sys.executable, LAUNCHER, "docs", "hook", "post-checkout", "0" * 40, "0" * 40, "1")   # git runs a hook in the checkout
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(sorted(os.listdir(b)), [".git", "README.md"])
+        self.assertEqual(tree_state(self.entry("api")), before)
+
+    def test_adopt_reads_a_path_from_the_callers_folder(self):
+        r = self.repo("sub")
+        self.write(r, "CLAUDE.md", "root\n")
+        self.write(r, "pkg/CLAUDE.md", "pkg\n")
+        os.makedirs(os.path.join(r, "bare"))
+        rc, out, err = self.docs(os.path.join(r, "bare"), "adopt", "CLAUDE.md")
+        self.assertEqual(rc, 1)
+        self.assertIn("orch docs -C %s adopt CLAUDE.md" % shq(r), err.replace("\\", "/") if os.name == "nt" else err)
+        self.assertFalse(os.path.islink(os.path.join(r, "CLAUDE.md")))
+        self.ok(os.path.join(r, "pkg"), "adopt", "CLAUDE.md")
+        self.assertEqual(shexec.readlink(os.path.join(r, "pkg", "CLAUDE.md")), "../.agent/pkg/CLAUDE.md")
+        self.assertFalse(os.path.islink(os.path.join(r, "CLAUDE.md")))
+        self.ok(os.path.join(r, "pkg"), "adopt", "../CLAUDE.md")
+        self.assertEqual(shexec.readlink(os.path.join(r, "CLAUDE.md")), ".agent/CLAUDE.md")
+        rc, out, err = self.docs(os.path.join(r, "pkg"), "adopt", "../../x.md")
+        self.assertEqual(rc, 1)
+        self.assertIn("not a path inside the repo", err)
+
+    def test_adopt_and_add_take_an_absolute_path_through_a_link_to_the_checkout(self):
+        r = self.repo("real/abs")
+        os.symlink(os.path.join(self.tmp, "real"), os.path.join(self.tmp, "via"))
+        self.write(r, "docs/a.md", "a\n")
+        self.ok(r, "adopt", os.path.join(self.tmp, "via", "abs", "docs", "a.md"))
+        self.assertTrue(os.path.islink(os.path.join(r, "docs", "a.md")))
+        os.unlink(os.path.join(r, "docs", "a.md"))
+        self.ok(r, "add", os.path.join(self.tmp, "via", "abs", "docs", "a.md"))
+        self.assertTrue(os.path.islink(os.path.join(r, "docs", "a.md")))
+        if os.name == "nt":
+            os.makedirs(os.path.join(r, "docs"), exist_ok=True)
+            self.write(r, "docs/b.md", "b\n")
+            self.ok(r, "adopt", "docs\\b.md")
+
+    def test_add_reads_a_path_from_the_callers_folder(self):
+        r = self.repo("adds")
+        self.ok(r, "init")
+        self.write(self.entry("adds"), "STATE.md", "s\n")
+        os.makedirs(os.path.join(r, "pkg"))
+        rc, out, err = self.docs(os.path.join(r, "pkg"), "add", "STATE.md")
+        self.assertEqual(rc, 1)
+        self.assertIn("add STATE.md", err)
+        self.assertFalse(os.path.lexists(os.path.join(r, "STATE.md")))
+        self.ok(os.path.join(r, "pkg"), "add", "../STATE.md")
+        self.assertTrue(os.path.islink(os.path.join(r, "STATE.md")))
 
 
 class TestStore(Base):
