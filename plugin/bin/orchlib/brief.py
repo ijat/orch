@@ -53,11 +53,21 @@ def milestone_dir(task_dir, ms):
     return hits[0]
 
 
+def milestone_of(task_dir, path):
+    """The milestone of a plan that lies in one of the task's `mNN-*` folders, else None."""
+    folder = os.path.dirname(path)
+    m = re.match(r"m(\d+)-", os.path.basename(folder))
+    if not m or os.path.realpath(os.path.dirname(folder)) != os.path.realpath(task_dir):
+        return None
+    return int(m.group(1))
+
+
 def target_plan(c, ns):
     """(path, milestone or None) of the document a planner revises or a plan reviewer reviews: --plan; in a program the
     current milestone's plan when it exists, else roadmap.md; in a single-plan task plan.md."""
     if ns.plan:
-        return os.path.abspath(expanduser(ns.plan)), None
+        path = os.path.abspath(expanduser(ns.plan))
+        return path, milestone_of(c.task_dir, path)
     if c.program:
         if c.ms is not None:
             hits = [h for h in sorted(glob.glob(os.path.join(glob.escape(c.task_dir), "m%02d-*" % c.ms))) if os.path.isdir(h)]
@@ -119,9 +129,18 @@ def work_dir(c):
     return None
 
 
+def repo_rel(c, path):
+    """`path` relative to the task's worktree, else to the main repo; None outside both. The worktree is tried first: it
+    usually lies inside the repo."""
+    rel = pl.relative_to(path, c.wt) if c.wt else None
+    if rel is None and c.repo_path != "unknown":
+        rel = pl.relative_to(path, c.repo_path)
+    return rel
+
+
 def to_worktree(c, path):
-    rel = pl.relative_to(path, c.repo_path) if c.repo_path != "unknown" else None
-    return os.path.join(c.wt, native(rel)) if (rel and c.wt) else path
+    rel = repo_rel(c, path) if c.wt else None
+    return os.path.join(c.wt, native(rel)) if rel else path
 
 
 def which_orch():
@@ -330,6 +349,24 @@ def checkpoint_text(c, role, ids_text, last_id):
     ])
 
 
+def planner_checkpoint_text(c, role, label):
+    """A planner writes one document: no steps to commit."""
+    head = "%s role %s" % (orch_head(c), sq(role))
+    return "\n".join([
+        "Run these as written (replace only the quoted placeholders):",
+        "",
+        "```",
+        "%s in_progress --note %s --log %s --pct 0" % (head, sq("writing %s" % label), sq("started %s" % label)),
+        "# at each meaningful boundary:",
+        "%s in_progress --log %s --pct %s" % (head, sq("<what you finished>"), sq(EST_PCT)),
+        "# when you finish:",
+        "%s done --note %s --log %s" % (head, sq("<one line>"), sq("done: <one line>")),
+        "# when you must stop:",
+        "%s blocked --note %s --log %s" % (head, sq("need: <what>"), sq("blocked: <what>")),
+        "```",
+    ])
+
+
 def review_checkpoint_text(c, role):
     """The reviewer's checkpoint commands. The task is the one holding status.md: in a program that is the program
     dir, not the milestone dir the plan and review file sit in."""
@@ -363,19 +400,13 @@ def where_text(c, role, tier, escalation, steps, extra_lines=()):
     out.append("- notes: %s (read earlier entries here; append with %s append notes --as %s)"
                % (os.path.join(c.task_dir, "notes.md"), orch_head(c), role))
     for s in steps:
-        sk = s.field_text("sketch")
-        if sk and not re.match(r"^none\b", sk, re.I):
-            path = sk.split()[0].strip("`")
-            if not os.path.isabs(path):
-                path = os.path.join(c.task_dir, native(path))
-            out.append("- sketch for step %s (non-binding): %s%s" % (s.id, path, "" if os.path.exists(path) else " (missing)"))
-        gd = s.field_text("guide")
-        if gd and not re.match(r"^none\b", gd, re.I):
-            path = gd.split()[0].strip("`")
-            if not os.path.isabs(path):
-                path = os.path.join(os.path.dirname(c.plan_path), native(path))
-            out.append("- guide for step %s (the planner's map of the pattern to copy; read it first, work its Checklist): %s%s"
-                       % (s.id, path, "" if os.path.exists(path) else " (missing)"))
+        for field, line in (("sketch", "- sketch for step %s (non-binding): %s%s"),
+                            ("guide", "- guide for step %s (the planner's map of the pattern to copy; read it first, work "
+                                      "its Checklist): %s%s")):
+            rel = pl.named_path(s.field_text(field))
+            if rel and (field == "guide" or pl.looks_like_file(rel)):
+                path, found = pl.find_named(rel, os.path.dirname(c.plan_path), c.task_dir)
+                out.append(line % (s.id, path, "" if found else " (missing)"))
     out.append("- role row: %s" % role)
     out.append("- tier: %s" % (tier or "not stated here (the spawn message names it)"))
     out.append("- escalation: %s" % (escalation or "none"))
@@ -466,6 +497,27 @@ def revision_parts(plan, keys, ids):
     return sup, other
 
 
+def promise_text(step):
+    """The lines a step that depends on this one relies on."""
+    return "\n".join("\n".join(step.field_lines(f)) for f in ("contract", "done when") if step.field_lines(f))
+
+
+def current_text(plan, sid):
+    """A step as the briefs and `orch plan --step` print it: its binding block, then the earlier text it points back to."""
+    out = [plan.step(sid).text()]
+    for s in plan.earlier(sid):
+        n = plan.revision_of(s)
+        out.append("Earlier text of step %s (%s), which the block above points back to. Where the two differ, the block "
+                   "above wins:\n\n#%s" % (sid, "Revision %d" % n if n is not None else "the Steps section", s.text()))
+    return "\n\n".join(out)
+
+
+def amendment_texts(plan, sid):
+    """The revision blocks that amend a step's binding block; a superseding one is printed first, by revision_parts."""
+    return ["Revision %d amends this step:\n\n%s" % (n, s.text()) for n, s in plan.amendments(sid)
+            if not SUPERSEDE_RE.search(s.heading)]
+
+
 def depends_text(plan, steps, ids):
     order = plan.ids()
     want = []
@@ -480,8 +532,10 @@ def depends_text(plan, steps, ids):
     out = []
     for d in sorted(want, key=order.index):
         s = plan.step(d)
-        out.append("### Step %s — %s\n\n%s" % (s.id, s.title, "\n".join(
-            "\n".join(s.field_lines(f)) for f in ("contract", "done when") if s.field_lines(f))))
+        out.append("### Step %s — %s\n\n%s" % (s.id, s.title, promise_text(s)))
+        for e in plan.earlier(d):
+            out.append("Earlier text of step %s, which the above points back to; where they differ, the above wins:\n\n%s"
+                       % (d, promise_text(e)))
     return "\n\n".join(out)
 
 
@@ -677,7 +731,7 @@ def build_work_brief(c, ns, ids, role, kind):
         blocks = []
         if sup:
             blocks.append("Later revisions win over the plan and over earlier revisions.\n\n" + "\n\n".join(sup))
-        blocks.extend(s.text() for s in steps)
+        blocks.extend(current_text(plan, s.id) for s in steps)
         mine = rel_fields(c, "\n\n".join(blocks))
     out.append(section("Your steps", mine))
     out[decisions_at] = section("Decisions", decisions_slice(c, decisions_text(plan), keys, mine))
@@ -1017,7 +1071,7 @@ def check_not_repinned(c, reviewer, rnd, path, sha):
 def build_review_brief(c, ns, reviewer, rnd, rng, sha, check=False, cycle=1, fresh=False, docs=False):
     whole = bool(getattr(ns, "whole_repo", False))
     plan = c.plan
-    steps = plan.steps
+    steps = [] if plan.legacy else plan.binding_blocks()
     all_files = []
     for s in steps:
         for p in s.files(c.repo_path if c.repo_path != "unknown" else None):
@@ -1082,8 +1136,13 @@ def build_review_brief(c, ns, reviewer, rnd, rng, sha, check=False, cycle=1, fre
         blocks = []
         for s in steps:
             lines = ["### Step %s — %s" % (s.id, s.title)]
-            for f in REVIEW_FIELDS:
-                lines.extend(s.field_lines(f))
+            n = plan.revision_of(s)
+            if n is None:
+                for f in REVIEW_FIELDS:
+                    lines.extend(s.field_lines(f))
+            else:      # printed whole under Revisions, once
+                lines[0] += " (binding text: Revision %d, under Revisions below%s)" % (
+                    n, "; it points back, so read `%s plan --step %s`" % (cli_head, s.id) if plan.earlier(s.id) else "")
             blocks.append("\n".join(lines))
         body.append(section("Steps (files, do, contract, done when)", "\n\n".join(blocks)))
     for key, title in (("files", "Files and areas touched"), ("risks", "Risks and unknowns"), ("verification", "Verification")):
@@ -1240,7 +1299,7 @@ def cmd_brief_fix(ns, c):
     # the steps whose files a selected finding names on its `- file:` line; no such line: any mention in the findings
     file_lines = "\n".join(m.group(1) for w in wanted for m in re.finditer(r"^- file:[ \t]*(.*)$", blocks[w], re.M))
     haystack = file_lines if file_lines.strip() else findings_text
-    for s in plan.steps:
+    for s in ([] if plan.legacy else plan.binding_blocks()):
         keys = pl.Keys([], s.files(repo), c.roots)
         if keys.re and keys.re.search(haystack):
             steps.append(s)
@@ -1260,7 +1319,11 @@ def cmd_brief_fix(ns, c):
     if route_line:
         out.append(section("Cycle route (TIERS.md \u00a7 Fix rounds)", route_line[len("cycle route: "):]))
     out.append(section("Findings to fix (verbatim; record each resolution with %s finding resolve <id>)" % orch_head(c), findings_text))
-    out.append(section("Steps whose files the findings cite", rel_fields(c, "\n\n".join(s.text() for s in steps)) if steps else
+    sup = revision_parts(plan, keys, ids)[0] if steps else []
+    step_blocks = ["Later revisions win over the plan and over earlier revisions.\n\n" + "\n\n".join(sup)] if sup else []
+    for i in ids:
+        step_blocks += [current_text(plan, i)] + amendment_texts(plan, i)
+    out.append(section("Steps whose files the findings cite", rel_fields(c, "\n\n".join(step_blocks)) if steps else
                        ("(legacy plan: read the Steps section of %s)" % c.plan_path if plan.legacy else "")))
     out.append(section("Lessons", lessons_text(c, role, keys)))
     out.append(section("From the orchestrator (class and invariant)", read_extra(ns.extra)))
@@ -1312,7 +1375,7 @@ def cmd_brief_revise(ns, c):
     role = "planner"
     out = ["# Brief: revise %s, revision %d — %s/%s" % (os.path.basename(c.plan_path), n, c.repo_name, c.slug),
            section("Where you work", target_where(c, role, ns.tier, ns.escalation)),
-           section("Checkpoint commands", checkpoint_text(c, role, "revision %d" % n, "revision %d" % n)),
+           section("Checkpoint commands", planner_checkpoint_text(c, role, "revision %d" % n)),
            section("What to do",
                    "Append a `## Revision %d` section to %s. Never rewrite approved sections; a step the revision "
                    "restates is restated whole inside it. Run %s plan-check on the file and fix every FAIL before "

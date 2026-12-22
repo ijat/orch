@@ -41,9 +41,7 @@ def step_text(plan, sid):
     if step is None:
         raise OrchError("unknown step %r (plan steps: %s)" % (sid, ", ".join(plan.ids()) or "none"), 1)
     sup, _ = brief.revision_parts(plan, pl.Keys([sid], []), [sid])
-    more = ["Revision %d amends this step:\n\n%s" % (n, s.text()) for n, s in plan.amendments(sid)
-            if not brief.SUPERSEDE_RE.search(s.heading)]      # a superseding one is already in `sup`
-    return "\n\n".join(sup + [step.text()] + more)
+    return "\n\n".join(sup + [brief.current_text(plan, sid)] + brief.amendment_texts(plan, sid))
 
 
 def section_text(plan, name):
@@ -127,7 +125,7 @@ def step_paths(c, sid):
     root = c.repo_path if c.repo_path != "unknown" else None
     rels, outside = [], []
     for p in step.files(root):
-        rel = pl.relative_to(p, root)
+        rel = brief.repo_rel(c, p)
         if rel is None:
             outside.append(p)
         elif rel not in rels:

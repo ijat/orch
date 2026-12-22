@@ -799,6 +799,151 @@ class TestSuffixedRevisionBlocks(BriefBase):
         self.assertNotIn("also tag it.", other)
 
 
+class TestBindingText(BriefBase):
+    """Every step text a brief prints as the step is the one `orch plan --step` prints, and every path it names is the
+    file the role should open."""
+
+    PLAN = ("# Plan\n\n- repo: @R@\n- planned against: @S@\n\n## Summary\n\nx\n\n## Steps\n\n"
+            "### Step 1 — one\n\n- size: S\n- files: @R@/src/old.py\n- do: first text\n- contract: c0\n- done when: d0\n\n"
+            "### Step 2 — two\n\n- size: S\n- files: @R@/src/two.py\n- depends: 1\n- do: two\n- contract: c\n- done when: d\n\n"
+            "## Revision 1\n\n### Step 1 (rev 1) — one\n\n- size: S\n- files: @R@/src/new.py\n- do: as the original step 1, and more\n"
+            "- contract: c1\n- done when: d1\n\n"
+            "### Step 3 — added\n\n- size: S\n- files: @R@/src/added.py\n- do: added work\n- contract: c3\n- done when: d3\n\n"
+            "### Step 3 (R1 amendment)\n\n- do: amend the added step\n\n"
+            "## Revision 2\n\n### Step 1 (rev 2) — one\n\n- size: S\n- files: @R@/src/new.py\n- do: unchanged from Revision 1, plus a flag\n"
+            "- contract: c2\n- done when: d2\n")
+    CHAIN = ("- do: unchanged from Revision 1, plus a flag", "- do: as the original step 1, and more", "- do: first text")
+
+    def setUp(self):
+        BriefBase.setUp(self)
+        self.put_plan(self.PLAN.replace("@R@", self.repo).replace("@S@", self.base_sha))
+
+    def assert_chain(self, text):
+        at = [text.index(t) for t in self.CHAIN]
+        self.assertEqual(at, sorted(at), text)
+        self.assertEqual(text.count("Earlier text of step 1"), 2, text)
+        self.assertIn("the block above wins", text)
+
+    def step_output(self, sid):
+        out, _ = self.cmd_ok("plan", "--step", sid)
+        return out.rstrip("\n").replace(self.repo + "/", "")
+
+    def test_a_pointed_back_step_carries_its_earlier_text_everywhere(self):
+        self.assert_chain(self.step_output("1"))
+        for kind in ("implement", "director"):
+            _, text = self.brief(kind, "1")
+            self.assert_chain(sec(text, "Your steps"))
+            self.assertIn(self.step_output("1"), sec(text, "Your steps"), kind)
+        _, text = self.brief("implement", "2")
+        needs = sec(text, "Steps yours depend on")
+        self.assertIn("- contract: c2", needs)
+        self.assertIn("- contract: c1", needs)
+        self.assertIn("- contract: c0", needs)
+
+    def fix_review(self, *files):
+        wr(os.path.join(self.d, "review.md"), "".join(
+            "### F%d — x\n- severity: should-fix\n- origin: introduced\n- file: %s/%s:1\n- what: y.\n\n" % (n, self.repo, f)
+            for n, f in enumerate(files, 1)))
+
+    def test_a_fix_brief_prints_the_binding_text_of_restated_and_added_steps(self):
+        self.fix_review("src/new.py", "src/added.py")
+        _, text = self.brief("fix", "1", "--findings", "F1,F2")
+        steps = sec(text, "Steps whose files")
+        self.assertIn(self.step_output("1"), steps)
+        self.assertIn(self.step_output("3"), steps)
+        self.assert_chain(steps)
+        self.assertIn("amend the added step", steps)
+        self.assertNotIn("### Step 2", steps)
+        # a file only the superseded block names belongs to no step
+        self.fix_review("src/old.py")
+        _, text = self.brief("fix", "1", "--findings", "F1")
+        self.assertEqual(sec(text, "Steps whose files"), "None.")
+
+    def test_a_review_brief_points_a_revised_step_at_the_revisions(self):
+        _, text = self.brief("review")
+        steps = sec(text, "Steps")
+        self.assertIn("### Step 2 — two\n- files:", steps)
+        for sid, rev in (("1", 2), ("3", 1)):
+            line = [l for l in steps.split("\n") if l.startswith("### Step %s " % sid)]
+            self.assertEqual(len(line), 1, steps)
+            self.assertIn("Revision %d" % rev, line[0])
+        self.assertIn("orch", [l for l in steps.split("\n") if l.startswith("### Step 1 ")][0])      # it points back
+        self.assertNotIn("first text", steps)
+        self.assertNotIn("- do: added work", steps)
+        self.assertIn("- do: added work", sec(text, "Revisions"))
+
+    def test_paths_in_a_worktree_inside_the_repo_are_not_doubled(self):
+        inside = os.path.join(self.repo, ".claude", "worktrees", "orch-add-login")
+        os.makedirs(os.path.dirname(inside))
+        self.git(self.repo, "worktree", "move", self.wt, inside)
+        self.wt = inside
+        self.set_field(worktree=inside)
+        feature, kept = os.path.join(inside, "feature.txt"), os.path.join(inside, "a.txt")
+        self.assertTrue(os.path.isfile(kept))
+        self.put_plan("# Plan\n\n- planned against: %s\n\n## Summary\n\nx\n\n## Steps\n\n### Step 1 — one\n\n- size: S\n"
+                      "- files: %s\n- context:\n  - %s — new\n  - %s — old\n- do: d\n- contract: c\n- done when: e\n"
+                      % (self.base_sha, feature, feature, kept))
+        _, text = self.brief("implement", "1")
+        context = sec(text, "Context files")
+        self.assertIn("- %s — new [changed since planning — re-read]" % feature, context)
+        self.assertIn("- %s — old [unchanged since planning]" % kept, context)
+        self.assertIn("- files: feature.txt\n", sec(text, "Your steps") + "\n")
+        out, err = self.cmd_ok("diff", "--step", "1")
+        self.assertIn("diff --git a/feature.txt", out)
+        self.assertNotIn("skipped", err)
+
+
+class TestMilestoneBriefs(BriefBase):
+    STEP = "### Step %d — s\n\n- size: S\n- files: @R@/a.py\n- do: d\n- contract: c\n- done when: e\n- sketch: %s\n\n"
+
+    def program(self, sketches, milestone="M2 — implementing"):
+        self.set_field(shape="roadmap", milestone=milestone)
+        self.mdir = os.path.join(self.d, "m02-sessions")
+        wr(os.path.join(self.mdir, "plan.md"), ("# Plan\n\n## Summary\n\nx\n\n## Steps\n\n" + "".join(
+            self.STEP % (n, s) for n, s in enumerate(sketches, 1))).replace("@R@", self.repo))
+        wr(os.path.join(self.d, "roadmap.md"), "# Roadmap\n")
+
+    def test_both_sketch_path_forms_are_found(self):
+        self.program(["sketches/step-1.md", "m02-sessions/sketches/step-2.md", "sketches/step-3.md"])
+        beside = os.path.join(self.mdir, "sketches")
+        for name in ("step-1.md", "step-2.md"):
+            wr(os.path.join(beside, name), "# s\n")
+        _, text = self.brief("implement", "1-3")
+        where = sec(text, "Where you work")
+        self.assertIn("- sketch for step 1 (non-binding): %s\n" % os.path.join(beside, "step-1.md"), where)
+        self.assertIn("- sketch for step 2 (non-binding): %s\n" % os.path.join(beside, "step-2.md"), where)
+        self.assertIn("- sketch for step 3 (non-binding): %s (missing)\n" % os.path.join(beside, "step-3.md"), where)
+
+    def test_a_named_milestone_plan_counts_its_own_reviews(self):
+        self.program(["none"], milestone="M1 — reviewing")
+        first = os.path.join(self.d, "m01-start")
+        wr(os.path.join(first, "plan.md"), "# Plan\n")
+        self.cmd_ok("journal", "plan_review", "round:=1", "blockers:=0", "should:=0", "notes:=0", "verdict=pass")
+        plan = os.path.join(self.mdir, "plan.md")
+        path, text = self.brief("plan-review", "--plan", plan)
+        self.assertEqual(os.path.basename(path), "plan-review-m02-p1.md")
+        self.assertIn("- milestone: 2", text)
+        self.assertIn("This is pass 1.", text)
+        path, text = self.brief("revise", "--plan", plan)
+        self.assertEqual(os.path.basename(path), "revise-m02-r1.md")
+        self.assertIn("- milestone: 2", text)
+        path, text = self.brief("plan-review", "--plan", os.path.join(self.d, "roadmap.md"))
+        self.assertEqual(os.path.basename(path), "plan-review-p1.md")
+        self.assertNotIn("- milestone:", text)
+
+    def test_revise_asks_a_planner_for_no_commit(self):
+        _, text = self.brief("revise")
+        cmds = sec(text, "Checkpoint commands")
+        self.assertNotIn("after each step is committed", cmds)
+        self.assertNotIn("<commit sha>", cmds)
+        self.assertNotIn("--step", cmds)
+        lines = [l for l in cmds.split("\n") if l.startswith("orch") or " role 'planner' " in l]
+        self.assertEqual(len(lines), 4, cmds)
+        for line in lines:
+            argv = shlex.split(line.replace("<0-99: your rough estimate of this assignment>", "40").replace("<", "").replace(">", ""))
+            self.ok(*argv[1:])
+
+
 class TestRevisionIntroducedStep(BriefBase):
     NEW = ("\n### Step 11 — Post-release check (new; runs after step 10)\n\n- size: S\n- files: @R@/CHANGELOG.md\n"
            "- depends: 10\n- do: look at the release.\n- contract: one line in the log.\n- done when: it is in the log.\n")
@@ -1004,10 +1149,11 @@ class TestReviewBrief(BriefBase):
         self.assertTrue(any(t.startswith("Diff stat (main...") for t in titles))
         steps = sec(text, "Steps")
         p = pl.parse_plan(self.plan_text)
-        for s in p.steps:
+        for s in p.binding_blocks():
             self.assertIn("### Step %s — %s" % (s.id, s.title), steps)
-            self.assertIn(s.field_text("contract").splitlines()[0], steps)
-            self.assertIn(s.field_text("done when").splitlines()[0], steps)
+            if p.revision_of(s) is None:
+                self.assertIn(s.field_text("contract").splitlines()[0], steps)
+                self.assertIn(s.field_text("done when").splitlines()[0], steps)
         self.assertNotIn("sketch", steps)
         revs = sec(text, "Revisions")
         for r in p.revisions():
@@ -1687,7 +1833,7 @@ class TestReviseAndPlanReviewBrief(BriefBase):
         self.assertIn("Append a `## Revision 3` section to %s" % os.path.join(self.d, "plan.md"), sec(text, "What to do"))
         self.assertIn("Never rewrite approved sections", sec(text, "What to do"))
         self.assertEqual(sec(text, "Feedback to address"), "Split step 2 in two.")
-        self.assertIn("role 'planner' in_progress --note 'working on step(s) revision 3'", sec(text, "Checkpoint commands"))
+        self.assertIn("role 'planner' in_progress --note 'writing revision 3'", sec(text, "Checkpoint commands"))
         self.assertIn("tier: opus/high\nescalation: none\ntradeoff: t\n\nYour whole context is this brief: %s" % path, self.last_out)
         self.assertIn("--- reused planner: SendMessage unchanged instead ---\norch: next work \u2014 brief %s\n" % path, self.last_out)
 

@@ -78,6 +78,36 @@ def points_back(text):
     return m.group(0) if m else None
 
 
+NO_FILE_RE = re.compile(r"^(?:none|n/a|-)(?![\w/.])", re.I)
+
+
+def named_path(value):
+    """The file a `sketch:` or `guide:` value names (its first word), or None for empty, `none`, `n/a` or `-`."""
+    value = (value or "").strip()
+    if not value or NO_FILE_RE.match(value):
+        return None
+    return value.split()[0].strip("`").rstrip(".,;:)") or None
+
+
+def looks_like_file(rel):
+    """False for a value that is prose ("see Approach"), not a file name."""
+    return "/" in rel or bool(re.search(r"\.\w{1,6}$", rel))
+
+
+def find_named(rel, plan_dir, task_dir=None):
+    """(path, found) of a named sketch or guide, for plan-check and the briefs alike: absolute as given; else beside the
+    plan, then in the task dir (for a milestone plan also the folder above). Not found: the path beside the plan."""
+    full = expanduser(rel)
+    if os.path.isabs(full):
+        return full, os.path.isfile(full)
+    dirs = [plan_dir, task_dir]
+    if re.match(r"m\d+-", os.path.basename(plan_dir)):
+        dirs.append(os.path.dirname(plan_dir))
+    cands = [os.path.join(d, native(rel)) for d in dirs if d]
+    hit = next((c for c in cands if os.path.isfile(c)), None)
+    return hit or cands[0], hit is not None
+
+
 class Sec(object):
     """A `##` section: lines[start] is the heading, [start + 1, end) the body."""
 
@@ -272,6 +302,25 @@ class Plan(object):
         """(revision number, block) of the revision blocks that add to a step's binding block: those after it."""
         own = self.step(sid)
         return [(n, s) for n, s in self.rev_steps if own is not None and s.id == sid and s.start > own.start]
+
+    def earlier(self, sid):
+        """The blocks a step's binding block leans on, newest first: while a block points back, the one it replaced, up
+        to the original."""
+        first = next((s for s in self.steps + self.extra_steps if s.id == sid), None)
+        if first is None:
+            return []
+        chain = [first] + [s for _, s in sorted(self.rev_steps, key=lambda r: r[1].start)
+                           if s.id == sid and s is not first and restates(s)]
+        i = chain.index(self.step(sid))
+        out = []
+        while i and points_back(self.block(chain[i].start + 1, chain[i].end)):
+            i -= 1
+            out.append(chain[i])
+        return out
+
+    def revision_of(self, step):
+        """The number of the revision that holds this block, or None for a block of the Steps section."""
+        return next((n for n, s in self.rev_steps if s is step), None)
 
     def real_steps(self):
         """current_steps() without placeholder steps (an unfilled `<title>` block): what counts as progress."""
@@ -798,20 +847,10 @@ def _path_known(path, files):
 
 def check_sketches(plan, plan_dir, task_dir=None):
     """A WARN for every step whose named `sketch:` file is neither beside the plan nor in the task dir."""
-    dirs = [plan_dir, task_dir]
-    if re.match(r"m\d+-", os.path.basename(plan_dir)):      # a milestone plan: its task dir is the folder above
-        dirs.append(os.path.dirname(plan_dir))
     out = []
     for st in plan.binding_blocks():
-        value = (st.field_text("sketch") or "").strip()
-        if not value or re.match(r"^(?:none|n/a|-)\b", value, re.I):
-            continue
-        rel = value.split()[0].strip("`").rstrip(".,;:)")
-        if "/" not in rel and not re.search(r"\.\w{1,6}$", rel):
-            continue      # prose, not a file name
-        full = expanduser(rel)
-        cands = [full] if os.path.isabs(full) else [os.path.join(d, native(rel)) for d in dirs if d]
-        if not any(os.path.isfile(c) for c in cands):
+        rel = named_path(st.field_text("sketch"))
+        if rel and looks_like_file(rel) and not find_named(rel, plan_dir, task_dir)[1]:
             out.append(("WARN", "step %s: sketch %s does not exist beside the plan or in the task dir" % (st.id, rel)))
     return out
 
@@ -825,13 +864,11 @@ def check_guides(plan, plan_dir, task_dir=None, roots=()):
         if files is not None:
             break
     for st in plan.binding_blocks():
-        g = st.field_text("guide")
-        if not g or re.match(r"^(?:none|n/a|-)\b", g.strip(), re.I):
+        rel = named_path(st.field_text("guide"))
+        if not rel:
             continue
-        rel = g.split()[0].strip("`")
-        cands = [rel] if os.path.isabs(rel) else [os.path.join(d, rel) for d in (plan_dir, task_dir) if d]
-        gp = next((c for c in cands if os.path.isfile(c)), None)
-        if gp is None:
+        gp, found = find_named(rel, plan_dir, task_dir)
+        if not found:
             out.append(("FAIL", "step %s: guide %s does not exist" % (st.id, rel)))
             continue
         text = open(gp, encoding="utf-8", errors="replace").read()
