@@ -18,13 +18,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "plugin"
 
 import pa_testbase as pb  # noqa: E402
 import test_core as core  # noqa: E402
-from orchlib import merge, pa_gate, policy, status as st  # noqa: E402
+from orchlib import merge, pa_gate, policy, status as st, taskmap as tm  # noqa: E402
 from orchlib.paths import OrchError, is_link, link_dir  # noqa: E402
 
 T = "myapp/add-login"
 # the test's own list (merge.FORBIDDEN is checked against it, not the other way round)
 NEVER = ("push", "--force", "-D", "reset", "checkout", "clean", "--ff-only")
-READ_ONLY = ("rev-parse", "symbolic-ref", "status", "merge-base", "check-ref-format", "rev-list", "diff", "cat-file", "log")
+READ_ONLY = ("rev-parse", "symbolic-ref", "status", "merge-base", "check-ref-format", "rev-list", "diff", "cat-file", "log", "grep", "ls-tree")
 
 
 def rd(path, mode="r"):
@@ -2306,6 +2306,77 @@ class TestClashCheck(GitBase):
         for name in ("project_agents.py", "pa_check.py", "clash.py", "pa_worktree.py", "sessionfacts.py"):
             self.assertNotIn("TaskLock(", rd(os.path.join(src, name)), name)
         self.assertEqual(re.findall(r"TaskLock\(\w+\(\)\)", rd(os.path.join(src, "pa_store.py"))), ["TaskLock(root())"])
+
+
+class TestPrivateNames(GitBase):
+    """The warning about another project's name in what the branch adds; the names here are made up."""
+
+    def setUp(self):
+        GitBase.setUp(self)
+        self.setup_task(commit=False)
+        self.other("teapot", "brew-kettle")
+        self.other("mugtree-0e2f", "glaze-mug")
+
+    def other(self, repo, slug, path=None):
+        self.ok("init", repo, slug, "--repo-path", path or "/home/u/Projects/%s" % repo, "--base", "main",
+                "--mode", "standard", "--request", "Brew")
+
+    def warnings(self):
+        """The `private name:` lines of `merge --check` and of the merge itself, which must agree and change nothing."""
+        self.ready()
+        rc, _, checked = self.merge("--check", "--recheck-ok")
+        self.assertEqual(rc, 0, checked)
+        merged = self.merge_ok()[1]
+        found = [[l[l.index("private name:"):] for l in err.splitlines() if "private name:" in l] for err in (checked, merged)]
+        self.assertEqual(found[0], found[1])
+        self.assertEqual(bool(found[0]), tm.PRIVATE_ADVICE in merged)
+        return found[0]
+
+    def test_a_shown_name_in_code_in_a_new_path_and_in_a_message(self):
+        self.cmd_ok("map", "search", "kettle", "glaze")
+        self.commit(self.wt, "feature.txt", "plain\nlike TeaPot does\nteapots are fine\n")
+        self.commit(self.wt, "mugtree.cfg", "x\n", msg="add the config")
+        self.commit(self.wt, "more.txt", "x\n", msg="copy the MUGTREE_HOME idea")
+        sha = self.tip()[:9]
+        self.assertEqual(sorted(self.warnings()),
+                         sorted(["private name: feature.txt:2 (teapot)", "private name: mugtree.cfg, in its path (mugtree)",
+                                 "private name: message of %s (mugtree)" % sha]))
+
+    def test_a_written_name_counts_without_a_search(self):
+        wr(os.path.join(self.d, "plan.md"), "# Plan\n\nLike teapot/brew-kettle, not mugtree-0e2f/no-such-task.\n")
+        self.commit(self.wt, "feature.txt", "teapot and mugtree\n")
+        self.assertEqual(self.warnings(), ["private name: feature.txt:1 (teapot)"])
+
+    def test_a_page_that_was_shown_counts(self):
+        self.cmd_ok("map", "show", "mugtree-0e2f/glaze-mug")
+        self.commit(self.wt, "feature.txt", "as in mugtree-0e2f\n")
+        self.assertIn("private name: feature.txt:1 (mugtree-0e2f)", self.warnings())
+
+    def test_a_name_the_base_already_has_is_not_reported(self):
+        self.commit(self.repo, "old.txt", "a teapot\n")
+        self.commit(self.repo, "mugtree.md", "x\n")
+        self.git(self.wt, "merge", "--no-ff", "-q", "main")
+        self.cmd_ok("map", "search", "kettle", "glaze")
+        self.commit(self.wt, "feature.txt", "teapot, mugtree\n")
+        self.assertEqual(self.warnings(), [])
+
+    def test_the_own_project_and_the_same_checkout_never_count(self):
+        self.other("myapp", "paint-handle", self.repo)
+        self.other("urn", "brew-urn", self.repo)
+        self.cmd_ok("map", "search", "handle", "urn")
+        self.commit(self.wt, "feature.txt", "myapp and urn\n")
+        self.assertEqual(self.warnings(), [])
+
+    def test_no_search_and_no_mention_gives_no_warning(self):
+        self.commit(self.wt, "feature.txt", "teapot mugtree\n")
+        self.assertEqual(self.warnings(), [])
+
+    def test_a_scan_that_fails_says_so_and_stops_nothing(self):
+        self.cmd_ok("map", "search", "kettle")
+        self.commit(self.wt, "feature.txt", "teapot\n")
+        self.ready()
+        with mock.patch.object(tm, "private_hits", side_effect=OrchError("git diff failed", 1)):
+            self.assertIn("private names not checked: git diff failed", self.merge_ok()[1])
 
 
 if __name__ == "__main__":
