@@ -1,0 +1,619 @@
+"""orch map: what earlier tasks ran into on a file, read each time from the task files (review.md, security-review.md,
+plan.md, status.md, journal.jsonl). Nothing is stored and nothing is written. One Reader is one command's view: the
+briefs and `orch map files` share its selection rules, so they cannot disagree. Python 3.9, standard library only."""
+import os
+import posixpath
+import re
+import time
+
+from . import cli
+from . import dashboard
+from . import findings as fd
+from . import merge
+from . import plan as pl
+from . import prune
+from . import status as st
+from .paths import OrchError, expanduser, status_repo_path, user_home
+
+BUG_CAP, PER_FILE, DECISION_CAP = 6, 4, 2            # a brief's share
+CMD_BUG_CAP, CMD_DECISION_CAP, CMD_TASKS = 12, 6, 5  # `orch map files`
+SUMMARY_CHARS = 150
+FEW_FILES = 3                                        # a step this narrow ties the decisions it cites to its files
+RENAME_HOPS = 10
+MILESTONE_RE = re.compile(r"^m(\d+)-")
+RANK = {"critical": 4, "blocker": 3, "high": 3, "should-fix": 2, "medium": 2, "nit": 1, "low": 1}
+MINOR = ("nit", "low")
+REVIEW_FILES = (("review.md", False), ("security-review.md", True))
+
+
+# -- paths ---------------------------------------------------------------------------------------
+
+MARK = "\x00"                                  # stands for a root that was cut off the front of a path
+LEFT = r"(?<![\w.~/\-\x00])"                       # what follows starts a path, not the middle of one
+PLACEHOLDER_ROOT_RE = re.compile(LEFT + r"(?:<worktree>|<repo>|<wt>|\$WT|W|\.\.\.|\u2026)/")
+ENTRY_SPLIT_RE = re.compile(r"[;,]|(?<!\S)(?:and|&|\+)(?!\S)")
+FILLERS = ("also", "see", "with", "plus", "test", "code", "file")
+NOT_IN_PATH = "\"'<>|*?$={}" + MARK
+EXT_RE = re.compile(r"\.[A-Za-z]\w{0,19}$")
+ABS_WORKTREE_RE = re.compile(r"^(.*?/[^/]*worktrees)/[^/]+/(.+)$")
+REL_WORKTREE_RE = re.compile(r"^\.claude/worktrees/[^/]+/")
+DRIVE_RE = re.compile(r"^[A-Za-z]:/")
+MARKED_RE = re.compile(r"[^\s:#\"'<>|*?$={}\x00]+")
+SPACED_RE = re.compile(r"[^:;,\x00\"<>|*?\n#]*?/[^/:\s]*\.[A-Za-z]\w{0,9}(?=$|[\s:#\"'.)])")
+PROSE_RE = re.compile(r" (?:see|vs|with|also|in) ")
+# a whole relative entry that is one file in a folder, with a space somewhere: nothing but its line numbers may follow
+SPACED_ENTRY_RE = re.compile(r"\s*([^\s:;,\x00\"'<>|*?$={}#()/~][^:;,\x00\"'<>|*?$={}#()]*/[^:;,\x00\"'<>|*?$={}#()]*"
+                             r"\.[A-Za-z]\w{0,9})(?::[\d:\-\u2013 ]*)?\s*$")
+
+
+def _roots(paths):
+    """Absolute roots with `/` separators, longest first; anything else (`unknown`, a sentence) is dropped."""
+    out = set()
+    for p in paths:
+        p = (p or "").replace("\\", "/").rstrip("/")
+        if len(p) > 1 and (p.startswith("/") or DRIVE_RE.match(p)):
+            out.add(p)
+    return sorted(out, key=lambda r: (-len(r), r))
+
+
+def _cut_roots(text, repos, worktrees):
+    """`text` with every known worktree and repo root replaced by MARK. A worktree lies inside its repo, so it goes first."""
+    for r in repos:
+        text = re.sub(LEFT + re.escape(r) + r"/\.claude/worktrees/[^/\s]+/", MARK, text)
+    for r in list(worktrees) + list(repos):
+        text = re.sub(LEFT + re.escape(r) + "/", MARK, text)
+    return text
+
+
+def _chunks(text):
+    """[(piece, is_comment)] in order. A `(` after a space opens a comment; one inside a word belongs to the path."""
+    out, buf, stack = [], [], []
+
+    def flush():
+        if buf:
+            out.append(("".join(buf), "comment" in stack))
+            del buf[:]
+
+    for i, ch in enumerate(text):
+        if ch == "(":
+            if i == 0 or text[i - 1].isspace() or text[i - 1] in ",;":
+                flush()
+                stack.append("comment")
+                continue
+            stack.append("word")
+        elif ch == ")" and stack:
+            if stack[-1] == "comment":
+                flush()
+                stack.pop()
+                continue
+            stack.pop()
+        buf.append(ch)
+    flush()
+    return out
+
+
+def _foreign_worktree(path, names):
+    """The repo part of an absolute path into a worktree no known root covers, when it names this repo; else None."""
+    m = ABS_WORKTREE_RE.match(path)
+    if not m:
+        return None
+    for seg in m.group(1).lower().split("/"):
+        if any(seg == n or seg.startswith((n + "-", n + ".")) for n in names):
+            return m.group(2)
+    return None
+
+
+def _finish(word, marked, names):
+    """One candidate word as a repo-relative path, or None."""
+    path = re.sub(r"/{2,}", "/", word).rstrip("/")
+    if not marked and (path.startswith("/") or DRIVE_RE.match(path)):
+        path = _foreign_worktree(path, names)
+        if path is None:
+            return None
+        marked = True
+    while path.startswith("./"):
+        path = path[2:]
+    cut = REL_WORKTREE_RE.sub("", path)
+    if cut != path:
+        path, marked = cut, True
+    parts = path.split("/")
+    if not path or ".." in parts or path.startswith(("/", "~", "-")) or not re.search(r"\w", path):
+        return None
+    if not marked and len(parts) == 1 and not EXT_RE.search(path):
+        return None
+    return path
+
+
+def _marked_word(rest):
+    """(path text, its length) right after a cut root: the word, or up to the file name when a folder holds a space."""
+    m = MARKED_RE.match(rest)
+    if not m or rest[m.end():m.end() + 1] in ("*", "?"):
+        return None, m.end() if m else 0
+    if not EXT_RE.search(m.group(0).rstrip(".")):
+        wide = SPACED_RE.match(rest)
+        if wide and wide.end() > m.end() and not PROSE_RE.search(wide.group(0)):
+            return wide.group(0), wide.end()
+    return m.group(0).rstrip(".)]"), m.end()
+
+
+def _plain_word(word):
+    """A word of a `file:` value without its line numbers and punctuation, or None when it is code or a pattern."""
+    if "](" in word:                                        # a Markdown link
+        word = word.split("](")[0].lstrip("[")
+    if word.startswith("**"):
+        word = word[2:]
+    if word.endswith("**"):
+        word = word[:-2]
+    word = word.strip("\"'")
+    drive = word[:2] if DRIVE_RE.match(word) else ""
+    word = drive + re.split(r"[:#]", word[len(drive):], maxsplit=1)[0]
+    word = word.rstrip(".!\u2026\"'")
+    if word.endswith("]") and "[" not in word:
+        word = word[:-1]
+    if word.startswith("[") and "]" not in word:
+        word = word[1:]
+    return None if any(c in word for c in NOT_IN_PATH) else word
+
+
+def repo_paths(value, repos, worktrees=()):
+    """The repo-relative `/` paths a hand-written `file:` value (or a plan's `files:` line) names, in order. `repos` and
+    `worktrees` are the roots that are cut off absolute paths. What cannot be read gives no path."""
+    repos, worktrees = _roots(repos), _roots(worktrees)
+    names = set(r.rsplit("/", 1)[-1].lower() for r in repos)
+    text = (value or "").replace(MARK, "").replace("`", "").replace("\\", "/")
+    text = re.sub(LEFT + r"~/", lambda m: user_home().replace("\\", "/").rstrip("/") + "/", text)
+    text = PLACEHOLDER_ROOT_RE.sub("", _cut_roots(text, repos, worktrees))
+    out = []
+
+    def keep(path):
+        if path and path not in out:
+            out.append(path)
+
+    start = True                        # the next word starts an entry, where a bare file name counts
+    for chunk, comment in _chunks(text):
+        for n, entry in enumerate(ENTRY_SPLIT_RE.split(chunk)):
+            if n and not comment:
+                start = True
+            pos, skip = 0, False
+            whole = SPACED_ENTRY_RE.match(entry) if start and not comment else None
+            if whole and " " in whole.group(1) and not PROSE_RE.search(whole.group(1)):
+                first = whole.group(1).split()[0]
+                if "/" in first and not EXT_RE.search(first):      # the space cuts a folder's name, not two paths
+                    keep(_finish(whole.group(1), False, names))
+                    start = False
+                    continue
+            while True:
+                m = re.compile(r"\S+").search(entry, pos)
+                if not m:
+                    break
+                pos = m.end()
+                token = m.group(0)
+                if MARK in token:
+                    at = m.start() + token.index(MARK) + 1
+                    word, length = _marked_word(entry[at:])
+                    pos = max(at + length, at)
+                    if word and not skip:
+                        keep(_finish(word, True, names))
+                    start = False
+                    continue
+                filler = token.endswith(":") or token.lower() in FILLERS
+                word = _plain_word(token)
+                if word and not skip:
+                    path = _finish(word, False, names)
+                    if path and ("/" in path or "/" in word or (start and not comment)):
+                        keep(path)
+                    elif not path and start and (word.startswith("/") or DRIVE_RE.match(word)):
+                        skip = True     # somewhere else's file: what follows in this entry may be the rest of its path
+                if not filler and not comment:
+                    start = False
+    return out
+
+
+def arg_path(value, repos, worktrees=()):
+    """A path given on the command line (relative to the repo, or absolute) as a repo-relative `/` path, else None."""
+    text = re.sub(r":\d[\d\-:, ]*$", "", value.strip()).replace("\\", "/")
+    if text.startswith("~/"):
+        text = expanduser(text).replace("\\", "/")
+    if text.startswith("/") or DRIVE_RE.match(text):
+        repos, worktrees = _roots(repos), _roots(worktrees)
+        for form in (text, os.path.realpath(text).replace("\\", "/")):
+            cut = _cut_roots(form, repos, worktrees)
+            if cut.startswith(MARK):
+                text = cut[1:]
+                break
+        else:
+            return None
+    text = posixpath.normpath(text) if text else ""
+    return None if text in ("", ".", "..") or text.startswith("../") else text
+
+
+# -- renames -------------------------------------------------------------------------------------
+
+def renames(repo):
+    """{old path: new path} of the repo's history, the newest rename of each old path. {} on any git failure."""
+    out = {}
+    if not repo or not os.path.isdir(repo):
+        return out
+    try:
+        res = merge.git(repo, "log", "-M", "--diff-filter=R", "--name-status", "--no-show-signature", "-z", "--format=")
+    except (OSError, OrchError, ValueError):
+        return out
+    if not res.ok:
+        return out
+    parts = res.out.split("\0")
+    i = 0
+    while i + 2 < len(parts):
+        if re.match(r"^R\d*$", parts[i].strip()):
+            out.setdefault(parts[i + 1], parts[i + 2])
+            i += 3
+        else:
+            i += 1
+    return out
+
+
+def present_path(path, moved):
+    """Where a file at `path` is now, following at most RENAME_HOPS renames and stopping on a cycle."""
+    seen, cur = {path}, path
+    for _ in range(RENAME_HOPS):
+        nxt = moved.get(cur)
+        if nxt is None or nxt in seen:
+            break
+        seen.add(nxt)
+        cur = nxt
+    return cur
+
+
+# -- text ----------------------------------------------------------------------------------------
+
+def one_line(text, width=SUMMARY_CHARS):
+    text = (text or "").encode("utf-8", "replace").decode("utf-8")
+    text = " ".join(dashboard.CTRL_RE.sub(" ", text).split())
+    return text if len(text) <= width else text[:width - 1].rstrip() + "\u2026"
+
+
+def names_file(text, rel):
+    """True when `text` names the repo path `rel`: the path itself, or a file name of 6 characters or more that no
+    other folder is written in front of."""
+    if re.search(r"(?<![\w.\-])" + re.escape(rel) + r"(?![\w/\-]|\.\w)", text):
+        return True
+    base = rel.rsplit("/", 1)[-1]
+    if len(base) < 6 or "." not in base:
+        return False
+    for m in re.finditer(r"[\w.\-/]*" + re.escape(base) + r"(?![\w/\-]|\.\w)", text):
+        token = m.group(0)
+        while token.startswith("./"):
+            token = token[2:]
+        if token.rsplit("/", 1)[-1] == base and ("/" + rel).endswith("/" + token.lstrip("/")):
+            return True
+    return False
+
+
+# -- the record ----------------------------------------------------------------------------------
+
+def status_repo(task_dir):
+    """The existing folder a status.md `repo:` line names, or None. Old files add `, main at …` after the path."""
+    value = status_repo_path(os.path.join(task_dir, "status.md"))
+    if not value:
+        return None
+    for text in (value, value.split(", ")[0]):
+        text = expanduser(text.strip())
+        if os.path.isabs(text) and os.path.isdir(text):
+            return text
+    return value.split(", ")[0].strip()
+
+
+def _key(path):
+    return os.path.normcase(os.path.realpath(path))
+
+
+class Source(object):
+    """One folder whose review files and plan may be read: a finished task, a milestone of one, or an earlier milestone
+    of the asker's own program (end = infinity: newer than every finished task)."""
+
+    def __init__(self, slug, folder, label, ms, end, repos, worktrees):
+        self.slug, self.folder, self.label, self.ms, self.end = slug, folder, label, ms, end
+        self.repos, self.worktrees = repos, worktrees
+
+    @property
+    def ref(self):
+        return "%s/%s" % (self.slug, self.label) if self.label else self.slug
+
+    @property
+    def order(self):
+        """Newest first: the end time, then, among the own program's milestones, the later one."""
+        return (-self.end, -self.ms if self.end == float("inf") else 0)
+
+
+class Reader(object):
+    """The record of one project: `repo_dir` is its tasks folder, `repo_path` its checkout (or None)."""
+
+    def __init__(self, repo_dir, repo_path):
+        self.repo_dir = os.path.normpath(repo_dir)
+        self.repo_path = repo_path if repo_path and repo_path != "unknown" else None
+        self._moved = None
+        self._tasks = None
+
+    @property
+    def moved(self):
+        if self._moved is None:
+            self._moved = renames(self.repo_path)
+        return self._moved
+
+    def _roots_of(self, *values):
+        out = []
+        for v in values:
+            if v and os.path.isabs(v):
+                out.extend((v, os.path.realpath(v)))
+        return out
+
+    def tasks(self):
+        """[(slug, dir, own_folder, repo, worktree)] of this project: the tasks of its tasks folder, and any other whose
+        status `repo:` is the same real folder."""
+        if self._tasks is None:
+            self._tasks = []
+            here = _key(self.repo_dir)
+            want = _key(self.repo_path) if self.repo_path else None
+            for _, slug, task_dir in dashboard.task_dirs(os.path.dirname(self.repo_dir)):
+                try:
+                    own_folder = _key(os.path.dirname(task_dir)) == here
+                    repo = status_repo(task_dir)
+                    if not own_folder and not (want and repo and os.path.isabs(repo) and _key(repo) == want):
+                        continue
+                    with open(os.path.join(task_dir, "status.md"), encoding="utf-8", errors="replace") as fh:
+                        text = fh.read()
+                    m = re.search(r"^- worktree:[ \t]*(.*)$", text, re.M)
+                    worktree = st.clean_value("worktree", m.group(1)).value if m else None
+                except Exception:
+                    continue
+                self._tasks.append((slug, task_dir, own_folder, repo, worktree))
+        return self._tasks
+
+    def sources(self, before=None, own_slug=None, own_ms=None):
+        """The folders D3 allows: finished, not abandoned tasks that ended before `before` (epoch; None: all), and, of
+        the asker's own program (`own_slug` in this tasks folder), the milestones below `own_ms`."""
+        out = []
+        for slug, task_dir, own_folder, repo, worktree in self.tasks():
+            own = own_folder and slug == own_slug
+            try:
+                if own:
+                    end = float("inf")
+                    if own_ms is None:
+                        continue
+                else:
+                    facts = prune.task_facts(os.path.basename(os.path.dirname(task_dir)), slug, task_dir)
+                    closed = prune._journal_end(task_dir)
+                    if (facts["state"] not in prune.finished_states() or facts["state"] == "abandoned"
+                            or (closed and closed[0] == "abandoned")):
+                        continue
+                    end = facts["end"]
+                    if before is not None and (end is None or end >= before):
+                        continue
+                    end = end or 0.0
+                repos = self._roots_of(repo, self.repo_path)
+                worktrees = self._roots_of(worktree)
+                if not own:
+                    out.append(Source(slug, task_dir, "", 0, end, repos, worktrees))
+                for name in dashboard.real_dirs(task_dir):
+                    m = MILESTONE_RE.match(name)
+                    if not m or (own and int(m.group(1)) >= own_ms):
+                        continue
+                    out.append(Source(slug, os.path.join(task_dir, name), name.split("-", 1)[0], int(m.group(1)), end,
+                                      repos, worktrees))
+            except Exception:
+                continue
+        return out
+
+    def _match(self, paths, files):
+        """The first of `files` that one of `paths` is, under its own name or its present one."""
+        for p in paths:
+            if p in files:
+                return p
+            now = present_path(p, self.moved)
+            if now in files:
+                return now
+        return None
+
+    def bugs(self, files, before=None, own_slug=None, own_ms=None, cap=BUG_CAP, per_file=PER_FILE):
+        files = list(files)
+        found = []
+        if not files:
+            return found
+        for src in self.sources(before, own_slug, own_ms):
+            for name, security in REVIEW_FILES:
+                path = os.path.join(src.folder, name)
+                if not os.path.exists(path):
+                    continue
+                try:
+                    for f in fd.parse(path, security).findings:
+                        if f.state == "disputed":
+                            continue
+                        paths = repo_paths(f.file, src.repos, src.worktrees)
+                        file = self._match(paths, files)
+                        if file is None:
+                            continue
+                        if f.severity in MINOR and all(p.lower().endswith(".md") for p in paths):
+                            continue
+                        resolved = f.resolution and not fd.PLACEHOLDER_RE.match(f.resolution)
+                        found.append((src.order + (-RANK.get(f.severity, 0), f.number, -src.ms, src.slug), {
+                            "file": file, "severity": f.severity or "severity-unknown",
+                            "fixed": bool(f.state == "closed" or resolved), "slug": src.slug, "milestone": src.label,
+                            "ref": src.ref, "id": f.id, "summary": one_line(f.summary)}))
+                except Exception:
+                    continue
+        out, used = [], {}
+        for _, bug in sorted(found, key=lambda x: x[0]):
+            if len(out) >= cap:
+                break
+            if used.get(bug["file"], 0) >= per_file:
+                continue
+            used[bug["file"]] = used.get(bug["file"], 0) + 1
+            out.append(bug)
+        return out
+
+    def _aliases(self, files):
+        """{file: [file and its earlier names]}."""
+        out = dict((f, [f]) for f in files)
+        for old in self.moved:
+            now = present_path(old, self.moved)
+            if now in out and old != now:
+                out[now].append(old)
+        return out
+
+    def _plan(self, src):
+        path = os.path.join(src.folder, "plan.md")
+        return pl.parse_file(path) if os.path.isfile(path) else None
+
+    def _step_paths(self, src, step):
+        out = []
+        for name in ("files", "context"):
+            for line in (step.field_text(name) or "").split("\n"):
+                out.extend(p for p in repo_paths(line, src.repos, src.worktrees) if p not in out)
+        return out
+
+    def decisions(self, files, before=None, own_slug=None, own_ms=None, cap=DECISION_CAP):
+        """Decisions of earlier plans whose text names one of `files`, or that a step with at most FEW_FILES files, one
+        of them among `files`, cites. The named ones first, then newest task first."""
+        from . import views  # here: views imports brief, which may import this module
+        files = list(files)
+        found = []
+        if not files:
+            return found
+        aliases = self._aliases(files)
+        for src in self.sources(before, own_slug, own_ms):
+            try:
+                plan = self._plan(src)
+                if plan is None:
+                    continue
+                texts = {}
+                for _, did, text in views.decision_entries(plan):
+                    texts.setdefault(did, []).append(text)
+                if not texts:
+                    continue
+                cited = {}
+                for step in plan.binding_blocks():
+                    paths = self._step_paths(src, step)
+                    if len(paths) > FEW_FILES:
+                        continue
+                    file = self._match(paths, files)
+                    if file is None:
+                        continue
+                    for did in re.findall(r"(?<![\w\-])D\d+(?![\w])", step.text()):
+                        cited.setdefault(did, file)
+                for did, entries in texts.items():
+                    named = next((f for f in files if any(names_file(t, a) for t in entries for a in aliases[f])), None)
+                    file = named or cited.get(did)
+                    if file is None:
+                        continue
+                    text = re.sub(r"^(?:-|###)\s+", "", entries[-1]).replace("**", "")
+                    text = re.sub(r"^%s(?!\d)\s*(?:\([^)]*\))?\s*[\u2014\u2013:.\-]*\s*" % did, "", text, flags=re.I)
+                    number = int(did[1:])
+                    found.append(((0 if named else 1,) + src.order + (-src.ms, -number, src.slug), {
+                        "file": file, "id": did, "slug": src.slug, "milestone": src.label, "ref": src.ref,
+                        "text": one_line(text)}))
+            except Exception:
+                continue
+        return [d for _, d in sorted(found, key=lambda x: x[0])][:cap]
+
+    def tasks_naming(self, files, before=None, own_slug=None, cap=CMD_TASKS):
+        """[(slug, end)] of the newest finished tasks whose plan names one of `files` (a step's `files:` or `context:`,
+        or the full path anywhere in the plan)."""
+        files = list(files)
+        if not files:
+            return []
+        aliases = self._aliases(files)
+        wanted = [a for names in aliases.values() for a in names]
+        hits = {}
+        for src in self.sources(before):
+            task_dir = os.path.dirname(src.folder) if src.label else src.folder
+            if src.slug == own_slug or task_dir in hits:
+                continue
+            try:
+                plan = self._plan(src)
+                if plan is None:
+                    continue
+                if any(re.search(r"(?<![\w.\-])" + re.escape(a) + r"(?![\w/\-]|\.\w)", plan.text) for a in wanted) or any(
+                        self._match(self._step_paths(src, step), files) for step in plan.binding_blocks()):
+                    hits[task_dir] = (src.slug, src.end)
+            except Exception:
+                continue
+        return sorted(hits.values(), key=lambda h: (-h[1], h[0]))[:cap]
+
+
+def bugs_for(repo_dir, repo_path, files, before, own_slug=None, own_ms=None):
+    """The bugs earlier tasks' reviews found in `files` (repo-relative, `/`), in display order. Pure reads."""
+    return Reader(repo_dir, repo_path).bugs(files, before, own_slug, own_ms)
+
+
+def decisions_for(repo_dir, repo_path, files, before, own_slug=None, own_ms=None):
+    """The decisions of earlier plans about `files`, in display order. Pure reads."""
+    return Reader(repo_dir, repo_path).decisions(files, before, own_slug, own_ms)
+
+
+def bug_line(bug):
+    return "- %s: %s, %s (%s %s): %s" % (bug["file"], bug["severity"], "fixed" if bug["fixed"] else "not confirmed fixed",
+                                        bug["ref"], bug["id"], bug["summary"])
+
+
+def decision_line(dec):
+    return "- %s: %s (%s): %s" % (dec["file"], dec["id"], dec["ref"], dec["text"])
+
+
+# -- orch map ------------------------------------------------------------------------------------
+
+def cmd_files(ns):
+    task_dir = cli.get_task(ns, infer=True)
+    status = cli.load_status(task_dir)
+    repo = status_repo(task_dir)
+    if not repo or not os.path.isabs(repo):
+        raise OrchError("no repo: path in %s/status.md" % task_dir, 1)
+    worktree = st.clean_value("worktree", status.get("worktree")).value
+    roots = [repo, os.path.realpath(repo)]
+    trees = [worktree, os.path.realpath(worktree)] if os.path.isabs(worktree) else []
+    files = []
+    for value in ns.paths:
+        rel = arg_path(value, roots, trees)
+        if rel is None:
+            raise OrchError("%r is not a path inside %s" % (value, repo), 1)
+        if rel not in files:
+            files.append(rel)
+    program, ms = cli.program_info(status)
+    reader = Reader(os.path.dirname(task_dir), repo)
+    state = st.classify(st.read_text_like_index(cli.status_path(task_dir)), task_dir)
+    own = None if state in st.INDEX_TERMINAL else os.path.basename(task_dir)   # a finished task is an earlier one
+    own_ms = ms if program else None
+    bugs = reader.bugs(files, None, own, own_ms, cap=CMD_BUG_CAP, per_file=CMD_BUG_CAP)
+    decisions = reader.decisions(files, None, own, own_ms, cap=CMD_DECISION_CAP)
+    tasks = reader.tasks_naming(files, None, own)
+    if cli.tag(ns):
+        print("map files%s" % cli.tag(ns))
+    if not (bugs or decisions or tasks):
+        print("nothing found in earlier tasks for %s" % ", ".join(files))
+        return 0
+    if bugs:
+        print("bugs reviews found (newest task first):")
+        for bug in bugs:
+            print(bug_line(bug))
+    if decisions:
+        print("decisions:")
+        for dec in decisions:
+            print(decision_line(dec))
+    if tasks:
+        print("finished tasks whose plan names these files:")
+        for slug, end in tasks:
+            day = time.strftime("%Y-%m-%d", time.gmtime(end)) if end else "date unknown"
+            print("- %s (%s)" % (slug, day))
+    return 0
+
+
+def cmd_map(ns, extra):
+    if ns.action == "files":
+        return cmd_files(ns)
+    raise OrchError("map takes an action: files", 1)
+
+
+def register(add):
+    sp = add("map", cmd_map, "what earlier tasks ran into: `map files PATH...` (read-only)")
+    actions = sp.add_subparsers(dest="action", metavar="ACTION")
+    files = actions.add_parser("files", help="bugs, decisions and finished tasks of these files", allow_abbrev=False)
+    files.add_argument("paths", nargs="+", metavar="PATH", help="relative to the repo, or absolute")
+    files.add_argument("-t", "--task", dest="task_sub", default=cli.argparse.SUPPRESS)
