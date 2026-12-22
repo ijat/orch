@@ -127,6 +127,8 @@ type World = {
   paDo?: (args: string[]) => Ran | Promise<Ran>
   // A wake (`prompt.submit`) does not resolve until this settles: the turn it started is still running.
   submitHang?: Promise<unknown>
+  // The pane's `orch status` reads started while this is set answer only when it settles, with what was on disk then.
+  statusHang?: Promise<unknown>
 }
 
 const INDEX: IndexStatus = {
@@ -326,7 +328,8 @@ function world(on: On, result: Ran = { exitCode: 0, stdout: OUTPUT, stderr: '' }
     const ran = isIndex ? w.index
       : w.refuseSession && e.argv.includes('--session') ? { exitCode: 1, stdout: '', stderr: "orch: unrecognized argument '--session'" }
       : w.result
-    return { value: { ...ran, isStdoutTruncated: false, isStderrTruncated: false } }
+    const read = () => ({ value: { ...ran, isStdoutTruncated: false, isStderrTruncated: false } })
+    return !isIndex && w.statusHang ? w.statusHang.then(read) : read()
   })
   on('turn.complete', () => ({ text: '' }))
   on('prompt.read', () => ({ value: { text: w.box, cursor: w.box.length } }))
@@ -2989,6 +2992,169 @@ test('a second Send while the first wake is still running writes its answers, an
   release()
   await first
   expect(await allText(ui)).toContain('orch answers failed: orch: boom')
+  await ui.unmount()
+})
+
+// -- what a writer of answers knows while its wake is still running ----------------------------------
+
+const gone = (n: number, over: Partial<StatusQuestion> = {}) =>
+  mkq(n, { status: 'answered', answer: 'Change', answered: '2026-10-29T10:31Z', ...over })
+// The next `orch answers` leaves `open` (and `sent` in the history) on disk.
+const writes = (w: World, open: StatusQuestion[], sent: StatusQuestion[]) => {
+  w.onAnswers = () => { w.result = { exitCode: 0, stdout: output(withQs(PROGRAM, open, sent, sent.length)), stderr: '' } }
+}
+// Every wake from here stays unresolved until the returned call.
+const holdWake = (w: World) => {
+  let release = () => {}
+  w.submitHang = new Promise<void>(done => { release = done })
+  return () => release()
+}
+const lastPairs = (w: World) => {
+  const argv = w.answers.at(-1) ?? []
+  return argv.slice(argv.indexOf('--') + 1)
+}
+
+test('with the wake held, a sent question is not offered, counted or sent again', async ($, on) => {
+  const { ui, w, clock } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2)])])
+  writes(w, [mkq(2)], [gone(1)])
+  const release = holdWake(w)
+  await ui.press({ key: 'app/build:Q1:o1' })
+  const first = ui.press({ key: 'send:app/build' })
+  await clock.settle()
+  expect(w.wakes).toHaveLength(1)
+  expect(await buttonText(ui, 'needs-fold:app/build')).toMatch(/· 1 (open|ready to send) /)
+  expect(await allText(ui)).toContain('Should item 2 change?')   // the next open one comes into view
+  writes(w, [], [gone(1), gone(2)])
+  await ui.press({ key: 'app/build:Q2:o1' })
+  const second = ui.press({ key: 'send:app/build' })
+  await clock.settle()
+  expect(lastPairs(w)).toEqual(['Q2', 'Change'])
+  release()
+  await first
+  await second
+  await ui.unmount()
+})
+
+test('a sent question of a loaded second group is not offered again, also when its group cannot be read again', async ($, on) => {
+  const open = [mkq(1, { group: 'look' }), mkq(3, { group: 'api' }), mkq(4, { group: 'api' })]
+  const api = (ids: StatusQuestion[]) => output({ ...withQs(PROGRAM, open), questions: { ...qblock(open), open_group: 'api', open: ids } })
+  const { ui, w, clock } = await pane($, on, [withQs(PROGRAM, open)])
+  w.groups.api = api(open.slice(1))
+  const release = holdWake(w)
+  w.onAnswers = () => {
+    w.groups = {}   // the group read after the write fails: what was fetched before is all the pane holds
+    w.result = { exitCode: 0, stdout: output(withQs(PROGRAM, [open[0]!, open[2]!], [gone(3, { group: 'api' })], 1)), stderr: '' }
+  }
+  await ui.press({ key: 'group:app/build:api' })
+  await ui.press({ key: 'app/build:Q3:o1' })
+  const first = ui.press({ key: 'send:app/build' })
+  await clock.settle()
+  expect(w.wakes).toHaveLength(1)
+  expect(await allText(ui)).toContain('Should item 4 change?')
+  expect(await buttonText(ui, 'row:app/build:Q3') ?? '').not.toMatch(/(open|ready to send)$/)
+  expect(await ui.find({ type: 'Button', key: 'app/build:Q3:o0' })).toBeUndefined()
+  await ui.press({ key: 'app/build:Q4:o1' })
+  const second = ui.press({ key: 'send:app/build' })
+  await clock.settle()
+  expect(lastPairs(w)).toEqual(['Q4', 'Change'])
+  release()
+  await first
+  await second
+  await ui.unmount()
+})
+
+test('a poll in flight since before the write is waited out, then the status is read again', async ($, on) => {
+  const { ui, w, clock } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2)])])
+  let answer = () => {}
+  w.statusHang = new Promise<void>(done => { answer = done })
+  await clock.advance(8000)   // the poll starts and reads the file as it is now
+  w.statusHang = undefined
+  writes(w, [mkq(2)], [gone(1)])
+  const release = holdWake(w)
+  await ui.press({ key: 'app/build:Q1:o1' })
+  const first = ui.press({ key: 'send:app/build' })
+  await clock.settle()
+  expect(w.wakes).toHaveLength(0)   // waiting for the poll
+  answer()
+  await clock.advance(200)
+  expect(w.wakes).toHaveLength(1)
+  expect(await buttonText(ui, 'needs-fold:app/build')).toMatch(/· 1 (open|ready to send) /)
+  expect(await allText(ui)).toContain('Should item 2 change?')
+  release()
+  await first
+  await ui.unmount()
+})
+
+test('a failed read after the write frees Send and still wakes once', async ($, on) => {
+  const { ui, w, clock } = await pane($, on, [withQs(PROGRAM, [mkq(1), mkq(2)])])
+  w.onAnswers = () => { w.result = { exitCode: 1, stdout: '', stderr: 'orch: boom' } }
+  const release = holdWake(w)
+  await ui.press({ key: 'app/build:Q1:o1' })
+  const reads = w.runs.length
+  const first = ui.press({ key: 'send:app/build' })
+  await clock.settle()
+  expect(w.runs.length).toBe(reads + 1)   // the read after the write was tried
+  expect(w.wakes).toHaveLength(1)
+  expect(await allText(ui)).not.toContain('sending…')
+  release()
+  await first
+  expect(w.wakes).toHaveLength(1)
+  await ui.unmount()
+})
+
+test('a changed answer shows as changed while its wake is held', async ($, on) => {
+  const sent = (answer: string) => q7Sent(answer, { detail: 'full', options: Q7_OPTIONS })
+  const task = (answer: string) => withQs(PROGRAM, [mkq(9)], [sent(answer)], 1)
+  const { ui, w, clock } = await pane($, on, [task('Add a limit')])
+  w.ids = extraOut(task('Add a limit'), q7Full('Add a limit'))
+  w.onChange = () => {
+    w.ids = extraOut(task('No limit'), q7Full('No limit'))
+    w.result = { exitCode: 0, stdout: output(task('No limit')), stderr: '' }
+  }
+  const release = holdWake(w)
+  await ui.press({ key: 'nav-prev:app/build' })
+  await ui.press({ key: 'chg:app/build:Q7:o1' })
+  const change = ui.press({ key: 'chg-send:app/build' })
+  await clock.settle()
+  expect(w.wakes).toHaveLength(1)
+  expect(await buttonText(ui, 'chg:app/build:Q7:o1')).toMatch(/^● No limit +your answer$/)
+  release()
+  await change
+  await ui.unmount()
+})
+
+test('with Auto-answer on, a Send wakes once, also when the write brings up a question it could answer', async ($, on) => {
+  const { ui, w, clock } = await pane($, on, [withQs(PROGRAM, [critical(1)])])
+  await ui.press({ key: 'tab:more' })
+  await ui.press({ key: 'opt-auto' })
+  await ui.press({ key: 'tab:more' })   // and back
+  writes(w, [mkq(2)], [gone(1, { answer: 'Delete' })])
+  const release = holdWake(w)
+  await ui.press({ key: 'app/build:Q1:o0' })
+  const send = ui.press({ key: 'send:app/build' })
+  await clock.settle()
+  expect(w.answers).toHaveLength(1)
+  expect(w.wakes).toHaveLength(1)
+  expect(await allText(ui)).toContain('Should item 2 change?')
+  release()
+  await send
+  await ui.unmount()
+})
+
+test('what Auto-answer has answered is not offered while its wake is held', async ($, on) => {
+  const { ui, w, clock } = await pane($, on, [withQs(PROGRAM, [mkq(1), critical(2)])])
+  writes(w, [critical(2)], [gone(1, { status: 'assumed', answer: 'Keep' })])
+  const release = holdWake(w)
+  await ui.press({ key: 'tab:more' })
+  const auto = ui.press({ key: 'opt-auto' })
+  await clock.settle()
+  expect(w.wakes).toHaveLength(1)
+  await ui.press({ key: 'tab:more' })   // and back
+  expect(await buttonText(ui, 'needs-fold:app/build')).toContain('· 1 open ')
+  expect(await allText(ui)).toContain('Delete item 2 for good?')
+  expect(await ui.find({ type: 'Button', key: 'app/build:Q1:o0' })).toBeUndefined()
+  release()
+  await auto
   await ui.unmount()
 })
 

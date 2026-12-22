@@ -1346,6 +1346,7 @@ async function autoPass($: EngineInterface) {
       if (pairs.length === 0 || autoFailed.get(t.id) === sig) continue
       const r = await runAnswers($, t.id, pairs, true)
       if (r.ok) {
+        await dropFetched($, t.id, pairs.map(p => p[0]))
         autoFailed.delete(t.id)
         autoDone.set(t.id, new Set([...(autoDone.get(t.id) ?? []), ...pairs.map(([id]) => id)]))
         landed = true
@@ -1355,6 +1356,7 @@ async function autoPass($: EngineInterface) {
       }
     }
     if (landed) {
+      await readAfterWrite($)
       await wake($)
       autoBusy = false
       await fetchStatus($)
@@ -1364,7 +1366,7 @@ async function autoPass($: EngineInterface) {
   }
 }
 
-async function afterFetch($: EngineInterface, data: StatusJson) {
+async function afterFetch($: EngineInterface, data: StatusJson, answering = true) {
   try {
     await loadDrafts($)
     const q = await readQ($)
@@ -1377,7 +1379,7 @@ async function afterFetch($: EngineInterface, data: StatusJson) {
     await reconcile($)
     for (const t of data.tasks) await ensureFull($, t.id)
     await notifyNew($, data)
-    await autoPass($)
+    if (answering) await autoPass($)
   } catch {
     // Questions are an extra on the poll: a failure here never costs the status.
   }
@@ -1387,6 +1389,30 @@ async function fetchStatus($: EngineInterface): Promise<StatusJson | null> {
   const data = await fetchStatusOnce($)
   if (data) await afterFetch($, data)
   return data
+}
+
+// The read a writer of answers does before it wakes or frees its lock, so the pane knows what it has just written. A
+// poll in flight may have started before the write: it is waited out (about 2 s), then this starts its own. It
+// auto-answers nothing (that wakes by itself), and a failure leaves the last good data.
+const READ_WAIT_MS = 100
+const READ_WAIT_STEPS = 20
+async function readAfterWrite($: EngineInterface) {
+  try {
+    for (let i = 0; i < READ_WAIT_STEPS && inFlight; i++) await $.clock.sleep(READ_WAIT_MS)
+    const data = await fetchStatusOnce($)
+    if (data) await afterFetch($, data, false)
+  } catch {
+    // The answers are written either way.
+  }
+}
+
+// A question just answered is open no more in any list fetched for its task, whether or not a read lands.
+function dropFetched($: EngineInterface, taskId: string, ids: readonly string[]) {
+  return patchQ($, q => ({
+    ...q,
+    fetched: Object.fromEntries(Object.entries(q.fetched).map(([key, list]) =>
+      [key, key.startsWith(`${taskId}\n`) ? list.filter(x => !ids.includes(x.id)) : list])),
+  }))
 }
 
 async function isOpen($: EngineInterface) {
@@ -2343,36 +2369,44 @@ async function afterWrite($: EngineInterface, t: StatusTask, text: string, saved
 
 // Send: every confirmed answer of a question the confirmed ones show goes in one `orch answers`; on success, one wake.
 // A failure keeps the drafts. `last`: the question the button counted as the last one to ask; it is confirmed first,
-// while it still is that.
+// while it still is that. The lock is held until the answers are written and read back.
 async function sendTask($: EngineInterface, t: StatusTask, last: string | null) {
   if ((await readQ($)).sending[t.id]) return
   await setQ($, t.id, { sending: true, error: null })
-  await settleTyped($, t.id)
-  const now = await viewNow($, t)
-  const open = now.current
-  if (open && open.id === last && !isSent(open) && isLastToAsk(now.openIds, now.mine, open.id)) await confirmQuestion($, t, open)
-  // A draft of a group not loaded this session (after a restart) is checked against that group's list first.
-  const q = await readQ($)
-  const groups = confirmedOf((await draftsOf($))[t.id]).flatMap(([, d]) => (d.group !== null && d.group !== t.questions?.open_group
-    && q.fetched[groupKey(t.id, d.group)] === undefined ? [d.group] : []))
-  for (const label of new Set(groups)) await loadGroup($, label)
-  const v = await viewNow($, t)
-  const pairs = sendPairs(v.known, v.mine, null, v.sent)
-  if (pairs.length === 0) {
-    await setQ($, t.id, { sending: false })
-    return
+  let after: QPatch = {}
+  let sent = 0
+  try {
+    await settleTyped($, t.id)
+    const now = await viewNow($, t)
+    const open = now.current
+    if (open && open.id === last && !isSent(open) && isLastToAsk(now.openIds, now.mine, open.id)) await confirmQuestion($, t, open)
+    // A draft of a group not loaded this session (after a restart) is checked against that group's list first.
+    const q = await readQ($)
+    const groups = confirmedOf((await draftsOf($))[t.id]).flatMap(([, d]) => (d.group !== null && d.group !== t.questions?.open_group
+      && q.fetched[groupKey(t.id, d.group)] === undefined ? [d.group] : []))
+    for (const label of new Set(groups)) await loadGroup($, label)
+    const v = await viewNow($, t)
+    const pairs = sendPairs(v.known, v.mine, null, v.sent)
+    if (pairs.length === 0) return
+    const r = await runAnswers($, t.id, pairs, false)
+    if (!r.ok) {
+      const stale = r.stale
+      if (stale) await writeDrafts($, all => withoutDrafts(all, t.id, [stale]))
+      after = { error: stale ? `${r.error}. The draft for ${stale} was dropped; send again.` : r.error }
+      return
+    }
+    const ids = pairs.map(p => p[0])
+    await dropFetched($, t.id, ids)
+    await readAfterWrite($)
+    await writeDrafts($, all => withoutDrafts(all, t.id, ids))
+    after = { current: null, viewing: null, pinned: null, error: null }
+    sent = ids.length
+  } finally {
+    await setQ($, t.id, { ...after, sending: false })
   }
-  const r = await runAnswers($, t.id, pairs, false)
-  if (!r.ok) {
-    const stale = r.stale
-    if (stale) await writeDrafts($, all => withoutDrafts(all, t.id, [stale]))
-    await setQ($, t.id, { sending: false, error: stale ? `${r.error}. The draft for ${stale} was dropped; send again.` : r.error })
-    return
-  }
-  await writeDrafts($, all => withoutDrafts(all, t.id, pairs.map(p => p[0])))
-  await setQ($, t.id, { current: null, viewing: null, pinned: null, sending: false, error: null })
-  await afterWrite($, t, WAKE_TEXT, `${plural(pairs.length, 'answer')} saved; that task's session reads them at its next checkpoint`,
-    'The answers are saved; the agent could not be woken', `${plural(pairs.length, 'answer')} sent`)
+  if (sent === 0) return
+  await afterWrite($, t, WAKE_TEXT, `${plural(sent, 'answer')} saved; that task's session reads them at its next checkpoint`,
+    'The answers are saved; the agent could not be woken', `${plural(sent, 'answer')} sent`)
 }
 
 // A pick in the change view of a sent question; on a multi-select one it toggles, starting from the sent answer.
@@ -2415,18 +2449,23 @@ async function changeSent($: EngineInterface, t: StatusTask, qid: string) {
   const text = changeAnswerOf(q, (await readQ($)).changes[key])
   if (text === null || !differs(q, text)) return
   await setQ($, t.id, { sending: true, error: null })
-  const r = await runChange($, t.id, qid, text)
-  if (!r.ok) {
-    if (r.stale) await setChange($, key, null)
-    await setQ($, t.id, { sending: false, error: r.stale ? `${r.error}. The change for ${r.stale} was dropped.` : r.error })
-    return
+  let failed: string | null = null
+  try {
+    const r = await runChange($, t.id, qid, text)
+    if (!r.ok) {
+      if (r.stale) await setChange($, key, null)
+      failed = r.stale ? `${r.error}. The change for ${r.stale} was dropped.` : r.error
+      return
+    }
+    await setChange($, key, null)
+    await patchQ($, s => {
+      const { [key]: _stale, ...full } = s.full
+      return { ...s, full }
+    })
+    await readAfterWrite($)
+  } finally {
+    await setQ($, t.id, { sending: false, error: failed })
   }
-  await setChange($, key, null)
-  await patchQ($, s => {
-    const { [key]: _stale, ...full } = s.full
-    return { ...s, full }
-  })
-  await setQ($, t.id, { sending: false, error: null })
   await afterWrite($, t, CHANGE_WAKE_TEXT(qid), 'answer changed; that task\'s session reads it at its next checkpoint',
     'The change is saved; the agent could not be woken', 'answer changed')
 }
