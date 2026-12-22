@@ -1,6 +1,6 @@
 // Pure logic of the pane: no `$`, no JSX. register.tsx draws with it; the tests call it directly.
 import type {
-  ChangeDraft, Draft, DoctorReport, FreshName, FreshReason, FreshSettings, IndexStatus, ShowIf, StatusOption, StatusQuestion, StatusRole, StatusSession, StatusTask, Visibility,
+  ChangeDraft, Draft, DoctorReport, FreshName, FreshReason, FreshSettings, IndexStatus, QState, ShowIf, StatusOption, StatusQuestion, StatusRole, StatusSession, StatusTask, Visibility,
 } from '../../types'
 
 export type { FreshName, FreshReason, FreshSettings }
@@ -846,6 +846,34 @@ export function paneStates(list: readonly StatusQuestion[], drafts: Record<strin
 export const paneVisibility = (q: StatusQuestion, list: readonly StatusQuestion[], drafts: Record<string, Draft> | undefined,
   currentId: string | null, sent: readonly StatusQuestion[] = []): Visibility =>
   paneStates(list.some(x => x.id === q.id) ? list : [...list, q], drafts, currentId, sent).get(q.id) ?? visibilityOf(q)
+
+// An open list as orch will print it once `answers` are on disk: their questions are gone, and a follow-up they show is
+// shown. One they rule out is left to orch to say (it may match a loosely typed label), so no draft of it is dropped yet.
+export function afterAnswers(list: readonly StatusQuestion[], answers: Record<string, string> | undefined,
+  sent: readonly StatusQuestion[] = []): StatusQuestion[] {
+  const isIn = (q: StatusQuestion) => answers?.[q.id] !== undefined
+  if (!list.some(isIn)) return [...list]
+  const taken = Object.fromEntries(Object.entries(answers ?? {}).map(([id, answer]) => [id, { ...NO_DRAFT, confirmed: true, answer }]))
+  const states = paneStates(list, taken, null, sent)
+  return list.filter(q => !isIn(q)).map(q => (states.get(q.id) === 'shown' ? { ...q, visibility: 'shown' } : q))
+}
+
+// The written answers a status read that began with `seen` has not covered.
+export const withoutWritten = (now: QState['written'], seen: QState['written']): QState['written'] =>
+  Object.fromEntries(Object.entries(now).flatMap(([taskId, answers]) => {
+    const left = Object.entries(answers).filter(([id, text]) => seen[taskId]?.[id] !== text)
+    return left.length > 0 ? [[taskId, Object.fromEntries(left)]] : []
+  }))
+
+// Whether `text`, as typed, is the `stored` answer: orch maps a loosely typed label to the label (case, spacing, a final
+// `.` or `!`), and the status clips a long answer with an ellipsis.
+export function sameAnswer(stored: string | null | undefined, text: string): boolean {
+  if (!stored) return false
+  const key = (a: string) => a.split(/\s+/).filter(Boolean).join(' ').toLowerCase()
+  const bare = (a: string) => a.replace(/[.!\s]+$/, '')
+  const [a, b] = [key(stored), key(text)]
+  return bare(a) === bare(b) || (a.endsWith('…') && b.startsWith(a.slice(0, -1)))
+}
 
 // How many of a group's newest sent questions the list always holds.
 export const SENT_ROWS = 5

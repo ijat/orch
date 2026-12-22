@@ -264,6 +264,9 @@ export type QState = {
   changes: Record<string, ChangeDraft>
   sending: Record<string, boolean>
   error: Record<string, string | null>
+  // Answers this session wrote, by task and question, until a status read that began after the write has landed: those
+  // questions are closed whatever the last read says. '' for one orch refused as answered elsewhere.
+  written: Record<string, Record<string, string>>
 }
 
 // ---- orch-pane: the Project agents card
