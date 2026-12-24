@@ -417,6 +417,9 @@ you set. (Lesson: an implementer ran unscoped `docker image prune -f` on the use
   editing. A background command notifies you when it exits, so don't poll it in a `sleep` loop; with nothing
   left to do, wait as **Wait on your own work so the harness can wake you** says (*Rules for every role*). A step
   is done only after its own tests have passed. Never report while a command you need is still running.
+- **Mutation tests, stress loops and fuzzing:** run them through
+  `orch guard --timeout <time> --mem <size> -- <command>`; a script that loops wraps each run.
+  `orch guard --help` explains the exit codes.
 - **Flaky-prone tests** (async, timer, observer, animation, navigation, anything driving a browser
   or event loop) that you **added or touched**: re-run them more than once, because one green proves
   nothing; there is no fixed count, so choose the number by the test's cost and by what earlier runs showed.

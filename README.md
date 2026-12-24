@@ -272,6 +272,13 @@ The plugin's own CLI does the bookkeeping, one call per change:
   exactly. A link stays at the old path while a session that was open there still runs, and orch removes it later
   (`orch rename --clean`). Still yours: answer Claude's "trust this folder" question once, and fix the mentions in your
   own notes and settings, which the command lists. Not on Windows. The `/orch:rename` skill does this when you ask.
+- **Limits for a command:** `orch guard` runs a command under a time limit and a memory limit (10 minutes, and 4 GB or
+  half the RAM if that is less), and when it ends, for any reason, ends what the command started. Example:
+  `orch guard --timeout 90s --mem 2G -- python3 -m unittest discover tests`. It exits with the command's own code
+  (128+N when signal N ended the command), or 122 (the command returned 0 but left processes, now killed), 123 (memory
+  limit), 124 (time limit), 125 (guard could not run), 126 or 127 (command not runnable or not found). A command can
+  return these numbers itself, so `--report FILE` writes the exact outcome as JSON. macOS and Linux only; `orch guard
+  --help` names what it cannot see.
 - **Older tasks:** `orch map files <paths>` lists the bugs and decisions earlier tasks had on those files. `orch map
   search <words>` searches the tasks and lessons of every project, and `orch map show <project>/<task>` prints one (for
   example `orch map search teapot lid`, then `orch map show teapot/add-lid`). `orch map build [--all]` writes the
