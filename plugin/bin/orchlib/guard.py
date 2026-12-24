@@ -3,9 +3,17 @@
 Three parts. A reader per platform (Mac, Linux) answers questions about one process id. The Tracker decides from those
 answers which processes belong to the command, and stops them. `_run` is the loop: start, scan every 50 ms, stop, report.
 
-A process is ours when it is linked to one already known by its parent, its original parent or its session, or when it
-started after guard and carries this run's random environment variable. Names of processes are never compared. A
-number the system reuses is told apart by an identity that is never reused, read again right before each signal.
+Membership is one rule, the same in guard and in its watchdog:
+- Nothing that ran before guard began is ever ours, whatever ties it to the command.
+- Newer processes are ours by a tie to one already known: its parent, its original parent or its session (LINE, when
+  that chain leads back to the command), or by this run's random environment variable (BORROWED, also for everything
+  tied to such a process). A server that already ran may start a worker with the command's environment: the worker is
+  ours, the server's session is not.
+- So a session becomes ours only when the command's processes created it: a LINE process is in it, or a member of
+  either kind leads it. It stays ours after its leader ended, until two passes and SESSION_EMPTY went by with no
+  member in it, because its number can be reused then.
+Names of processes are never compared. A number the system reuses is told apart by an identity that is never reused,
+read again right before each signal.
 
 A watchdog (a forked copy of guard in its own session) hears of every new member through a pipe. When the pipe closes
 without "done", guard was killed, and the watchdog does the cleanup.
@@ -39,7 +47,10 @@ GRACE = 1.0             # what still runs after the command ended may finish by 
 POLITE = 2.0            # between SIGTERM and SIGKILL
 KILL_LIMIT = 10.0       # then the rest is reported as survivors
 WATCHDOG_SETTLE = 0.5   # the watchdog scans at least this long: guard may have died while it was starting the command
-SESSION_EMPTY = 1.0     # a session nobody was seen in for this long is forgotten, because its number can be reused
+SESSION_EMPTY = 1.0     # a session nobody was seen in for this long (and two passes) is forgotten
+HAND_OVER = 1.0         # for what the watchdog's pipe had no room for, when guard cannot clean up itself
+
+LINE, BORROWED = 2, 1   # how a process is tied to the command, see above; the stronger tie wins
 
 DEFAULT_TIMEOUT = "10m"
 DEFAULT_MEM = 4 << 30   # or half the RAM, whichever is smaller
@@ -65,12 +76,14 @@ report (one JSON object):
   timeout_s, mem_limit_mb, and leftovers, survivors, suspects: lists of {pid, path}
 
 limits:
-  - macOS: a process that detaches completely (double fork, new session) and becomes an Apple system program, all
-    within one 50 ms scan, cannot be proved to belong to the command. It is named as a possible leftover, not killed.
+  - macOS: a process that detaches completely (double fork, new session) within one 50 ms scan and whose environment
+    cannot be read (an Apple system program) or was cleared cannot be proved to belong to the command. It and what it
+    starts are named as possible leftovers, not killed.
   - Memory is measured every 50 ms, so a fast writer passes the limit before it is seen: allow about 0.5 GB per
     busy core above it.
-  - Processes that another service starts for the command (Docker, launchd, `open`) are not its descendants; guard
-    does not see them."""
+  - Processes that another service starts for the command (Docker, launchd, `open`) are not its descendants. Guard
+    ends one only when it was given the command's environment, as a worker of a build server may be; it does not see
+    the others. What ran before guard began, such as that server, is never touched."""
 
 
 class CannotRun(Exception):
@@ -328,50 +341,66 @@ class Tracker:
         place = reader.place(guard_pid)
         if self.guard_key is None or place is None:
             raise CannotRun("cannot read process information")
+        # What runs now. The start order alone is not enough: a shell that became guard by exec had children before.
+        self.older = {reader.ident(key) for key in map(reader.look, reader.pids()) if key}
         self.guard_session = place.session      # never a session of ours: a child has it until it calls setsid
         self.group = place.group
         self.exclude = {guard_pid}
         names, earlier = reader.guard_names(guard_pid, self.guard_key)
-        self.names = set(names)
-        self.sessions = {}                      # session id -> when a member was last seen in it
+        self.names = {name: LINE for name in names}
+        self.sessions = {}                      # session id -> [tie, when a member was last seen in it, passes without one]
         self.alive = {}                         # pid -> ident of the members found by the last pass
         self.root = None
+        self.now = time.monotonic()             # the start of the pass
         self.strangers = {}                     # pid -> key of processes that need no second look
         self.neighbours = set(earlier)          # names of strangers in guard's coalition: they and their orphans are no suspects
         self.suspects = {}                      # pid -> ident
-        self.news = {"names": [], "sessions": [], "gone": []}   # not yet told to the watchdog
+        self.suspected = set()                  # names of suspects, kept after they ended: their children are suspects too
+        self.news = []                          # not yet told to the watchdog, in order: ("name" | "session" | "gone", which, tie)
 
     def adopt(self, pid):
         """The command itself, just started in its own session and not yet waited for."""
         self.root = pid
-        self._add_session(pid)
+        self.now = time.monotonic()
+        self._add_session(pid, LINE)
         key = self.reader.look(pid)
         if key:
-            self._add_names(key)
+            self._add_names(key, LINE)
 
     def take_news(self):
-        news, self.news = self.news, {"names": [], "sessions": [], "gone": []}
-        return news if any(news.values()) else None
+        news, self.news = self.news, []
+        return news
 
-    def learn(self, news):
-        """The watchdog's side of take_news."""
-        self.names.update(tuple(n) for n in news["names"])
-        for s in news["gone"]:
-            self.sessions.pop(s, None)
-        for s in news["sessions"]:
-            self.sessions[s] = 0
+    def learn(self, event):
+        """The watchdog's side of take_news: one event, in the order they happened."""
+        what, which, tie = event
+        if what == "name":
+            self.names[tuple(which)] = tie
+        elif what == "session":
+            self.sessions[which] = [tie, self.now, 0]
+        else:
+            self.sessions.pop(which, None)
 
-    def _add_names(self, key):
+    def take_charge(self):
+        """The watchdog starts to scan: no session is out of date yet."""
+        now = time.monotonic()
+        for known in self.sessions.values():
+            known[1:] = now, 0
+
+    def _add_names(self, key, tie):
         for name in self.reader.names(key):
-            if name not in self.names:
-                self.names.add(name)
-                self.news["names"].append(name)
+            if self.names.get(name, 0) < tie:
+                self.names[name] = tie
+                self.news.append(("name", name, tie))
 
-    def _add_session(self, session):
-        if session not in self.sessions:
-            self.news["sessions"].append(session)
+    def _add_session(self, session, tie):
+        known = self.sessions.get(session)
+        if known is None or known[0] < tie:
+            self.news.append(("session", session, tie))
             self.strangers.clear()              # one of them may be in it
-        self.sessions[session] = time.monotonic()
+        else:
+            tie = known[0]
+        self.sessions[session] = [tie, self.now, 0]
 
     def _same(self, pid, ident):
         key = self.reader.look(pid)
@@ -380,6 +409,7 @@ class Tracker:
     def scan(self):
         """One pass over the process table. True when it found no member and the pass before found none either."""
         reader, seen, todo = self.reader, set(), []
+        self.now = time.monotonic()             # read once: a pass that stalls must not outdate what it saw itself
         for pid in reader.pids():
             if pid <= 1 or pid in self.exclude:
                 continue
@@ -389,67 +419,96 @@ class Tracker:
             seen.add(pid)
             if self.strangers.get(pid) != key:
                 todo.append(_Candidate(reader, pid, key))
-        alive, grew = {}, True
-        while grew:                             # a child can come before its parent in the list
-            grew, rest = False, []
+        alive, ask_environment = {}, False
+        while True:                             # a child can come before its parent in the list
+            rest = []
             for c in todo:
-                if self._is_ours(c):
-                    grew = True
-                    self._take(c, alive)
+                tie = self._tie(c, ask_environment)
+                if tie:
+                    self._take(c, tie, alive)
                 else:
                     rest.append(c)
-            todo = rest
-        for c in todo:
-            self._set_aside(c, seen)
-        now = time.monotonic()
-        for session, last in list(self.sessions.items()):
-            if now - last > SESSION_EMPTY:
+            grew, todo = len(rest) < len(todo), rest
+            if ask_environment and not grew:
+                break
+            ask_environment = not grew          # only when no better tie is left to find
+        self._set_aside(todo, seen)
+        for session, known in list(self.sessions.items()):
+            if known[1] == self.now:
+                continue
+            known[2] += 1                       # one pass can miss a process that was forked while the list was read
+            if known[2] >= 2 and self.now - known[1] > SESSION_EMPTY:
                 del self.sessions[session]
-                self.news["gone"].append(session)
+                self.news.append(("gone", session, 0))
         quiet = not alive and not self.alive
         self.alive = alive
         return quiet
 
-    def _is_ours(self, c):
-        if any(n in self.names for n in self.reader.names(c.key)) or any(n in self.names for n in c.links()):
-            return True
-        place = c.place()
+    def _tie(self, c, ask_environment):
+        """LINE, BORROWED or 0: how this process is tied to the command."""
+        ident = self.reader.ident(c.key)
+        if ident in self.older or not self.reader.started_after(c.key, self.guard_key):
+            return 0
+        tie = max(self.names.get(n, 0) for n in self.reader.names(c.key) + c.links())
+        place = c.place() if tie < LINE else None
         if place is None:
-            return False
-        if place.session in self.sessions or (self.reader.started_after(c.key, self.guard_key) and c.carries(self.variable)):
-            return self._same(c.pid, self.reader.ident(c.key))      # the number was not reused between the reads
-        return False
+            return tie
+        other = self.sessions[place.session][0] if place.session in self.sessions else 0
+        if ask_environment and not tie and not other and c.carries(self.variable):
+            other = BORROWED
+        if other > tie and self._same(c.pid, ident):    # the number was not reused between the reads
+            return other
+        return tie
 
-    def _take(self, c, alive):
+    def _take(self, c, tie, alive):
         ident = self.reader.ident(c.key)
         old = self.strangers.pop(c.pid, None)
         if old and self.reader.ident(old) == ident:
             self.strangers.clear()              # its children were set aside with it
-        self._add_names(c.key)
+        self._add_names(c.key, tie)
         place = self.reader.place(c.pid)
         if place is None or not self._same(c.pid, ident):
             return
         if place.session and place.session != self.guard_session:
-            self._add_session(place.session)
+            if tie == LINE or place.session == c.pid:
+                self._add_session(place.session, tie)
+            elif place.session in self.sessions:
+                self._add_session(place.session, self.sessions[place.session][0])   # a member was seen in it
         if not place.zombie:
             alive[c.pid] = ident
         elif place.parent == os.getpid() and c.pid != self.root:    # Linux: an orphan handed to guard. Popen waits for the root.
             self.reader.reap(c.pid)
 
-    def _set_aside(self, c, seen):
-        place = c.place()
-        if place is None:
-            return
-        ident = self.reader.ident(c.key)
-        settled = place.parent <= 1 or place.parent in seen     # else the parent vanished during the pass: look again
-        if (place.parent == self.reader.adopter and place.group == self.group and not place.zombie
-                and self.reader.started_after(c.key, self.guard_key)
-                and not any(n in self.neighbours for n in self.reader.names(c.key) + c.links())):
-            self.suspects[c.pid] = ident
-        elif settled and place.group is not None and place.group == self.group:
-            self.neighbours.update(self.reader.names(c.key))
-        if settled:
+    def _set_aside(self, rest, seen):
+        """The processes of this pass that are not ours: suspects, neighbours, and those to look at again."""
+        # Undecided: the process or its parent vanished during the pass, or its parent is undecided itself.
+        undecided, grew = {c.pid for c in rest if c.place() is None}, True
+        rest = [c for c in rest if c.pid not in undecided]
+        while grew:                             # both suspicion and doubt pass from parent to child
+            later = []
+            for c in rest:
+                parent = c.place().parent
+                if self._is_suspect(c):
+                    self.suspects[c.pid] = self.reader.ident(c.key)
+                    self.suspected.update(self.reader.names(c.key))
+                    self.strangers[c.pid] = c.key
+                elif parent > 1 and (parent not in seen or parent in undecided):
+                    undecided.add(c.pid)
+                else:
+                    later.append(c)
+            grew, rest = len(later) < len(rest), later
+        for c in rest:
+            if c.place().group is not None and c.place().group == self.group:
+                self.neighbours.update(self.reader.names(c.key))
             self.strangers[c.pid] = c.key
+
+    def _is_suspect(self, c):
+        """Newer than guard, in its coalition, and an orphan of an unknown parent or tied to a suspect."""
+        place, names = c.place(), self.reader.names(c.key) + c.links()
+        return (place.group == self.group and self.reader.started_after(c.key, self.guard_key)
+                and self.reader.ident(c.key) not in self.older
+                and not any(n in self.neighbours for n in names)
+                and (place.parent == self.reader.adopter or any(n in self.suspected for n in names)))
 
     def current_suspects(self):
         """The suspects that still run and did not turn out to be ours."""
@@ -527,8 +586,10 @@ class Watchdog:
         os.close(read_end)
         os.set_blocking(self.pipe, False)       # a stuck watchdog must not stop guard
 
-    def tell(self, message):
-        self.backlog += json.dumps(message).encode() + b"\n"
+    def tell(self, messages):
+        """One line each: when guard dies halfway, the watchdog still has the lines before. Call it also without
+        news: it sends what the pipe had no room for the last time."""
+        self.backlog += b"".join(json.dumps(m).encode() + b"\n" for m in messages)
         self._flush()
 
     def _flush(self):
@@ -542,13 +603,18 @@ class Watchdog:
 
     def dismiss(self):
         """Everything is cleaned up: say so and wait for its end."""
-        self.tell("done")
+        self.tell(["done"])
         if not self._wait(1.0):
             os.kill(self.pid, signal.SIGKILL)   # our own child, not waited for: the number is still its own
             self._wait(1.0)
 
     def take_over(self):
         """Guard could not clean up: let the watchdog do it."""
+        end = time.monotonic() + HAND_OVER
+        self._flush()
+        while self.backlog and time.monotonic() < end:
+            time.sleep(0.002)
+            self._flush()
         os.close(self.pipe)
         self.pipe = None
         self._wait(KILL_LIMIT + 1)
@@ -574,7 +640,7 @@ def _watch(tracker, read_end):
         signal.signal(signum, signal.SIG_IGN)
     os.setsid()
     tracker.exclude.add(os.getpid())
-    null = os.open(os.devnull, os.O_RDWR)
+    null = _open_null()
     for fd in (0, 1, 2):
         os.dup2(null, fd)
     # Also every descriptor guard was started with: a caller may read one of them to its end.
@@ -596,8 +662,7 @@ def _watch(tracker, read_end):
             if message == "done":
                 return
             tracker.learn(message)
-    for session in tracker.sessions:
-        tracker.sessions[session] = time.monotonic()
+    tracker.take_charge()
     tracker.kill_all(settle=WATCHDOG_SETTLE)
 
 
@@ -651,8 +716,6 @@ class _Run:
 
     def go(self):
         """Start, watch, clean up. Fills in the results; the caller reports them."""
-        while os.open(os.devnull, os.O_RDWR) < 2:   # a standard stream the caller closed: keep its number from our pipes
-            pass
         signals = self.signals = _Signals()
         reader = Mac() if sys.platform == "darwin" else Linux()
         self.path = reader.path
@@ -695,9 +758,7 @@ class _Run:
         return True
 
     def _tell_watchdog(self):
-        news = self.tracker.take_news()
-        if news:
-            self.watchdog.tell(news)
+        self.watchdog.tell(self.tracker.take_news())
 
     def _scan(self):
         quiet = self.tracker.scan()
@@ -824,11 +885,23 @@ def _listed(found):
 
 
 def _say(text):
+    # Not sys.stderr: it is None when the caller closed it, and text it cannot write makes Python exit with 120.
     try:
-        sys.stderr.write("orch guard: %s\n" % text)
-        sys.stderr.flush()
-    except (OSError, ValueError):       # nobody listens; the exit code still tells
+        os.write(2, ("orch guard: %s\n" % text).encode("utf-8", "backslashreplace"))
+    except OSError:                     # nobody listens; the exit code still tells
         pass
+
+
+def _open_null():
+    return os.open(os.devnull, os.O_RDWR | getattr(os, "O_BINARY", 0))
+
+
+def _fill_standard_streams():
+    """Take the numbers of standard streams the caller closed, so that no file or pipe of ours gets one."""
+    fd = 0
+    while fd <= 2:
+        fd = _open_null()
+    os.close(fd)
 
 
 def main(argv):
@@ -836,10 +909,15 @@ def main(argv):
     if sys.platform != "darwin" and not sys.platform.startswith("linux"):
         _say("runs on macOS and Linux only; nothing was started")
         return EXIT_GUARD
+    try:
+        _fill_standard_streams()
+    except OSError as exc:
+        _say("cannot open %s: %s" % (os.devnull, exc))
+        return EXIT_GUARD
     report = None
     if options.report is not None:
         try:
-            report = open(options.report, "w", encoding="utf-8")
+            report = open(options.report, "w", encoding="utf-8", newline="\n")
         except (OSError, ValueError) as exc:
             _say("cannot write the report: %s" % exc)
             return EXIT_GUARD
