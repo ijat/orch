@@ -69,14 +69,19 @@ elif MODE == "leave-session-no-env":
     child("sleep", start_new_session=True, env={}); go()
 elif MODE == "wait":
     go()
-elif MODE == "daemon":  # runs before guard; starts a worker with the environment the command hands it
+elif MODE in ("daemon", "slow-daemon"):     # runs before guard; starts a worker with the environment the command hands it
     child("sleep")
     env = os.path.join(DIR, "env")
     while not os.path.exists(env):
         time.sleep(0.01)
     subprocess.Popen([sys.executable, __file__, "sleep", TAG + "-mate", DIR])      # newer than guard, not for the command
     with open(env) as fh:
-        subprocess.Popen([sys.executable, __file__, "sleep", TAG + "-worker", DIR], env=json.load(fh))
+        env = json.load(fh)
+    if os.fork() == 0:
+        signal.alarm(20)
+        if MODE == "slow-daemon":
+            time.sleep(0.3)     # several scans see it with the daemon's environment
+        os.execve(sys.executable, [sys.executable, __file__, "sleep", TAG + "-worker", DIR], env)
     time.sleep(18)
 elif MODE == "client":
     with open(os.path.join(DIR, "env.part"), "w") as fh:
@@ -257,7 +262,7 @@ class TestGuardEndToEnd(unittest.TestCase):
                 self.assertRegex(err, r"\Aorch guard: memory limit of 80 MB [^\n]*--mem[^\n]*\n\Z")
                 self.assert_gone()
                 self.assertEqual(self.report()["outcome"], "memory")
-                self.assertGreater(self.report()["peak_mb"], 80)
+                self.assertGreaterEqual(self.report()["peak_mb"], 80)     # rounded
                 os.unlink(os.path.join(self.tmp, "go"))
 
     # -- leftovers
@@ -296,8 +301,8 @@ class TestGuardEndToEnd(unittest.TestCase):
 
     # -- a server that ran before guard
 
-    def check_older_server(self, stop):
-        server = subprocess.Popen(self.mode("daemon"), start_new_session=True)
+    def check_older_server(self, stop, mode="daemon"):
+        server = subprocess.Popen(self.mode(mode), start_new_session=True)
         self.addCleanup(server.wait)
         self.addCleanup(server.kill)
         self.see_child()
@@ -313,10 +318,15 @@ class TestGuardEndToEnd(unittest.TestCase):
         return p, worker
 
     def test_older_server_is_left_alone_and_its_worker_for_the_command_ends(self):
-        p, worker = self.check_older_server(lambda p: self.go())
-        rc, _, err = self.finish(p)
-        self.assertEqual(rc, 122, err)
-        self.assertEqual([x["pid"] for x in self.report()["leftovers"]], worker)
+        for mode in ("daemon", "slow-daemon"):
+            with self.subTest(mode):
+                p, worker = self.check_older_server(lambda p: self.go(), mode)
+                rc, _, err = self.finish(p)
+                self.assertEqual(rc, 122, err)
+                self.assertEqual([x["pid"] for x in self.report()["leftovers"]], worker)
+                self.sweep()
+                for name in ("go", "env"):
+                    os.unlink(os.path.join(self.tmp, name))
 
     def test_older_server_is_left_alone_by_the_watchdog(self):
         p, _ = self.check_older_server(lambda p: p.send_signal(signal.SIGKILL))

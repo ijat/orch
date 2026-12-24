@@ -247,7 +247,8 @@ class Mac(Reader):
 
 
 class Linux(Reader):
-    """/proc. The key is (pid, start time, parent pid). Guard becomes the reaper of all its descendants, so an orphan
+    """/proc. The key is (pid, start time, parent pid, where its arguments and environment lie in memory). The last part
+    changes at exec: a process seen between fork and exec still shows its parent's environment. Guard becomes the reaper of all its descendants, so an orphan
     is always handed to guard and stays linked."""
 
     def __init__(self):
@@ -267,7 +268,7 @@ class Linux(Reader):
 
     def look(self, pid):
         f = self._stat(pid)
-        return f and (pid, int(f[19]), int(f[1]))
+        return f and (pid, int(f[19]), int(f[1]), tuple(f[45:49]))     # arg_start, arg_end, env_start, env_end
 
     def ident(self, key):
         return key[:2]
@@ -278,7 +279,8 @@ class Linux(Reader):
     def links(self, pid, key):
         # The parent is known by number only. It was alive while its start time was read when the child still has it.
         parent = self._stat(key[2])
-        if parent is None or self.look(pid) != key:
+        now = self.look(pid)
+        if parent is None or now is None or now[:3] != key[:3]:
             return ()
         return (("process", key[2], int(parent[19])),)
 
