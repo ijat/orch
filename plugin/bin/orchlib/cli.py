@@ -619,7 +619,7 @@ def build_parser():
     sp.add_argument("--as", dest="as_role", default=None)
 
     sp = add("show", cmd_show, "one-screen task view (no -t: active tasks)")
-    from . import brief, cont, current, dashboard, deps, doctor, docs, findings, flow, fresh, hook, instructions, lessons, memory, merge, migrate, project_agents, prune, questions, rename, resume, sessions, settings, statusjson, taskmap, views  # here, not at the top: they import this module
+    from . import brief, cont, current, dashboard, deps, doctor, docs, findings, flow, fresh, guard, hook, instructions, lessons, memory, merge, migrate, project_agents, prune, questions, rename, resume, sessions, settings, statusjson, taskmap, views  # here, not at the top: they import this module
     flow.register(add)
     merge.register(add)
     questions.register(add)
@@ -646,8 +646,17 @@ def build_parser():
     project_agents.register(add)
     deps.register(add)
     hook.register(add)
+    guard.register(add)
     sp = add("commands", cmd_commands, "list subcommands")
     return p
+
+
+def guard_argv(argv):
+    """What follows `guard` when that is the command (a task option may come before it), else None."""
+    i = 0
+    while i < len(argv) and argv[i].startswith(("-t", "--task=")) or argv[i:i + 1] == ["--task"]:
+        i += 2 if argv[i] in ("-t", "--task") else 1
+    return argv[i + 1:] if argv[i:i + 1] == ["guard"] else None
 
 
 def main(argv=None):
@@ -658,6 +667,10 @@ def main(argv=None):
     if argv[:2] == ["hook", "tier"]:
         from . import tierguard
         return tierguard.run()
+    rest = guard_argv(argv)
+    if rest is not None:  # parses its own arguments and owns its exit codes
+        from . import guard
+        return guard.main(rest)
     try:
         parser = build_parser()
         ns, rest = parser.parse_known_args(argv)
